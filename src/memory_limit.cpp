@@ -48,7 +48,7 @@ std::size_t apply_memory_limit(std::size_t requested) {
 #endif
 }
 
-std::size_t mp2_memory_budget(std::size_t limit) {
+std::size_t correlation_memory_budget(std::size_t limit) {
 #ifdef __linux__
   const auto used = address_space();
   if (used >= limit) return 0;

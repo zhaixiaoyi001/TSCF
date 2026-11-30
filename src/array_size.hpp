@@ -18,4 +18,10 @@ inline std::size_t checked_sum(std::size_t a, std::size_t b) {
   return a + b;
 }
 
+// n * (n + 1) / 2, with division before multiplication to avoid overflow.
+inline std::size_t triangular_size(std::size_t n) {
+  const auto next = checked_sum(n, 1);
+  return n % 2 == 0 ? checked_product(n / 2, next) : checked_product(n, next / 2);
+}
+
 }  // namespace tscf::detail

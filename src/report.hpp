@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
 
 #include <iosfwd>
@@ -18,11 +19,12 @@ class Report {
   void molecule(const AoIntegrals& integrals) const;
   void rhf_result(const RhfResult& result) const;
   void mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const;
+  void ccsd_result(const RhfResult& hf, const CcsdResult& ccsd, bool frozen_core) const;
   void hf_orbitals_written(std::string_view filename) const;
   void mp2_natural_orbitals_written(std::string_view filename) const;
 
-  void unsupported_method(std::string_view method) const;
   void rhf_not_converged(int iterations) const;
+  void ccsd_not_converged(int iterations) const;
   void mp2_natural_orbitals_skipped(Mp2SkipReason reason) const;
   void memory_error() const;
   void unknown_error() const;

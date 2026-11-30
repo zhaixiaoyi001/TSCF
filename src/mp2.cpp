@@ -23,10 +23,10 @@
 #include "tscf/mp2.hpp"
 
 #include "array_size.hpp"
+#include "correlation_space.hpp"
 #include "execution.hpp"
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -34,57 +34,6 @@
 namespace tscf {
 
 namespace {
-
-Eigen::Index count_frozen_core_orbitals(const std::vector<libint2::Atom>& atoms,
-                               const std::string& basisname,
-                               const std::vector<int>& core_electrons) {
-  std::string basis_family;
-  for (const unsigned char ch : basisname) {
-    if (ch != '+') basis_family += static_cast<char>(std::tolower(ch));
-  }
-  const bool freeze_g2 = basis_family.rfind("6-31g", 0) == 0 ||
-                         basis_family.rfind("6-311g", 0) == 0 ||
-                         basis_family.rfind("mc-311g", 0) == 0;
-
-  struct CoreRange {
-    int last_atomic_number;
-    int default_count;
-    int g2_count;
-  };
-  // Gaussian FC counts. K/Ca and Rb/Sr retain their outer core s and p shells.
-  // Extend the G2 filled d-shell rule to In-I for Libint2's Pople basis sets.
-  static constexpr CoreRange core_ranges[] = {
-      {2, 0, 0},    // H-He
-      {10, 1, 1},   // Li-Ne
-      {20, 5, 5},   // Na-Ca
-      {30, 9, 9},   // Sc-Zn
-      {36, 9, 14},  // Ga-Kr
-      {38, 14, 14}, // Rb-Sr
-      {48, 18, 18}, // Y-Cd
-      {53, 18, 23}, // In-I
-      // PySCF's chemcore_atm convention for Xe and heavier elements.
-      {70, 18, 18},   // Xe-Yb
-      {80, 23, 23},   // Lu-Hg
-      {103, 34, 34},  // Tl-Lr
-      {112, 50, 50},  // Rf-Cn
-      {118, 55, 55},  // Nh-Og
-  };
-
-  Eigen::Index count = 0;
-  for (size_t i = 0; i < atoms.size(); ++i) {
-    const auto z = atoms[i].atomic_number;
-    const auto range = std::find_if(
-        std::begin(core_ranges), std::end(core_ranges), [z](const CoreRange& core) {
-          return z <= core.last_atomic_number;
-        });
-    if (z < 1 || range == std::end(core_ranges))
-      throw std::invalid_argument("Invalid atomic number for frozen core: " +
-                                  std::to_string(z));
-    const auto all_electron_count = freeze_g2 ? range->g2_count : range->default_count;
-    count += std::max(0, all_electron_count - core_electrons[i] / 2);
-  }
-  return count;
-}
 
 void accumulate_mp2_density(const std::vector<double>& mo_ints,
                             const Eigen::VectorXd& eps, size_t first_b,
@@ -155,7 +104,7 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
 
   Mp2Result result;
   if (options.frozen_core)
-    result.frozen = count_frozen_core_orbitals(integrals.molecule().atoms,
+    result.frozen = detail::count_frozen_core_orbitals(integrals.molecule().atoms,
                                               integrals.basis_name(),
                                               integrals.ecp_core_electrons());
   if (result.frozen > reference.occupied)
@@ -195,9 +144,7 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     const size_t o_batch = n_occ * width;
     const auto mo_ints = transform_ovov(integrals, C_occ, C_virt, first_b, width);
     double batch_energy = 0.0;
-#ifdef _OPENMP
 #pragma omp parallel for num_threads(threads) reduction(+:batch_energy) collapse(2)
-#endif
     for (size_t i = 0; i < n_occ; ++i) {
       for (size_t j = 0; j < n_occ; ++j) {
         for (size_t a = 0; a < n_virt; ++a) {

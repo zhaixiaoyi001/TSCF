@@ -36,10 +36,6 @@ namespace {
 
 int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
             const tscf::cli::Report& errors) {
-  if (job.method == tscf::cli::Method::ccsd) {
-    errors.unsupported_method("CCSD");
-    return 1;
-  }
   report.resources(job.threads, job.memory_limit);
   const auto progress = report.progress_callback();
   const tscf::AoIntegrals integrals(std::move(job.molecule), std::move(job.basis),
@@ -54,9 +50,17 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
 
   tscf::Mp2Result mp2;
   if (job.method == tscf::cli::Method::mp2) {
-    job.mp2.memory_bytes = tscf::cli::mp2_memory_budget(job.memory_limit);
+    job.mp2.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
     mp2 = tscf::run_mp2(integrals, hf, job.mp2, progress);
     report.mp2_result(hf, mp2, job.mp2.frozen_core);
+  } else if (job.method == tscf::cli::Method::ccsd) {
+    job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    const auto ccsd = tscf::run_ccsd(integrals, hf, job.ccsd, progress);
+    if (!ccsd.converged) {
+      errors.ccsd_not_converged(ccsd.iterations);
+      return 1;
+    }
+    report.ccsd_result(hf, ccsd, job.ccsd.frozen_core);
   }
 
   constexpr auto hf_filename = "hf.molden";

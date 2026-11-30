@@ -92,6 +92,40 @@ struct FormatProgress {
     output << "Starting MP2 AO-to-MO transformation (virtual batch width "
            << event.width << " of " << event.virtual_orbitals << ")\n";
   }
+
+  void operator()(const CcsdIntegralPlan& event) const {
+    output << "CCSD AO-to-MO half transform "
+           << (event.half_transform_volumes ? "on disk" : "in memory")
+           << ", (vv|vv) " << (event.virtual_volumes ? "on disk" : "in memory") << '\n'
+           << "CCSD scratch volumes (half transform / virtual integrals) "
+           << event.half_transform_volumes << " / " << event.virtual_volumes
+           << ", peak " << event.peak_disk_bytes << " bytes\n"
+           << "CCSD I/O blocks (half transform / virtual integrals) "
+           << event.half_transform_block_bytes << " / " << event.virtual_block_bytes << " bytes\n"
+           << std::flush;
+  }
+
+  void operator()(const CcsdIntegralProgress& event) const {
+    output << "CCSD AO-to-MO transformation completed in " << event.elapsed_seconds << " s"
+           << " (read " << event.bytes_read << ", wrote " << event.bytes_written
+           << " bytes in " << event.io_seconds << " s)\n\n"
+           << "Iter          E(CCSD corr)            |Delta E|           |Delta T|"
+           << "    Time(s)\n";
+  }
+
+  void operator()(const CcsdIteration& event) const {
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    output << std::setw(4) << event.iteration << std::fixed << std::setprecision(12)
+           << std::setw(22) << event.energy << std::scientific << std::setprecision(5)
+           << std::setw(22) << event.energy_change << std::setw(20) << event.amplitude_residual
+           << std::fixed << std::setw(11) << event.elapsed_seconds;
+    if (event.bytes_read)
+      output << "  (read " << event.bytes_read << " bytes in " << event.io_seconds << " s)";
+    output << '\n';
+    output.flags(flags);
+    output.precision(digits);
+  }
 };
 
 ProgressCallback stream_progress(std::ostream* output) {
@@ -110,10 +144,11 @@ void Report::usage(std::string_view program) const {
           << "Start with ! METHOD BASIS (either order), then %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
-          << "Methods: HF (RHF), MP2. CCSD is reserved for future use.\n"
+          << "Methods: HF (RHF), MP2, CCSD.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
           << "Put %mp2 on its own line, followed by full or frozen-core (default)\n"
-          << "and optionally natural-orbitals. Use %ecp for ELEMENT=FILE entries.\n";
+          << "and optionally natural-orbitals. The %ccsd block accepts full or frozen-core\n"
+          << "(default). Use %ecp for ELEMENT=FILE entries.\n";
 }
 
 void Report::resources(int threads, std::size_t memory_limit) const {
@@ -147,6 +182,14 @@ void Report::mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_c
           << "** Total energy = " << hf.energy + mp2.energy << '\n';
 }
 
+void Report::ccsd_result(const RhfResult& hf, const CcsdResult& ccsd, bool frozen_core) const {
+  output_ << "** CCSD mode = " << (frozen_core ? "Frozen core" : "Full") << '\n'
+          << "** Frozen occupied orbitals = " << ccsd.frozen << '\n'
+          << "** Correlated occupied orbitals = " << ccsd.occupied << '\n'
+          << "** CCSD correlation energy = " << ccsd.energy << '\n'
+          << "** Total energy = " << hf.energy + ccsd.energy << '\n';
+}
+
 void Report::hf_orbitals_written(std::string_view filename) const {
   output_ << "wrote HF orbitals to " << filename << '\n';
 }
@@ -155,12 +198,12 @@ void Report::mp2_natural_orbitals_written(std::string_view filename) const {
   output_ << "wrote MP2 natural orbitals to " << filename << '\n';
 }
 
-void Report::unsupported_method(std::string_view method) const {
-  output_ << method << " is not implemented\n";
-}
-
 void Report::rhf_not_converged(int iterations) const {
   output_ << "RHF did not converge in " << iterations << " iterations\n";
+}
+
+void Report::ccsd_not_converged(int iterations) const {
+  output_ << "CCSD did not converge in " << iterations << " iterations\n";
 }
 
 void Report::mp2_natural_orbitals_skipped(Mp2SkipReason reason) const {

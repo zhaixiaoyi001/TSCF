@@ -1,0 +1,498 @@
+#include "tscf/ccsd.hpp"
+
+#include "array_size.hpp"
+#include "ccsd_integrals.hpp"
+#include "correlation_space.hpp"
+#include "execution.hpp"
+
+#include <libint2/diis.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <optional>
+#include <stdexcept>
+
+namespace tscf::detail {
+namespace {
+
+using Index = Eigen::Index;
+using Clock = std::chrono::steady_clock;
+
+constexpr unsigned diis_history = 6;
+
+struct FockIntermediates {
+  Matrix occupied;
+  Matrix virtuals;
+  Matrix mixed;
+};
+
+Matrix make_tau(const Matrix& t1, const Matrix& t2) {
+  const Eigen::Map<const Eigen::VectorXd> singles(t1.data(), t1.size());
+  Matrix tau = t2;
+  tau.noalias() += singles * singles.transpose();
+  return tau;
+}
+
+// F, L and W intermediates follow the spatial-orbital equations of
+// Hirata et al., J. Chem. Phys. 120, 2581 (2004), Eqs. 35–45.
+FockIntermediates build_fock_intermediates(const Matrix& fock, const Matrix& t1,
+                                           const Matrix& tau, const CcsdIntegrals& g) {
+  const Index o = t1.rows(), v = t1.cols();
+  FockIntermediates f{fock.topLeftCorner(o, o), fock.bottomRightCorner(v, v),
+                     fock.topRightCorner(o, v)};
+  f.occupied.diagonal().setZero();
+  f.virtuals.diagonal().setZero();
+  for (Index k = 0; k < o; ++k) {
+    for (Index c = 0; c < v; ++c) {
+      for (Index l = 0; l < o; ++l) {
+        for (Index d = 0; d < v; ++d) {
+          const double interaction = 2 * g.mixed(k, o + c, l, o + d) -
+                                         g.mixed(k, o + d, l, o + c);
+          f.mixed(k, c) += interaction * t1(l, d);
+          for (Index i = 0; i < o; ++i)
+            f.occupied(k, i) += interaction * tau(i * v + c, l * v + d);
+          for (Index a = 0; a < v; ++a)
+            f.virtuals(a, c) -= interaction * tau(k * v + a, l * v + d);
+        }
+      }
+    }
+  }
+  return f;
+}
+
+void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
+                    const Matrix& tau, const FockIntermediates& f, const CcsdIntegrals& g,
+                    Matrix& next) {
+  const Index o = t1.rows(), v = t1.cols();
+  next = fock_ov;
+  next.noalias() += t1 * f.virtuals.transpose();
+  next.noalias() -= f.occupied.transpose() * t1;
+  const Matrix dressed_occupied = t1 * (f.mixed - 2 * fock_ov).transpose();
+  next.noalias() += dressed_occupied * t1;
+
+  for (Index i = 0; i < o; ++i) {
+    for (Index a = 0; a < v; ++a) {
+      double value = 0.0;
+      for (Index k = 0; k < o; ++k) {
+        for (Index c = 0; c < v; ++c) {
+          value += f.mixed(k, c) * (2 * t2(k * v + c, i * v + a) - t2(i * v + c, k * v + a));
+          value += t1(k, c) * (2 * g.mixed(k, o + c, o + a, i) - g.mixed(k, i, o + a, o + c));
+          for (Index d = 0; d < v; ++d)
+            value += (2 * g.mixed(k, o + d, o + a, o + c) - g.mixed(k, o + c, o + a, o + d)) *
+                      tau(i * v + c, k * v + d);
+          for (Index l = 0; l < o; ++l)
+            value += (g.mixed(k, o + c, l, i) - 2 * g.mixed(l, o + c, k, i)) *
+                      tau(k * v + a, l * v + c);
+        }
+      }
+      next(i, a) += value;
+    }
+  }
+}
+
+void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
+                                const FockIntermediates& f, const CcsdIntegrals& g,
+                                Matrix& sym) {
+  const Index o = t1.rows(), v = t1.cols();
+  Matrix l_oo = f.occupied;
+  l_oo.noalias() += fock_ov * t1.transpose();
+  for (Index k = 0; k < o; ++k)
+    for (Index i = 0; i < o; ++i)
+      for (Index l = 0; l < o; ++l)
+        for (Index c = 0; c < v; ++c)
+          l_oo(k, i) += (2 * g.mixed(l, o + c, k, i) - g.mixed(k, o + c, l, i)) * t1(l, c);
+  Matrix l_vv = f.virtuals;
+  l_vv.noalias() -= t1.transpose() * fock_ov;
+  for (Index a = 0; a < v; ++a)
+    for (Index c = 0; c < v; ++c)
+      for (Index k = 0; k < o; ++k)
+        for (Index d = 0; d < v; ++d)
+          l_vv(a, c) += (2 * g.mixed(k, o + d, o + a, o + c) -
+                             g.mixed(k, o + c, o + a, o + d)) * t1(k, d);
+
+  for (Index i = 0; i < o; ++i) {
+    for (Index j = 0; j < o; ++j) {
+      auto block = sym.block(i * v, j * v, v, v);
+      block.noalias() = l_vv * t2.block(i * v, j * v, v, v);
+      for (Index k = 0; k < o; ++k) block -= l_oo(k, i) * t2.block(k * v, j * v, v, v);
+    }
+  }
+
+  Matrix one_occupied(v, v), three_occupied(o, o), singles(o, v);
+  for (Index i = 0; i < o; ++i) {
+    for (Index a = 0; a < v; ++a) {
+      for (Index b = 0; b < v; ++b) {
+        for (Index c = 0; c < v; ++c) {
+          double value = g.mixed(i, o + a, o + b, o + c);
+          for (Index k = 0; k < o; ++k) value -= g.mixed(k, i, o + b, o + c) * t1(k, a);
+          one_occupied(b, c) = value;
+        }
+      }
+      for (Index j = 0; j < o; ++j) {
+        for (Index k = 0; k < o; ++k) {
+          double value = g.mixed(i, o + a, j, k);
+          for (Index c = 0; c < v; ++c) value += g.mixed(k, o + c, o + a, i) * t1(j, c);
+          three_occupied(j, k) = value;
+        }
+      }
+      singles.noalias() = t1 * one_occupied.transpose();
+      singles.noalias() -= three_occupied * t1;
+      sym.row(i * v + a) += Eigen::Map<const Eigen::RowVectorXd>(singles.data(), t1.size());
+    }
+  }
+}
+
+void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdIntegrals& g,
+                             Matrix& sym) {
+  const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
+  Matrix voov(ov, ov), vovo(ov, ov), exchanged_t2(ov, ov);
+  {
+    Matrix direct(ov, ov), exchange(ov, ov), exchange_dressed(ov, ov);
+    for (Index i = 0; i < o; ++i) {
+      for (Index a = 0; a < v; ++a) {
+        const auto ia = i * v + a;
+        for (Index k = 0; k < o; ++k) {
+          for (Index c = 0; c < v; ++c) {
+            const auto kc = k * v + c;
+            double wvoov = g.mixed(k, o + c, o + a, i);
+            double wvovo = g.mixed(k, i, o + a, o + c);
+            for (Index d = 0; d < v; ++d) {
+              wvoov += g.mixed(k, o + c, o + a, o + d) * t1(i, d);
+              wvovo += g.mixed(k, o + d, o + a, o + c) * t1(i, d);
+            }
+            for (Index l = 0; l < o; ++l) {
+              wvoov -= g.mixed(k, o + c, l, i) * t1(l, a);
+              wvovo -= g.mixed(l, o + c, k, i) * t1(l, a);
+            }
+            voov(ia, kc) = wvoov;
+            vovo(ia, kc) = wvovo;
+            direct(ia, kc) = g.mixed(i, o + a, k, o + c);
+            exchange(ia, kc) = g.mixed(i, o + c, k, o + a);
+            exchanged_t2(ia, kc) = t2(i * v + c, k * v + a);
+            exchange_dressed(ia, kc) = .5 * exchanged_t2(ia, kc) + t1(i, c) * t1(k, a);
+          }
+        }
+      }
+    }
+    Matrix coupled = t2 - exchange_dressed;
+    voov.noalias() += coupled * direct.transpose();
+    voov.noalias() -= .5 * t2 * exchange.transpose();
+    vovo.noalias() -= exchange_dressed * exchange.transpose();
+  }
+
+  sym.noalias() += 2 * voov * t2;
+  sym.noalias() -= vovo * t2;
+  sym.noalias() -= voov * exchanged_t2;
+  const Matrix crossed = vovo * exchanged_t2;
+  for (Index i = 0; i < o; ++i)
+    for (Index j = 0; j < o; ++j)
+      sym.block(i * v, j * v, v, v) -= crossed.block(i * v, j * v, v, v).transpose();
+}
+
+void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
+                      Matrix& next) {
+  const Index o = t1.rows(), v = t1.cols();
+  Matrix tau_ij(o * o, v * v);
+  for (Index i = 0; i < o; ++i)
+    for (Index j = 0; j < o; ++j)
+      for (Index a = 0; a < v; ++a)
+        tau_ij.block(i * o + j, a * v, 1, v) = tau.block(i * v + a, j * v, 1, v);
+
+  {
+    Matrix w_oooo(o * o, o * o), ovov(o * o, v * v);
+    for (Index k = 0; k < o; ++k) {
+      for (Index l = 0; l < o; ++l) {
+        for (Index c = 0; c < v; ++c)
+          for (Index d = 0; d < v; ++d)
+            ovov(k * o + l, c * v + d) = g.mixed(k, o + c, l, o + d);
+        for (Index i = 0; i < o; ++i) {
+          for (Index j = 0; j < o; ++j) {
+            double value = g.mixed(k, i, l, j);
+            for (Index c = 0; c < v; ++c)
+              value += g.mixed(l, o + c, k, i) * t1(j, c) + g.mixed(k, o + c, l, j) * t1(i, c);
+            w_oooo(i * o + j, k * o + l) = value;
+          }
+        }
+      }
+    }
+    w_oooo.noalias() += tau_ij * ovov.transpose();
+    const Matrix holes = w_oooo * tau_ij;
+    for (Index i = 0; i < o; ++i)
+      for (Index j = 0; j < o; ++j)
+        for (Index a = 0; a < v; ++a)
+          next.block(i * v + a, j * v, 1, v) += holes.block(i * o + j, a * v, 1, v);
+  }
+
+  Matrix particles = Matrix::Zero(o * o, v * v);
+  {
+    Matrix virtual_row(v, v);
+    std::vector<double> buffer(g.virtual_read_buffer_size());
+    Index a = 0, c = 0;
+    for (const auto& block : g.virtual_blocks()) {
+      const double* values = g.read_virtual_block(block, buffer.data());
+      for (auto p = block.begin; p < block.end; ++p) {
+        auto square = virtual_row.topLeftCorner(a + 1, a + 1);
+        square.setZero();
+        // Use the lower triangle of the unordered-pair matrix. The missing
+        // pair exchange is restored by the coupled (i,a) <-> (j,b) permutation.
+        for (Index b = 0; b <= a; ++b) {
+          const Index last = b == a ? c : b;
+          for (Index d = 0; d <= last; ++d) {
+            const double value = *values++;
+            square(b, d) = square(d, b) = b == a && d == c ? .5 * value : value;
+          }
+        }
+        particles.middleCols(a * v, a + 1).noalias() +=
+            tau_ij.middleCols(c * v, a + 1) * square;
+        if (a != c)
+          particles.middleCols(c * v, a + 1).noalias() +=
+              tau_ij.middleCols(a * v, a + 1) * square;
+        if (++c > a) {
+          ++a;
+          c = 0;
+        }
+      }
+    }
+  }
+
+  // The two T1 corrections to the particle ladder are a coupled permutation.
+  Matrix ovvv(v * v, o), contracted(o * o, o);
+  for (Index a = 0; a < v; ++a) {
+    for (Index c = 0; c < v; ++c)
+      for (Index d = 0; d < v; ++d)
+        for (Index k = 0; k < o; ++k)
+          ovvv(c * v + d, k) = g.mixed(k, o + d, o + a, o + c);
+    contracted.noalias() = tau_ij * ovvv;
+    particles.middleCols(a * v, v).noalias() -= contracted * t1;
+  }
+  for (Index i = 0; i < o; ++i)
+    for (Index j = 0; j < o; ++j)
+      for (Index a = 0; a < v; ++a)
+        for (Index b = 0; b < v; ++b)
+          next(i * v + a, j * v + b) +=
+              particles(i * o + j, a * v + b) + particles(j * o + i, b * v + a);
+}
+
+double correlation_energy(const Matrix& fock, const Matrix& t1, const Matrix& t2,
+                           const CcsdIntegrals& g) {
+  const Index o = t1.rows(), v = t1.cols();
+  double energy = 2 * fock.topRightCorner(o, v).cwiseProduct(t1).sum();
+  for (Index i = 0; i < o; ++i)
+    for (Index j = 0; j < o; ++j)
+      for (Index a = 0; a < v; ++a)
+        for (Index b = 0; b < v; ++b)
+          energy += (2 * g.mixed(i, o + a, j, o + b) - g.mixed(i, o + b, j, o + a)) *
+                    (t2(i * v + a, j * v + b) + t1(i, a) * t1(j, b));
+  return energy;
+}
+
+Matrix denominators(const Matrix& fock, Index occupied, Index virtuals) {
+  Matrix result(occupied, virtuals);
+  for (Index i = 0; i < occupied; ++i)
+    for (Index a = 0; a < virtuals; ++a)
+      result(i, a) = fock(i, i) - fock(occupied + a, occupied + a);
+  return result;
+}
+
+void initialize_amplitudes(const Matrix& fock, const CcsdIntegrals& g, CcsdResult& result) {
+  const auto o = result.occupied, v = result.virtuals;
+  const Matrix gaps = denominators(fock, o, v);
+  result.t1 = fock.topRightCorner(o, v).cwiseQuotient(gaps);
+  result.t2.resize(result.t1.size(), result.t1.size());
+  for (Index i = 0; i < o; ++i)
+    for (Index j = 0; j < o; ++j)
+      for (Index a = 0; a < v; ++a)
+        for (Index b = 0; b < v; ++b)
+          result.t2(i * v + a, j * v + b) = g.mixed(i, o + a, j, o + b) /
+                                               (gaps(i, a) + gaps(j, b));
+}
+
+Eigen::VectorXd pack_amplitudes(const Matrix& t1, const Matrix& t2) {
+  const auto ov = t1.size();
+  Eigen::VectorXd packed(ov + triangular_size(ov));
+  packed.head(ov) = Eigen::Map<const Eigen::VectorXd>(t1.data(), ov);
+  Index offset = ov;
+  for (Index i = 0; i < ov; ++i) {
+    packed.segment(offset, i + 1) = t2.row(i).head(i + 1).transpose();
+    offset += i + 1;
+  }
+  return packed;
+}
+
+void unpack_amplitudes(const Eigen::VectorXd& packed, Matrix& t1, Matrix& t2) {
+  const auto ov = t1.size();
+  Eigen::Map<Eigen::VectorXd>(t1.data(), ov) = packed.head(ov);
+  Index offset = ov;
+  for (Index i = 0; i < ov; ++i) {
+    t2.row(i).head(i + 1) = packed.segment(offset, i + 1).transpose();
+    t2.col(i).head(i) = packed.segment(offset, i);
+    offset += i + 1;
+  }
+}
+
+std::size_t iteration_bytes(std::size_t o, std::size_t v) {
+  const auto ov = checked_product(o, v);
+  const auto ov_square = checked_product(ov, ov);
+  const auto oo = checked_product(o, o);
+  const auto vv = checked_product(v, v);
+  const auto packed = checked_sum(ov, triangular_size(ov));
+  // Current/trial amplitudes and the largest simultaneous tensor intermediates.
+  const auto doubles = checked_product(11, ov_square);
+  const auto intermediates = checked_sum(checked_product(oo, oo),
+      checked_sum(checked_product(ov, checked_sum(o, v)),
+                  checked_product(8, checked_sum(oo, checked_sum(ov, vv)))));
+  const auto diis_vectors = checked_product(2 * diis_history + 3, packed);
+  return checked_product(checked_sum(checked_sum(doubles, intermediates), diis_vectors),
+                         sizeof(double));
+}
+
+}  // namespace
+
+void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& t2,
+                            CcsdIntegrals& g, Matrix& next_t1, Matrix& next_t2) {
+  const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
+  const Matrix tau = make_tau(t1, t2);
+  const auto f = build_fock_intermediates(fock, t1, tau, g);
+  const Matrix fock_ov = fock.topRightCorner(o, v);
+  update_singles(fock_ov, t1, t2, tau, f, g, next_t1);
+
+  next_t2.resize(ov, ov);
+  for (Index i = 0; i < o; ++i)
+    for (Index a = 0; a < v; ++a)
+      for (Index j = 0; j < o; ++j)
+        for (Index b = 0; b < v; ++b)
+          next_t2(i * v + a, j * v + b) = g.mixed(i, o + a, j, o + b);
+  {
+    Matrix sym(ov, ov);
+    add_fock_and_singles_terms(fock_ov, t1, t2, f, g, sym);
+    add_particle_hole_terms(t1, t2, g, sym);
+    next_t2 += sym + sym.transpose();
+  }
+  add_pair_ladders(t1, tau, g, next_t2);
+
+  const Matrix gaps = denominators(fock, o, v);
+  next_t1.array() /= gaps.array();
+  for (Index ia = 0; ia < ov; ++ia) {
+    for (Index jb = 0; jb <= ia; ++jb) {
+      const double value = (.5 * next_t2(ia, jb) + .5 * next_t2(jb, ia)) /
+                            (gaps.data()[ia] + gaps.data()[jb]);
+      next_t2(ia, jb) = next_t2(jb, ia) = value;
+    }
+  }
+}
+
+CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
+                                 const CcsdOptions& options, const ProgressCallback& progress,
+                                 CcsdStorageLimits limits) {
+  if (!reference.converged)
+    throw std::invalid_argument("CCSD requires a converged RHF reference");
+  if (options.max_iterations < 1 || !std::isfinite(options.energy_convergence) ||
+      !std::isfinite(options.amplitude_convergence) ||
+      options.energy_convergence <= 0 || options.amplitude_convergence <= 0)
+    throw std::invalid_argument("CCSD requires positive iteration and convergence limits");
+  const auto n_mo = reference.coefficients.cols();
+  if (integrals.molecule().multiplicity != 1 || integrals.electron_count() % 2 != 0 ||
+      reference.coefficients.rows() != integrals.overlap().rows() ||
+      reference.orbital_energies.size() != n_mo ||
+      reference.occupied != integrals.electron_count() / 2 || reference.occupied > n_mo ||
+      !reference.coefficients.allFinite() || !reference.orbital_energies.allFinite() ||
+      !std::isfinite(reference.energy))
+    throw std::invalid_argument("CCSD reference does not match the AO basis and electron count");
+
+  CcsdResult result;
+  if (options.frozen_core)
+    result.frozen = count_frozen_core_orbitals(integrals.molecule().atoms, integrals.basis_name(),
+                                              integrals.ecp_core_electrons());
+  if (result.frozen > reference.occupied)
+    throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
+  result.occupied = reference.occupied - result.frozen;
+  result.virtuals = n_mo - reference.occupied;
+  if (result.occupied == 0 || result.virtuals == 0) {
+    result.converged = true;
+    return result;
+  }
+
+  const ScopedThreads scope(integrals.threads());
+  const auto workspace = iteration_bytes(result.occupied, result.virtuals);
+  const std::size_t n_ao = integrals.overlap().rows();
+  const std::size_t n_active = n_mo - result.frozen;
+  const auto ao_square = checked_product(n_ao, n_ao);
+  const auto active_coefficients = checked_product(n_ao, n_active);
+  const auto fock_workspace = checked_product(sizeof(double), std::max(
+      checked_sum(active_coefficients, checked_product(ao_square, integrals.threads() + 3)),
+      checked_sum(checked_sum(checked_product(2, ao_square), checked_product(2, active_coefficients)),
+                  checked_product(n_active, n_active))));
+  const auto minimum_workspace = std::max(workspace, fock_workspace);
+  if (minimum_workspace > options.memory_bytes)
+    throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
+                             std::to_string(minimum_workspace) + " bytes)");
+  const Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
+  Matrix fock;
+  {
+    const auto occupied = reference.coefficients.leftCols(reference.occupied);
+    const Matrix density = occupied * occupied.transpose();
+    Matrix fock_ao = integrals.rhf_fock_contribution(density);
+    fock_ao += integrals.core_hamiltonian();
+    const Matrix transformed = fock_ao * coefficients;
+    fock.noalias() = coefficients.transpose() * transformed;
+  }
+  if (!fock.allFinite() || fock.diagonal().tail(result.virtuals).minCoeff() -
+                           fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
+    throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");
+
+  auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options, workspace,
+                               limits, progress);
+  initialize_amplitudes(fock, g, result);
+  std::optional<libint2::DIIS<Eigen::VectorXd>> diis(std::in_place, 1, diis_history);
+  auto packed = pack_amplitudes(result.t1, result.t2);
+  double previous_energy = correlation_energy(fock, result.t1, result.t2, g);
+  Matrix next_t1, next_t2;
+  while (result.iterations < options.max_iterations) {
+    const auto start = Clock::now();
+    const auto io_before = g.virtual_io();
+    ++result.iterations;
+    ccsd_update_amplitudes(fock, result.t1, result.t2, g, next_t1, next_t2);
+    result.energy = correlation_energy(fock, result.t1, result.t2, g);
+    const double energy_change = std::abs(result.energy - previous_energy);
+    auto trial = pack_amplitudes(next_t1, next_t2);
+    Eigen::VectorXd residual = trial - packed;
+    const double norm = residual.stableNorm();
+    if (!std::isfinite(result.energy) || !std::isfinite(energy_change) || !std::isfinite(norm))
+      throw std::runtime_error("CCSD produced a non-finite energy or amplitude residual");
+    const auto io_after = g.virtual_io();
+    if (progress) progress(CcsdIteration{result.iterations, result.energy, energy_change, norm,
+        io_after.bytes_read - io_before.bytes_read, io_after.seconds - io_before.seconds,
+        std::chrono::duration<double>(Clock::now() - start).count()});
+    if (energy_change <= options.energy_convergence && norm <= options.amplitude_convergence) {
+      result.converged = true;
+      break;
+    }
+    if (result.iterations == options.max_iterations) break;
+    previous_energy = result.energy;
+
+    try {
+      diis->extrapolate(trial, residual);
+    } catch (const std::domain_error&) {
+      trial.setConstant(std::numeric_limits<double>::quiet_NaN());
+    }
+    if (!trial.allFinite()) {
+      diis.emplace(1, diis_history);
+      trial = pack_amplitudes(next_t1, next_t2);
+    }
+    packed.swap(trial);
+    unpack_amplitudes(packed, result.t1, result.t2);
+  }
+  return result;
+}
+
+}  // namespace tscf::detail
+
+namespace tscf {
+
+CcsdResult run_ccsd(const AoIntegrals& integrals, const RhfResult& reference,
+                    const CcsdOptions& options, const ProgressCallback& progress) {
+  return detail::run_ccsd_with_storage(integrals, reference, options, progress, {});
+}
+
+}  // namespace tscf

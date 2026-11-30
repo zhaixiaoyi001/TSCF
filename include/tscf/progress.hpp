@@ -54,10 +54,36 @@ struct Mp2BatchPlan {
   std::size_t virtual_orbitals;
 };
 
+struct CcsdIntegralPlan {
+  std::size_t half_transform_volumes;
+  std::size_t virtual_volumes;
+  std::size_t half_transform_block_bytes;
+  std::size_t virtual_block_bytes;
+  std::size_t peak_disk_bytes;
+};
+
+struct CcsdIntegralProgress {
+  std::size_t bytes_read;
+  std::size_t bytes_written;
+  double io_seconds;
+  double elapsed_seconds;
+};
+
+struct CcsdIteration {
+  int iteration;
+  double energy;  // Correlation energy in hartree.
+  double energy_change;
+  double amplitude_residual;
+  std::size_t bytes_read;
+  double io_seconds;
+  double elapsed_seconds;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfStage, SadAtomicNonconvergence,
-                                   FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan>;
+                                   FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
+                                   CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration>;
 
 // Events are delivered synchronously on the calling thread. An empty callback
 // disables reporting.

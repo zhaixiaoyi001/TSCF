@@ -200,6 +200,27 @@ void read_mp2_options(Input& input, Mp2Options& options) {
   input.fail("expected %end for %mp2 block");
 }
 
+void read_ccsd_options(Input& input, CcsdOptions& options) {
+  bool seen_core_mode = false;
+  while (input.next()) {
+    const auto tokens = words(input.line);
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const auto token = lowercase(tokens[i]);
+      if (token == "%end") {
+        if (i + 1 != tokens.size()) input.fail("unexpected text following %end");
+        if (!seen_core_mode) input.fail("%ccsd block requires full or frozen-core");
+        return;
+      }
+      if (token != "full" && token != "frozen-core")
+        input.fail("unknown CCSD option '" + tokens[i] + "' (blocks end with %end)");
+      if (seen_core_mode) input.fail("duplicate or conflicting CCSD core mode");
+      options.frozen_core = token == "frozen-core";
+      seen_core_mode = true;
+    }
+  }
+  input.fail("expected %end for %ccsd block");
+}
+
 void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::path& directory) {
   std::unordered_set<int> elements;
   const auto start = input.line.find_first_of(" \t\r");
@@ -263,11 +284,14 @@ Job read_job(const std::filesystem::path& filename) {
   Input input(filename);
   Job job{};
   read_method_and_basis(input, job);
+  if (job.method == Method::ccsd)
+    job.ccsd.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
   job.threads = read_threads(input);
   job.memory_limit = apply_memory_limit(read_memory(input));
   read_charge_and_multiplicity(input, job.molecule);
 
   bool seen_mp2 = false;
+  bool seen_ccsd = false;
   bool seen_ecp = false;
   while (input.next()) {
     if (input.line.empty()) continue;
@@ -283,6 +307,12 @@ Job read_job(const std::filesystem::path& filename) {
       if (job.method != Method::mp2) input.fail("%mp2 options require the MP2 method");
       seen_mp2 = true;
       read_mp2_options(input, job.mp2);
+    } else if (marker == "%ccsd") {
+      if (lowercase(input.line) != "%ccsd") input.fail("%ccsd must be on its own line");
+      if (seen_ccsd) input.fail("duplicate %ccsd block");
+      if (job.method != Method::ccsd) input.fail("%ccsd options require the CCSD method");
+      seen_ccsd = true;
+      read_ccsd_options(input, job.ccsd);
     } else if (marker == "%ecp") {
       if (seen_ecp) input.fail("duplicate %ecp block");
       seen_ecp = true;

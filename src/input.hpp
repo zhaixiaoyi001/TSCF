@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
 
 #include <filesystem>
@@ -15,6 +16,7 @@ struct Job {
   int threads;
   std::size_t memory_limit;
   Mp2Options mp2;
+  CcsdOptions ccsd;
 };
 
 Job read_job(const std::filesystem::path& filename);
