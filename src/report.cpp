@@ -1,0 +1,197 @@
+#include "report.hpp"
+
+#include <iomanip>
+#include <ostream>
+#include <utility>
+
+namespace tscf {
+namespace {
+
+std::string_view skip_message(Mp2SkipReason reason) {
+  switch (reason) {
+    case Mp2SkipReason::no_active_occupied: return "no active occupied orbitals";
+    case Mp2SkipReason::no_virtual: return "no virtual orbitals";
+    case Mp2SkipReason::none: return {};
+  }
+  return {};
+}
+
+struct FormatProgress {
+  std::ostream& output;
+
+  void operator()(const ShellPairsStarted&) const {
+    output << "Computing non-negligible shell pairs ... " << std::flush;
+  }
+
+  void operator()(const ShellPairsCompleted& event) const {
+    output << event.retained << " of " << event.total << " (" << event.elapsed_seconds << " s)\n";
+  }
+
+  void operator()(const SchwarzBoundsStarted& event) const {
+    output << "computing Schwarz bound prerequisites (kernel=" << event.kernel << ") ... ";
+  }
+
+  void operator()(const SchwarzBoundsCompleted& event) const {
+    output << "done (" << event.elapsed_seconds << " s)" << std::endl;
+  }
+
+  void operator()(const OverlapConditioning& event) const {
+    output << "overlap condition number = " << event.condition_number;
+    if (event.dropped > 0)
+      output << " (dropped " << event.dropped << " "
+             << (event.dropped > 1 ? "fns" : "fn") << " to reduce to "
+             << event.conditioned_number << ")";
+    output << '\n';
+  }
+
+  void operator()(ScfStage stage) const {
+    switch (stage) {
+      case ScfStage::sad_started:
+        output << "Forming SAD initial guess\n";
+        break;
+      case ScfStage::sad_completed:
+        output << "SAD initial guess complete\n\n"
+               << "Iter         E(HF)                 D(E)/E         RMS([F,D])/nn       Time(s)\n";
+        break;
+      case ScfStage::incremental_fock_started:
+        output << "== started incremental fock build\n";
+        break;
+      case ScfStage::incremental_fock_reset:
+        output << "== reset incremental fock build\n";
+        break;
+    }
+  }
+
+  void operator()(const SadAtomicNonconvergence& event) const {
+    output << "Atomic RHF for SAD did not converge for Z=" << event.atomic_number
+           << " after " << event.iterations << " iterations. Using the lowest-energy density.\n";
+  }
+
+  void operator()(const FockPrecision& event) const {
+    output << "compute_2body_fock:precision = " << event.requested << std::endl;
+    output << "will set Engine::precision as low as = " << event.engine << std::endl;
+  }
+
+  void operator()(const FockIntegralCount& event) const {
+    output << "# of integrals = " << event.integrals << std::endl;
+  }
+
+  void operator()(const ScfIteration& event) const {
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    output << std::setw(4) << event.iteration << std::fixed << std::setprecision(12)
+           << std::setw(22) << event.energy << std::scientific
+           << std::setw(22) << event.relative_energy_change
+           << std::setw(22) << event.normalized_commutator
+           << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds << '\n';
+    output.flags(flags);
+    output.precision(digits);
+  }
+
+  void operator()(const Mp2BatchPlan& event) const {
+    output << "Starting MP2 AO-to-MO transformation (virtual batch width "
+           << event.width << " of " << event.virtual_orbitals << ")\n";
+  }
+};
+
+ProgressCallback stream_progress(std::ostream* output) {
+  if (!output) return {};
+  return [output](const ProgressEvent& event) { std::visit(FormatProgress{*output}, event); };
+}
+
+}  // namespace
+
+namespace cli {
+
+ProgressCallback Report::progress_callback() const { return stream_progress(&output_); }
+
+void Report::usage(std::string_view program) const {
+  output_ << "Usage: " << program << " job.inp\n\n"
+          << "Start with ! METHOD BASIS (either order), then %np N, %mem NMB or NGB,\n"
+          << "and two integers for charge and multiplicity. End with coordinates in\n"
+          << "angstrom, enclosed by two standalone %xyz lines.\n\n"
+          << "Methods: HF (RHF), MP2. CCSD is reserved for future use.\n"
+          << "Before the coordinates, optional blocks end with %end.\n"
+          << "Put %mp2 on its own line, followed by full or frozen-core (default)\n"
+          << "and optionally natural-orbitals. Use %ecp for ELEMENT=FILE entries.\n";
+}
+
+void Report::resources(int threads, std::size_t memory_limit) const {
+  output_ << "Requested threads = " << threads << '\n'
+          << "Process address-space limit = " << memory_limit << " bytes\n";
+}
+
+void Report::molecule(const AoIntegrals& integrals) const {
+  output_ << "# of electrons = " << integrals.electron_count() << '\n';
+  const auto& cores = integrals.ecp_core_electrons();
+  for (std::size_t i = 0; i < cores.size(); ++i) {
+    if (cores[i] != 0)
+      output_ << "ECP on atom " << i + 1 << " replaces " << cores[i] << " core electrons\n";
+  }
+  output_ << std::fixed << std::setprecision(12)
+          << "Nuclear repulsion energy = " << integrals.nuclear_repulsion() << '\n'
+          << "orbital basis set rank = " << integrals.overlap().rows() << '\n';
+}
+
+void Report::rhf_result(const RhfResult& result) const {
+  output_ << "** Hartree-Fock energy = " << result.energy << '\n';
+}
+
+void Report::mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const {
+  if (mp2.skip_reason != Mp2SkipReason::none)
+    output_ << "** MP2 skipped: " << skip_message(mp2.skip_reason) << '\n';
+  output_ << "** MP2 mode = " << (frozen_core ? "Frozen core" : "Full") << '\n'
+          << "** Frozen occupied orbitals = " << mp2.frozen << '\n'
+          << "** Correlated occupied orbitals = " << mp2.occupied << '\n'
+          << "** MP2 correction energy = " << mp2.energy << '\n'
+          << "** Total energy = " << hf.energy + mp2.energy << '\n';
+}
+
+void Report::hf_orbitals_written(std::string_view filename) const {
+  output_ << "wrote HF orbitals to " << filename << '\n';
+}
+
+void Report::mp2_natural_orbitals_written(std::string_view filename) const {
+  output_ << "wrote MP2 natural orbitals to " << filename << '\n';
+}
+
+void Report::unsupported_method(std::string_view method) const {
+  output_ << method << " is not implemented\n";
+}
+
+void Report::rhf_not_converged(int iterations) const {
+  output_ << "RHF did not converge in " << iterations << " iterations\n";
+}
+
+void Report::mp2_natural_orbitals_skipped(Mp2SkipReason reason) const {
+  output_ << "Cannot export MP2 natural orbitals: MP2 was skipped (" << skip_message(reason)
+          << ")\n";
+}
+
+void Report::memory_error() const { error("Memory allocation failed within the %mem process limit"); }
+void Report::unknown_error() const { error("Unknown calculation error"); }
+void Report::error(std::string_view message) const { output_ << message << '\n'; }
+
+}  // namespace cli
+
+// Stream-based calls use the same formatter as the CLI.
+AoIntegrals::AoIntegrals(Molecule molecule, BasisOptions basis, int threads, std::ostream* log)
+    : AoIntegrals(std::move(molecule), std::move(basis), threads, stream_progress(log)) {}
+
+Matrix AoIntegrals::sad_guess(std::ostream* log) const { return sad_guess(stream_progress(log)); }
+
+Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precision,
+                                          std::ostream* log) const {
+  return rhf_fock_contribution(density, precision, stream_progress(log));
+}
+
+RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options, std::ostream* log) {
+  return run_rhf(integrals, options, stream_progress(log));
+}
+
+Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
+                  const Mp2Options& options, std::ostream* log) {
+  return run_mp2(integrals, reference, options, stream_progress(log));
+}
+
+}  // namespace tscf

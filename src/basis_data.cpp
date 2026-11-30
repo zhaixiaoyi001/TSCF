@@ -1,0 +1,304 @@
+#include "basis_data.hpp"
+
+#include <algorithm>
+#include <cctype>
+#include <cmath>
+#include <fstream>
+#include <locale>
+#include <sstream>
+#include <stdexcept>
+#include <string_view>
+#include <unordered_map>
+
+namespace tscf::detail {
+namespace {
+
+constexpr std::string_view angular_labels = "spdfghijklmno";
+
+std::string lowercase(std::string text) {
+  std::transform(text.begin(), text.end(), text.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  return text;
+}
+
+std::string basis_filename(std::string name) {
+  name = lowercase(std::move(name));
+  if (name == "sbkjc") return "sbkjc-vdz";
+  if (name == "6-31g*" || name == "6-31g(d)") return "6-31g-star";
+  if (name == "lan2dz") return "lanl2dz";
+  if (name == "lan2tz") return "lanl2tz";
+  if (name.empty() || name.find_first_of("/\\") != std::string::npos)
+    throw std::invalid_argument("Expected an orbital basis name, got '" + name + "'");
+  return name;
+}
+
+class Gaussian94Input {
+ public:
+  explicit Gaussian94Input(const std::string& path) : path_(path), stream_(path) {
+    if (!stream_) throw std::runtime_error("Could not open Gaussian94 basis file " + path_);
+  }
+
+  bool next() {
+    while (std::getline(stream_, line)) {
+      ++line_number_;
+      const auto comment = line.find('!');
+      if (comment != std::string::npos) line.erase(comment);
+      const auto start = line.find_first_not_of(" \t\r");
+      if (start == std::string::npos) continue;
+      line.erase(line.find_last_not_of(" \t\r") + 1);
+      line.erase(0, start);
+      return true;
+    }
+    if (stream_.bad()) fail("could not read basis file");
+    return false;
+  }
+
+  void require_next(const char* description) {
+    if (!next()) fail(std::string("unexpected end of file while reading ") + description);
+  }
+
+  template <typename... Fields>
+  void read_fields(const char* description, bool fortran_numbers, Fields&... fields) const {
+    auto text = line;
+    if (fortran_numbers) {
+      std::replace(text.begin(), text.end(), 'D', 'E');
+      std::replace(text.begin(), text.end(), 'd', 'e');
+    }
+    std::istringstream record(text);
+    record.imbue(std::locale::classic());
+    std::string extra;
+    if (!(record >> ... >> fields) || record >> extra)
+      fail(std::string("invalid ") + description);
+  }
+
+  [[noreturn]] void fail(const std::string& message) const {
+    throw std::runtime_error(path_ + ':' + std::to_string(line_number_) + ": " + message);
+  }
+
+  std::string line;
+
+ private:
+  std::string path_;
+  std::ifstream stream_;
+  size_t line_number_ = 0;
+};
+
+struct ElementEcp {
+  int core_electrons = 0;
+  libecpint::ECP potential;
+};
+
+using ElementShells = std::vector<std::vector<Shell>>;
+using ElementEcps = std::unordered_map<int, ElementEcp>;
+
+Shell make_orbital_shell(libint2::svector<double> exponents, int l, bool pure,
+                         libint2::svector<double> coefficients) {
+  // Embed primitive normalization, preserving the tabulated contraction.
+  // Libint's optional unit normalization would also rescale the contraction.
+  constexpr double sqrt_pi_cubed = 5.56832799683170784528481798212;
+  for (size_t p = 0; p < exponents.size(); ++p) {
+    const double twice_exponent = 2 * exponents[p];
+    const double alpha_power = std::pow(twice_exponent, l + 1) * std::sqrt(twice_exponent);
+    const double norm = std::sqrt(std::pow(2, l) * alpha_power /
+        (sqrt_pi_cubed * libint2::math::df_Kminus1_real<double>(2 * l)));
+    coefficients[p] *= norm;
+  }
+  return Shell(std::move(exponents), {{l, pure, std::move(coefficients)}}, {}, false);
+}
+
+void read_shells(Gaussian94Input& input, const std::string& basis,
+                 std::vector<Shell>& shells) {
+  const bool cartesian = basis == "lanl2dz" || basis == "lanl2tz";
+  const bool cartesian_d = basis == "6-31g" || basis == "6-31g-star";
+  while (input.line != "****") {
+    std::string type;
+    int count;
+    std::string scale_field;
+    input.read_fields("shell header", false, type, count, scale_field);
+    std::replace(scale_field.begin(), scale_field.end(), 'D', 'E');
+    std::replace(scale_field.begin(), scale_field.end(), 'd', 'e');
+    std::istringstream scale_input(scale_field);
+    scale_input.imbue(std::locale::classic());
+    double scale;
+    std::string extra;
+    if (!(scale_input >> scale) || scale_input >> extra || count <= 0 ||
+        !std::isfinite(scale) || scale <= 0.0)
+      input.fail("invalid shell primitive count or exponent scale");
+
+    type = lowercase(std::move(type));
+    const bool sp = type == "sp";
+    const auto angular = angular_labels.find(type.front());
+    if (!sp && (type.size() != 1 || angular == std::string_view::npos))
+      input.fail("unsupported orbital shell type '" + type + "'");
+    const int l = static_cast<int>(angular);
+    libint2::svector<double> exponents, coefficients, p_coefficients;
+    for (int i = 0; i < count; ++i) {
+      input.require_next("orbital primitive");
+      double exponent, coefficient, p_coefficient = 0.0;
+      if (sp)
+        input.read_fields("SP primitive", true, exponent, coefficient, p_coefficient);
+      else
+        input.read_fields("orbital primitive", true, exponent, coefficient);
+      exponent *= scale * scale;
+      if (exponent <= 0.0 || !std::isfinite(exponent) ||
+          !std::isfinite(coefficient) || !std::isfinite(p_coefficient))
+        input.fail("invalid orbital exponent or coefficient");
+      exponents.push_back(exponent);
+      coefficients.push_back(coefficient);
+      if (sp) p_coefficients.push_back(p_coefficient);
+    }
+
+    if (sp) {
+      shells.push_back(make_orbital_shell(exponents, 0, false, std::move(coefficients)));
+      shells.push_back(make_orbital_shell(std::move(exponents), 1, false,
+                                         std::move(p_coefficients)));
+    } else {
+      const bool pure = l > 1 && !cartesian && !(l == 2 && cartesian_d);
+      shells.push_back(make_orbital_shell(std::move(exponents), l, pure,
+                                         std::move(coefficients)));
+    }
+    input.require_next("orbital shell or **** separator");
+  }
+  if (shells.empty()) input.fail("empty orbital basis block");
+}
+
+ElementEcp read_ecp(Gaussian94Input& input, int z, const std::string& symbol) {
+  std::string name;
+  int local_l;
+  ElementEcp ecp;
+  ecp.potential.atom_id = 0;
+  input.read_fields("ECP header", false, name, local_l, ecp.core_electrons);
+  if (lowercase(name) != lowercase(symbol) + "-ecp" ||
+      local_l < 0 || local_l > LIBECPINT_MAX_L ||
+      ecp.core_electrons < 0 || ecp.core_electrons >= z)
+    input.fail("invalid ECP header for " + symbol);
+
+  // Gaussian94 places the local channel first, then the l-local differences.
+  const std::string local_label(1, angular_labels[local_l]);
+  for (int block = 0; block <= local_l; ++block) {
+    const int l = block == 0 ? local_l : block - 1;
+    const std::string channel(1, angular_labels[l]);
+    const auto expected_label = block == 0 ? local_label : channel + '-' + local_label;
+    const auto ul_label = block == 0 ? local_label + "-ul" : channel + "-ul";
+    std::string label, potential;
+    input.require_next("ECP angular momentum channel");
+    input.read_fields("ECP angular momentum channel", false, label, potential);
+    label = lowercase(std::move(label));
+    if ((label != expected_label && label != ul_label) || lowercase(potential) != "potential")
+      input.fail("expected ECP channel '" + expected_label + " potential'");
+
+    int count;
+    input.require_next("ECP primitive count");
+    input.read_fields("ECP primitive count", false, count);
+    if (count < 0) input.fail("negative ECP primitive count");
+    // Keep the local angular momentum even when the local potential is zero.
+    if (block == 0 && count == 0) ecp.potential.addPrimitive(2, l, 1.0, 0.0, false);
+    for (int i = 0; i < count; ++i) {
+      int power;
+      double exponent, coefficient;
+      input.require_next("ECP primitive");
+      input.read_fields("ECP primitive", true, power, exponent, coefficient);
+      if (power < 0 || power > 4 || exponent < 0.0 ||
+          !std::isfinite(exponent) || !std::isfinite(coefficient))
+        input.fail("invalid ECP radial power, exponent or coefficient");
+      ecp.potential.addPrimitive(power, l, exponent, coefficient, false);
+    }
+  }
+  ecp.potential.sort();
+  return ecp;
+}
+
+std::pair<ElementShells, ElementEcps> read_basis_file(const std::string& path,
+                                                     const std::string& name) {
+  Gaussian94Input input(path);
+  ElementShells shells(libint2::chemistry::get_element_info().size() + 1);
+  ElementEcps ecps;
+  bool started = false;
+  while (input.next()) {
+    if (!started && input.line == "****") continue;
+    started = true;
+    std::string symbol;
+    int terminator;
+    input.read_fields("element header", false, symbol, terminator);
+    const int z = atomic_number(symbol);
+    if (z == 0 || terminator != 0) input.fail("invalid element header for '" + symbol + "'");
+    input.require_next("orbital shell or ECP header");
+    if (lowercase(input.line).find("-ecp") != std::string::npos || !ecps.empty()) {
+      if (shells[z].empty()) input.fail("ECP for " + symbol + " has no orbital basis block");
+      if (ecps.count(z)) input.fail("duplicate ECP block for " + symbol);
+      ecps.emplace(z, read_ecp(input, z, symbol));
+    } else {
+      if (!shells[z].empty()) input.fail("duplicate orbital basis block for " + symbol);
+      read_shells(input, name, shells[z]);
+    }
+  }
+  return {std::move(shells), std::move(ecps)};
+}
+
+void apply_ecp_overrides(ElementEcps& ecps, const std::vector<Atom>& atoms,
+                         const std::vector<EcpOverride>& options) {
+  std::unordered_map<int, std::string> paths;
+  for (const auto& option : options) {
+    const auto& symbol = option.element;
+    const int z = atomic_number(symbol);
+    if (z == 0) throw std::invalid_argument("Unknown ECP element: " + symbol);
+    if (option.filename.empty())
+      throw std::invalid_argument("Empty ECP filename for " + symbol);
+    if (std::none_of(atoms.begin(), atoms.end(),
+                     [z](const Atom& atom) { return atom.atomic_number == z; }))
+      throw std::invalid_argument("ECP element is absent from the molecule: " + symbol);
+    if (!paths.emplace(z, option.filename).second)
+      throw std::invalid_argument("Duplicate ECP for " + symbol);
+  }
+
+  for (const auto& [z, path] : paths) {
+    try {
+      libecpint::ECPBasis source;
+      source.addECP_from_file(z, {}, path);
+      const int core = source.getECPCore(z);
+      auto& potential = source.getECP(0);
+      if (core < 0 || core >= z || potential.getN() == 0)
+        throw std::invalid_argument("invalid ECP core count or empty scalar potential");
+      potential.atom_id = 0;
+      ecps.insert_or_assign(z, ElementEcp{core, potential});
+    } catch (const std::exception& error) {
+      const auto& symbol = libint2::chemistry::get_element_info().at(z - 1).symbol;
+      throw std::runtime_error("Could not load ECP for " + symbol + " from " + path +
+                               ": " + error.what());
+    }
+  }
+}
+
+}  // namespace
+
+MolecularBasis load_molecular_basis(const BasisOptions& basis,
+                                    const std::vector<Atom>& atoms) {
+  const auto canonical = basis_filename(basis.name);
+  const auto path = std::string(MP2_BASIS_DIR) + '/' + canonical + ".g94";
+  auto [element_shells, element_ecps] = read_basis_file(path, canonical);
+  for (const auto& atom : atoms) {
+    const auto z = atom.atomic_number;
+    if (element_shells.at(z).empty()) {
+      const auto& symbol = libint2::chemistry::get_element_info().at(z - 1).symbol;
+      throw std::runtime_error("Missing orbital basis for " + symbol + " in " + path);
+    }
+  }
+  BasisSet orbitals(atoms, element_shells, basis.name, true);
+  apply_ecp_overrides(element_ecps, atoms, basis.ecp_overrides);
+
+  MolecularEcp ecp;
+  ecp.core_electrons.resize(atoms.size());
+  for (size_t i = 0; i < atoms.size(); ++i) {
+    const auto& atom = atoms[i];
+    const auto definition = element_ecps.find(atom.atomic_number);
+    if (definition == element_ecps.end()) continue;
+    auto potential = definition->second.potential;
+    potential.atom_id = static_cast<int>(i);
+    potential.setPos(atom.x, atom.y, atom.z);
+    ecp.potentials.addECP(potential, potential.atom_id);
+    ecp.core_electrons[i] = definition->second.core_electrons;
+  }
+  return {std::move(orbitals), std::move(ecp)};
+}
+
+}  // namespace tscf::detail

@@ -1,0 +1,22 @@
+#pragma once
+
+#include "tscf/mp2.hpp"
+
+#include <filesystem>
+
+namespace tscf::cli {
+
+enum class Method { rhf, mp2, ccsd };
+
+struct Job {
+  Method method;
+  Molecule molecule;
+  BasisOptions basis;
+  int threads;
+  std::size_t memory_limit;
+  Mp2Options mp2;
+};
+
+Job read_job(const std::filesystem::path& filename);
+
+}  // namespace tscf::cli

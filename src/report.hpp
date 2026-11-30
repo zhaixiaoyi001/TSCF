@@ -1,0 +1,35 @@
+#pragma once
+
+#include "tscf/mp2.hpp"
+
+#include <iosfwd>
+#include <string_view>
+
+namespace tscf::cli {
+
+class Report {
+ public:
+  explicit Report(std::ostream& output) : output_(output) {}
+
+  ProgressCallback progress_callback() const;
+
+  void usage(std::string_view program) const;
+  void resources(int threads, std::size_t memory_limit) const;
+  void molecule(const AoIntegrals& integrals) const;
+  void rhf_result(const RhfResult& result) const;
+  void mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const;
+  void hf_orbitals_written(std::string_view filename) const;
+  void mp2_natural_orbitals_written(std::string_view filename) const;
+
+  void unsupported_method(std::string_view method) const;
+  void rhf_not_converged(int iterations) const;
+  void mp2_natural_orbitals_skipped(Mp2SkipReason reason) const;
+  void memory_error() const;
+  void unknown_error() const;
+  void error(std::string_view message) const;
+
+ private:
+  std::ostream& output_;
+};
+
+}  // namespace tscf::cli
