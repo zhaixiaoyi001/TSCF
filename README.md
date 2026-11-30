@@ -4,14 +4,23 @@ TSCF is a C++ quantum chemistry program for molecular single-point energy calcul
 
 ## Installation
 
-On Linux, install a C++17 compiler with OpenMP support, the OpenMP runtime, CMake 3.18 or later, the Libint2 C++ library, Libecpint 1.1 or later, and Eigen3. Build from the repository root.
+On Linux, install a C++17 compiler with OpenMP support, the OpenMP runtime, CMake 3.18 or later, the Libint2 C++ library, Libecpint 1.1 or later, and Eigen3.
+
+If Libint2 and Libecpint are installed in custom locations, set their installation prefixes before configuring TSCF. Replace the example paths with your actual installation directories.
+
+```sh
+export Libint2_ROOT="$HOME/opt/libint2"
+export ecpint_ROOT="$HOME/opt/libecpint"
+```
+
+You can also pass dependency installation prefixes to CMake through `CMAKE_PREFIX_PATH`.
+
+Build from the repository root.
 
 ```sh
 cmake -S . -B build
-cmake --build build --parallel 1
+cmake --build build
 ```
-
-For dependencies in custom locations, pass their installation prefixes to CMake through `CMAKE_PREFIX_PATH`.
 
 ## Example
 
@@ -29,7 +38,7 @@ Change the first line of the example to `! CCSD aug-cc-pVDZ` for a frozen-core C
 
 ```text
 %ccsd
-full
+    full
 %end
 ```
 
