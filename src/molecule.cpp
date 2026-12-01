@@ -65,7 +65,8 @@ MolecularSystem prepare_molecule(Molecule molecule, const BasisOptions& options)
       repulsion += charges[i].first * charges[j].first / distance;
     }
   }
-  return {std::move(molecule), options.name, std::move(basis), std::move(charges),
+  return {std::move(molecule), options.element_bases.empty() ? options.name : "mixed",
+          std::move(basis), std::move(charges),
           static_cast<int>(electrons), repulsion};
 }
 

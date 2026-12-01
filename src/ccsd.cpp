@@ -2,6 +2,7 @@
 
 #include "array_size.hpp"
 #include "ccsd_integrals.hpp"
+#include "ccsd_triples.hpp"
 #include "correlation_space.hpp"
 #include "execution.hpp"
 
@@ -382,67 +383,10 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
   }
 }
 
-CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
-                                 const CcsdOptions& options, const ProgressCallback& progress,
-                                 CcsdStorageLimits limits) {
-  if (!reference.converged)
-    throw std::invalid_argument("CCSD requires a converged RHF reference");
-  if (options.max_iterations < 1 || !std::isfinite(options.energy_convergence) ||
-      !std::isfinite(options.amplitude_convergence) ||
-      options.energy_convergence <= 0 || options.amplitude_convergence <= 0)
-    throw std::invalid_argument("CCSD requires positive iteration and convergence limits");
-  const auto n_mo = reference.coefficients.cols();
-  if (integrals.molecule().multiplicity != 1 || integrals.electron_count() % 2 != 0 ||
-      reference.coefficients.rows() != integrals.overlap().rows() ||
-      reference.orbital_energies.size() != n_mo ||
-      reference.occupied != integrals.electron_count() / 2 || reference.occupied > n_mo ||
-      !reference.coefficients.allFinite() || !reference.orbital_energies.allFinite() ||
-      !std::isfinite(reference.energy))
-    throw std::invalid_argument("CCSD reference does not match the AO basis and electron count");
+namespace {
 
-  CcsdResult result;
-  if (options.frozen_core)
-    result.frozen = count_frozen_core_orbitals(integrals.molecule().atoms, integrals.basis_name(),
-                                              integrals.ecp_core_electrons());
-  if (result.frozen > reference.occupied)
-    throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
-  result.occupied = reference.occupied - result.frozen;
-  result.virtuals = n_mo - reference.occupied;
-  if (result.occupied == 0 || result.virtuals == 0) {
-    result.converged = true;
-    return result;
-  }
-
-  const ScopedThreads scope(integrals.threads());
-  const auto workspace = iteration_bytes(result.occupied, result.virtuals);
-  const std::size_t n_ao = integrals.overlap().rows();
-  const std::size_t n_active = n_mo - result.frozen;
-  const auto ao_square = checked_product(n_ao, n_ao);
-  const auto active_coefficients = checked_product(n_ao, n_active);
-  const auto fock_workspace = checked_product(sizeof(double), std::max(
-      checked_sum(active_coefficients, checked_product(ao_square, integrals.threads() + 3)),
-      checked_sum(checked_sum(checked_product(2, ao_square), checked_product(2, active_coefficients)),
-                  checked_product(n_active, n_active))));
-  const auto minimum_workspace = std::max(workspace, fock_workspace);
-  if (minimum_workspace > options.memory_bytes)
-    throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
-                             std::to_string(minimum_workspace) + " bytes)");
-  const Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
-  Matrix fock;
-  {
-    const auto occupied = reference.coefficients.leftCols(reference.occupied);
-    const Matrix density = occupied * occupied.transpose();
-    Matrix fock_ao = integrals.rhf_fock_contribution(density);
-    fock_ao += integrals.core_hamiltonian();
-    const Matrix transformed = fock_ao * coefficients;
-    fock.noalias() = coefficients.transpose() * transformed;
-  }
-  if (!fock.allFinite() || fock.diagonal().tail(result.virtuals).minCoeff() -
-                           fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
-    throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");
-
-  auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options, workspace,
-                               limits, progress);
+void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
+                   const CcsdOptions& options, const ProgressCallback& progress) {
   initialize_amplitudes(fock, g, result);
   std::optional<libint2::DIIS<Eigen::VectorXd>> diis(std::in_place, 1, diis_history);
   auto packed = pack_amplitudes(result.t1, result.t2);
@@ -483,7 +427,108 @@ CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& 
     packed.swap(trial);
     unpack_amplitudes(packed, result.t1, result.t2);
   }
-  return result;
+}
+
+struct CoupledClusterResult {
+  CcsdResult ccsd;
+  std::optional<double> triples_energy;
+};
+
+CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const RhfResult& reference,
+                                         const CcsdOptions& options, const ProgressCallback& progress,
+                                         CcsdStorageLimits limits, bool with_triples) {
+  if (!reference.converged)
+    throw std::invalid_argument("CCSD requires a converged RHF reference");
+  if (options.max_iterations < 1 || !std::isfinite(options.energy_convergence) ||
+      !std::isfinite(options.amplitude_convergence) ||
+      options.energy_convergence <= 0 || options.amplitude_convergence <= 0)
+    throw std::invalid_argument("CCSD requires positive iteration and convergence limits");
+  const auto n_mo = reference.coefficients.cols();
+  if (integrals.molecule().multiplicity != 1 || integrals.electron_count() % 2 != 0 ||
+      reference.coefficients.rows() != integrals.overlap().rows() ||
+      reference.orbital_energies.size() != n_mo ||
+      reference.occupied != integrals.electron_count() / 2 || reference.occupied > n_mo ||
+      !reference.coefficients.allFinite() || !reference.orbital_energies.allFinite() ||
+      !std::isfinite(reference.energy))
+    throw std::invalid_argument("CCSD reference does not match the AO basis and electron count");
+
+  CoupledClusterResult job;
+  auto& result = job.ccsd;
+  if (options.frozen_core)
+    result.frozen = count_frozen_core_orbitals(integrals);
+  if (result.frozen > reference.occupied)
+    throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
+  result.occupied = reference.occupied - result.frozen;
+  result.virtuals = n_mo - reference.occupied;
+  if (result.occupied == 0 || result.virtuals == 0) {
+    result.converged = true;
+    if (with_triples) job.triples_energy = 0.0;
+    return job;
+  }
+
+  const ScopedThreads scope(integrals.threads());
+  const int triples_threads = with_triples && result.occupied >= 2 && result.virtuals >= 2
+      ? std::min<Index>(integrals.threads(), result.virtuals - 1) : 0;
+  const auto iteration_workspace = iteration_bytes(result.occupied, result.virtuals);
+  const auto triples_workspace = triples_threads
+      ? triples_workspace_bytes(result.occupied, result.virtuals, triples_threads) : 0;
+  const std::size_t n_ao = integrals.overlap().rows();
+  const std::size_t n_active = n_mo - result.frozen;
+  const auto ao_square = checked_product(n_ao, n_ao);
+  const auto active_coefficients = checked_product(n_ao, n_active);
+  const auto fock_workspace = checked_product(sizeof(double), std::max(
+      checked_sum(active_coefficients, checked_product(ao_square, integrals.threads() + 3)),
+      checked_sum(checked_sum(checked_product(2, ao_square), checked_product(2, active_coefficients)),
+                  checked_product(n_active, n_active))));
+  auto minimum_workspace = std::max({iteration_workspace, triples_workspace, fock_workspace});
+  if (triples_threads)
+    minimum_workspace = std::max(minimum_workspace, semicanonical_workspace_bytes(n_ao, n_active));
+  if (minimum_workspace > options.memory_bytes)
+    throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
+                             std::to_string(minimum_workspace) + " bytes)");
+  Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
+  Matrix fock;
+  {
+    const auto occupied = reference.coefficients.leftCols(reference.occupied);
+    const Matrix density = occupied * occupied.transpose();
+    Matrix fock_ao = integrals.rhf_fock_contribution(density);
+    fock_ao += integrals.core_hamiltonian();
+    const Matrix transformed = fock_ao * coefficients;
+    fock.noalias() = coefficients.transpose() * transformed;
+  }
+  if (triples_threads && fock.allFinite()) semicanonicalize(coefficients, fock, result.occupied);
+  if (!fock.allFinite() || fock.diagonal().tail(result.virtuals).minCoeff() -
+                           fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
+    throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");
+
+  auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options,
+                               iteration_workspace, triples_workspace, limits, progress);
+  iterate_ccsd(fock, g, result, options, progress);
+  if (with_triples && result.converged) {
+    job.triples_energy = 0.0;
+    if (triples_threads) {
+      g.release_virtual_storage();
+      job.triples_energy = ccsd_triples_energy(fock, result.t1, result.t2, g, triples_threads,
+                                              progress);
+    }
+  }
+  return job;
+}
+
+}  // namespace
+
+CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
+                                 const CcsdOptions& options, const ProgressCallback& progress,
+                                 CcsdStorageLimits limits) {
+  return run_coupled_cluster(integrals, reference, options, progress, limits, false).ccsd;
+}
+
+CcsdTResult run_ccsd_t_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
+                                    const CcsdOptions& options, const ProgressCallback& progress,
+                                    CcsdStorageLimits limits) {
+  const auto job = run_coupled_cluster(integrals, reference, options, progress, limits, true);
+  const auto& cc = job.ccsd;
+  return {cc.energy, job.triples_energy, cc.frozen, cc.occupied, cc.virtuals, cc.iterations};
 }
 
 }  // namespace tscf::detail
@@ -493,6 +538,11 @@ namespace tscf {
 CcsdResult run_ccsd(const AoIntegrals& integrals, const RhfResult& reference,
                     const CcsdOptions& options, const ProgressCallback& progress) {
   return detail::run_ccsd_with_storage(integrals, reference, options, progress, {});
+}
+
+CcsdTResult run_ccsd_t(const AoIntegrals& integrals, const RhfResult& reference,
+                       const CcsdOptions& options, const ProgressCallback& progress) {
+  return detail::run_ccsd_t_with_storage(integrals, reference, options, progress, {});
 }
 
 }  // namespace tscf

@@ -95,7 +95,8 @@ std::size_t disk_peak(const IntegralStorage& storage, std::size_t mixed_pairs) {
 
 IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::size_t n_mo,
                              std::size_t occupied, int threads, std::size_t memory,
-                             std::size_t iteration_workspace, CcsdStorageLimits limits) {
+                             std::size_t iteration_workspace, std::size_t triples_workspace,
+                             CcsdStorageLimits limits) {
   if (limits.volume_bytes > ccsd_volume_bytes || limits.block_bytes == 0 ||
       limits.volume_bytes == 0)
     throw std::invalid_argument("Invalid CCSD scratch block or volume size");
@@ -133,9 +134,12 @@ IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::
                                           std::min(min_resident_half, min_disk_half));
   const auto fixed = checked_sum(resident, std::max(min_transform, iteration_workspace));
   const auto min_virtual_block = double_bytes(p_vv);
-  if (memory < fixed || memory - fixed < min_virtual_block)
+  // (T) retains the mixed integrals and releases (vv|vv) before allocating its workspace.
+  const auto minimum = std::max(checked_sum(fixed, min_virtual_block),
+                                checked_sum(resident, triples_workspace));
+  if (memory < minimum)
     throw std::runtime_error("CCSD memory budget is too small for the minimum working set (requires " +
-                             std::to_string(checked_sum(fixed, min_virtual_block)) + " bytes)");
+                             std::to_string(minimum) + " bytes)");
 
   const bool disk_virtuals = virtual_bytes > memory - fixed;
   const auto available = memory - resident - (disk_virtuals ? 0 : virtual_bytes);
@@ -357,15 +361,22 @@ void CcsdIntegrals::release_half_transform_directory() {
   if (!virtual_files_) scratch_.reset();
 }
 
+void CcsdIntegrals::release_virtual_storage() {
+  virtual_files_.reset();
+  scratch_.reset();
+  std::vector<VirtualIntegralBlock>().swap(virtual_blocks_);
+  std::vector<double>().swap(virtual_values_);
+}
+
 CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& coefficients,
                                   std::size_t occupied, const CcsdOptions& options,
-                                  std::size_t iteration_workspace, CcsdStorageLimits limits,
-                                  const ProgressCallback& progress) {
+                                  std::size_t iteration_workspace, std::size_t triples_workspace,
+                                  CcsdStorageLimits limits, const ProgressCallback& progress) {
   const auto start = Clock::now();
   const auto threads = integrals.threads();
   const AoPairSource source(integrals);
   auto storage = plan_storage(source, coefficients.rows(), coefficients.cols(), occupied, threads,
-                              options.memory_bytes, iteration_workspace, limits);
+                              options.memory_bytes, iteration_workspace, triples_workspace, limits);
   auto scratch = storage.peak_disk_bytes ? std::make_unique<ScratchDirectory>(
       options.scratch_directory, storage.peak_disk_bytes) : nullptr;
   if (progress) progress(CcsdIntegralPlan{storage.half_layout.volume_sizes().size(),

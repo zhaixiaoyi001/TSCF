@@ -22,6 +22,7 @@ struct MolecularEcp {
 struct MolecularBasis {
   libint2::BasisSet orbitals;
   MolecularEcp ecp;
+  std::vector<std::string> element_names;  // Indexed by atomic number.
 };
 
 struct MolecularSystem {

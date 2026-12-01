@@ -3,6 +3,8 @@
 #include "array_size.hpp"
 #include "ccsd_integrals.hpp"
 #include "ccsd_scratch.hpp"
+#include "ccsd_triples.hpp"
+#include "correlation_space.hpp"
 
 #include <libint2/atom.h>
 
@@ -113,6 +115,16 @@ void amplitude_update() {
       near(next_t2(j, i), next_t2(i, j), 0, "coupled doubles symmetry");
     }
   }
+
+  // PySCF 2.15.1 ccsd_t_slow.kernel, including the occupied–virtual Fock term.
+  const double triples = tscf::detail::ccsd_triples_energy(fock, t1, t2, integrals, 1, {});
+  near(triples, -.0031514506406567209, 1e-14, "PySCF triples contraction");
+  near(tscf::detail::ccsd_triples_energy(fock, t1, t2, integrals, 2, {}), triples, 1e-15,
+       "single-thread and two-thread triples contraction");
+  auto invalid_fock = fock;
+  invalid_fock(0, 0) = -std::numeric_limits<double>::max();
+  fails_with([&] { tscf::detail::ccsd_triples_energy(invalid_fock, t1, t2, integrals, 1, {}); },
+             "finite, nonzero triples denominators");
 }
 
 void check_energy(const tscf::RhfResult& hf, const tscf::CcsdResult& cc,
@@ -120,6 +132,13 @@ void check_energy(const tscf::RhfResult& hf, const tscf::CcsdResult& cc,
   require(hf.converged && cc.converged, "RHF and CCSD must converge");
   near(hf.energy + cc.energy, total, 1e-7, label);
   near(cc.energy, correlation, 1e-7, label);
+}
+
+void check_triples(const tscf::RhfResult& hf, const tscf::CcsdTResult& cc,
+                   double triples, double total, std::string_view label) {
+  require(hf.converged && cc.triples_energy.has_value(), "RHF and CCSD must converge");
+  near(*cc.triples_energy, triples, 1e-8, label);
+  near(hf.energy + cc.ccsd_energy + *cc.triples_energy, total, 1e-7, label);
 }
 
 void molecular_cases() {
@@ -136,15 +155,37 @@ void molecular_cases() {
   auto bad_reference = h2_rhf;
   bad_reference.converged = false;
   fails_with([&] { tscf::run_ccsd(hydrogen, bad_reference); }, "converged RHF");
+  fails_with([&] { tscf::run_ccsd_t(hydrogen, bad_reference); }, "converged RHF");
+
+  const tscf::AoIntegrals extended_hydrogen(hydrogen.molecule(), {"6-31g"});
+  const auto extended_h2_rhf = tscf::run_rhf(extended_hydrogen);
+  const auto extended_h2 = tscf::run_ccsd_t(extended_hydrogen, extended_h2_rhf);
+  require(extended_h2.occupied == 1 && extended_h2.virtuals == 3 &&
+          extended_h2.triples_energy == 0.0, "two electrons give zero triples correction");
+  check_triples(extended_h2_rhf, extended_h2, 0.0, -1.151672544960219, "H2 PySCF CCSD(T)");
+
+  const tscf::AoIntegrals hydrogen_fluoride({{atom(1, 0, 0, 0), atom(9, 0, 0, .917)}},
+                                            {"sto-3g"});
+  const auto fluoride = tscf::run_ccsd_t(hydrogen_fluoride, tscf::run_rhf(hydrogen_fluoride));
+  require(fluoride.occupied == 4 && fluoride.virtuals == 1 && fluoride.triples_energy == 0.0,
+          "one spatial virtual orbital gives zero triples correction");
 
   const tscf::AoIntegrals helium({{atom(2, 0, 0, 0)}}, {"sto-3g"});
-  const auto he = tscf::run_ccsd(helium, tscf::run_rhf(helium));
+  const auto he_rhf = tscf::run_rhf(helium);
+  const auto he = tscf::run_ccsd(helium, he_rhf);
   require(he.converged && he.virtuals == 0 && he.energy == 0 && he.iterations == 0,
           "empty virtual space");
+  const auto he_triples = tscf::run_ccsd_t(helium, he_rhf);
+  require(he_triples.virtuals == 0 && he_triples.ccsd_energy == 0 &&
+          he_triples.triples_energy == 0.0 && he_triples.iterations == 0,
+          "empty virtual space gives zero triples correction");
   const tscf::AoIntegrals li_ion({{atom(3, 0, 0, 0)}, 1}, {"sto-3g"});
-  const auto li = tscf::run_ccsd(li_ion, tscf::run_rhf(li_ion));
+  const auto li_rhf = tscf::run_rhf(li_ion);
+  const auto li = tscf::run_ccsd(li_ion, li_rhf);
   require(li.converged && li.frozen == 1 && li.occupied == 0 && li.energy == 0,
           "empty active occupied space");
+  require(tscf::run_ccsd_t(li_ion, li_rhf).triples_energy == 0.0,
+          "empty active occupied space gives zero triples correction");
 
   const tscf::AoIntegrals hi({{atom(1, 0, 0, 0), atom(53, 0, 0, 1.61)}}, {"lanl2dz"});
   const auto hi_rhf = tscf::run_rhf(hi);
@@ -152,6 +193,41 @@ void molecular_cases() {
   require(hi.ecp_core_electrons().at(1) == 46 && hi_ccsd.frozen == 0 && hi_ccsd.occupied == 4,
           "HI ECP frozen-core count");
   check_energy(hi_rhf, hi_ccsd, -11.762213418305, -.036129307627, "HI PySCF CCSD");
+  const auto hi_triples = tscf::run_ccsd_t(hi, hi_rhf);
+  require(hi_triples.frozen == 0 && hi_triples.occupied == 4, "HI ECP CCSD(T) orbital counts");
+  check_triples(hi_rhf, hi_triples, -.000154015441759, -11.762367433745773, "HI PySCF CCSD(T)");
+}
+
+void mixed_basis(const fs::path& test_directory) {
+  const tscf::Molecule hi{{atom(1, 0, 0, 0), atom(53, 0, 0, 1.61)}};
+  const tscf::BasisOptions options{"", {}, {{"H", "cc-pVDZ"}, {"i", "cc-pVDZ-PP"}}};
+  const tscf::AoIntegrals integrals(hi, options);
+  require(integrals.basis_name() == "mixed" && integrals.basis_name(1) == "cc-pVDZ" &&
+          integrals.basis_name(53) == "cc-pVDZ-PP", "mixed basis names");
+  fails_with([&] { integrals.basis_name(35); }, "No basis assigned");
+  require(integrals.overlap().rows() == 28 && integrals.electron_count() == 26 &&
+          integrals.ecp_core_electrons() == std::vector<int>{0, 28}, "mixed HI AO basis and ECP");
+  const auto rhf = tscf::run_rhf(integrals);
+  const auto triples = tscf::run_ccsd_t(integrals, rhf);
+  require(triples.frozen == 4 && triples.occupied == 9, "mixed HI frozen and active orbitals");
+  check_triples(rhf, triples, -.002381651218176, -295.37583200212214, "mixed HI PySCF CCSD(T)");
+
+  const tscf::Molecule ibr{{atom(53, 0, 0, 0), atom(35, 0, 0, 2.47)}};
+  const tscf::BasisOptions ibr_options{"", {}, {{"I", "cc-pvdz-pp"}, {"Br", "6-311G"}}};
+  const tscf::AoIntegrals ibr_integrals(ibr, ibr_options);
+  require(ibr_integrals.ecp_core_electrons() == std::vector<int>{28, 0},
+          "ECP comes only from the basis selected for each element");
+  require(tscf::detail::count_frozen_core_orbitals(ibr_integrals) == 18,
+          "I ECP and Br Pople frozen-core rules both apply");
+
+  const auto override_path = test_directory / "iodine.ecp";
+  // A minimal potential with a different core count to exercise override precedence.
+  std::ofstream(override_path) << "ecp,i,46,0\n1\n2,1.0,-1.0\n";
+  auto override_options = options;
+  override_options.ecp_overrides.push_back({"I", override_path.string()});
+  const tscf::AoIntegrals overridden(hi, override_options);
+  require(overridden.ecp_core_electrons() == std::vector<int>{0, 46} &&
+          overridden.electron_count() == 8, "explicit ECP overrides the selected basis ECP");
 }
 
 void water_storage(const fs::path& test_directory) {
@@ -244,6 +320,82 @@ void water_storage(const fs::path& test_directory) {
   }, "preparing scratch directory");
 }
 
+void water_triples(const fs::path& test_directory) {
+  const tscf::AoIntegrals water({{atom(8, 0, -.07579, 0), atom(1, .86681, .60144, 0),
+                                  atom(1, -.86681, .60144, 0)}}, {"aug-cc-pvdz"});
+  const auto rhf = tscf::run_rhf(water);
+  tscf::CcsdOptions options;
+  options.scratch_directory = test_directory / "triples-scratch";
+  const auto frozen = tscf::run_ccsd_t(water, rhf, options);
+  check_triples(rhf, frozen, -.006424476847020, -76.249321102091713,
+                "water frozen-core PySCF CCSD(T)");
+  require(frozen.frozen == 1 && frozen.occupied == 4 && frozen.virtuals == 36,
+          "water frozen-core CCSD(T) orbital counts");
+
+  auto full_options = options;
+  full_options.frozen_core = false;
+  const auto full = tscf::run_ccsd_t(water, rhf, full_options);
+  check_triples(rhf, full, -.006453854903863, -76.251408012916428,
+                "water full PySCF CCSD(T)");
+  require(full.frozen == 0 && full.occupied == 5 && full.virtuals == 36,
+          "water full CCSD(T) orbital counts");
+  require(!fs::exists(options.scratch_directory), "in-memory triples must not create scratch");
+
+  auto incomplete_options = options;
+  incomplete_options.max_iterations = 1;
+  const auto incomplete = tscf::run_ccsd_t(water, rhf, incomplete_options,
+      [](const tscf::ProgressEvent& event) {
+        require(!std::holds_alternative<tscf::CcsdTriplesStarted>(event) &&
+                !std::holds_alternative<tscf::CcsdTriplesCompleted>(event),
+                "triples require converged CCSD");
+      });
+  require(!incomplete.triples_energy && incomplete.iterations == 1 &&
+          std::isfinite(incomplete.ccsd_energy), "unconverged CCSD(T) result");
+
+  auto rotated = rhf;
+  Matrix rotation(2, 2);
+  rotation << .8, .6, -.6, .8;
+  rotated.coefficients.middleCols(frozen.frozen, 2) *= rotation;
+  rotated.coefficients.rightCols(2) *= rotation;
+  const tscf::AoIntegrals threaded_water(water.molecule(), {"aug-cc-pvdz"}, 2);
+  int triples_threads = 0;
+  const auto threaded = tscf::run_ccsd_t(threaded_water, rotated, options,
+      [&](const tscf::ProgressEvent& event) {
+        if (const auto* start = std::get_if<tscf::CcsdTriplesStarted>(&event))
+          triples_threads = start->threads;
+      });
+  require(threaded.triples_energy && triples_threads == 2, "two-thread triples run must complete");
+  near(threaded.ccsd_energy, frozen.ccsd_energy, 1e-10, "CCSD after active orbital rotation");
+  near(*threaded.triples_energy, *frozen.triples_energy, 1e-10,
+       "triples after active orbital rotation and two-thread run");
+
+  auto invalid = options;
+  invalid.memory_bytes = 64;
+  fails_with([&] { tscf::run_ccsd_t(water, rhf, invalid); }, "memory budget");
+
+  options.memory_bytes = 5 * 1024 * 1024;
+  const tscf::detail::CcsdStorageLimits small_volumes{64 * 1024, 256 * 1024};
+  int transforms = 0, starts = 0, completions = 0;
+  const auto disk = tscf::detail::run_ccsd_t_with_storage(water, rhf, options,
+      [&](const tscf::ProgressEvent& event) {
+        if (const auto* plan = std::get_if<tscf::CcsdIntegralPlan>(&event)) {
+          require(plan->half_transform_volumes > 1 && plan->virtual_volumes > 1,
+                  "triples test must exercise multi-volume CCSD storage");
+          ++transforms;
+        } else if (std::holds_alternative<tscf::CcsdTriplesStarted>(event)) {
+          require(fs::is_empty(options.scratch_directory), "release CCSD scratch before triples");
+          ++starts;
+        } else if (std::holds_alternative<tscf::CcsdTriplesCompleted>(event)) {
+          require(starts == 1, "triples progress event order");
+          ++completions;
+        }
+      }, small_volumes);
+  require(disk.triples_energy && transforms == 1 && starts == 1 && completions == 1,
+          "disk CCSD(T) must complete with one integral transform");
+  near(disk.ccsd_energy, frozen.ccsd_energy, 1e-10, "disk and memory CCSD in triples run");
+  near(*disk.triples_energy, *frozen.triples_energy, 1e-10, "disk and memory triples correction");
+}
+
 void scratch_offsets(const fs::path& path) {
   namespace detail = tscf::detail;
   const detail::ScratchDirectory scratch(path, 0);
@@ -273,8 +425,10 @@ int main() {
     const tscf::detail::ScratchDirectory suite(fs::temp_directory_path(), 0);
     amplitude_update();
     molecular_cases();
+    mixed_basis(suite.path());
     scratch_offsets(suite.path());
     water_storage(suite.path());
+    water_triples(suite.path());
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';
     return 1;

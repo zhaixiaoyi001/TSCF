@@ -1,24 +1,5 @@
-/*
- *  Original file: hartree-fock++.cc
- *  Modified by Xiaoyi Zhai, code for MP2 energy calculation was added.
- *  Copyright (C) 2004-2026 Edward F. Valeev
- *
- *  This file is part of Libint library.
- *
- *  Libint library is free software: you can redistribute it and/or modify
- *  it under the terms of the GNU Lesser General Public License as published by
- *  the Free Software Foundation, either version 3 of the License, or
- *  (at your option) any later version.
- *
- *  Libint library is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU Lesser General Public License for more details.
- *
- *  You should have received a copy of the GNU Lesser General Public License
- *  along with Libint library.  If not, see <http://www.gnu.org/licenses/>.
- *
- */
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
 #include "tscf/mp2.hpp"
 
@@ -104,9 +85,7 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
 
   Mp2Result result;
   if (options.frozen_core)
-    result.frozen = detail::count_frozen_core_orbitals(integrals.molecule().atoms,
-                                              integrals.basis_name(),
-                                              integrals.ecp_core_electrons());
+    result.frozen = detail::count_frozen_core_orbitals(integrals);
   if (result.frozen > reference.occupied)
     throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
   result.occupied = reference.occupied - result.frozen;

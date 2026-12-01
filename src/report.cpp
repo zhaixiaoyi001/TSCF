@@ -126,6 +126,15 @@ struct FormatProgress {
     output.flags(flags);
     output.precision(digits);
   }
+
+  void operator()(const CcsdTriplesStarted& event) const {
+    output << "Starting CCSD(T) triples correction with " << event.threads << " thread(s)\n"
+           << std::flush;
+  }
+
+  void operator()(const CcsdTriplesCompleted& event) const {
+    output << "CCSD(T) triples correction completed in " << event.elapsed_seconds << " s\n";
+  }
 };
 
 ProgressCallback stream_progress(std::ostream* output) {
@@ -141,14 +150,17 @@ ProgressCallback Report::progress_callback() const { return stream_progress(&out
 
 void Report::usage(std::string_view program) const {
   output_ << "Usage: " << program << " job.inp\n\n"
-          << "Start with ! METHOD BASIS (either order), then %np N, %mem NMB or NGB,\n"
+          << "Start with ! METHOD BASIS (either order) or ! METHOD with a %basis block.\n"
+          << "Then give %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
-          << "Methods: HF (RHF), MP2, CCSD.\n"
+          << "Methods: HF (RHF), MP2, CCSD, CCSD(T).\n"
           << "Before the coordinates, optional blocks end with %end.\n"
+          << "In %basis, write one comma-separated element list and one basis name\n"
+          << "per line. Every element in the geometry requires an assignment.\n"
           << "Put %mp2 on its own line, followed by full or frozen-core (default)\n"
-          << "and optionally natural-orbitals. The %ccsd block accepts full or frozen-core\n"
-          << "(default). Use %ecp for ELEMENT=FILE entries.\n";
+          << "and optionally natural-orbitals. For CCSD and CCSD(T), the %ccsd block\n"
+          << "accepts full or frozen-core (default). Use %ecp for ELEMENT=FILE entries.\n";
 }
 
 void Report::resources(int threads, std::size_t memory_limit) const {
@@ -188,6 +200,16 @@ void Report::ccsd_result(const RhfResult& hf, const CcsdResult& ccsd, bool froze
           << "** Correlated occupied orbitals = " << ccsd.occupied << '\n'
           << "** CCSD correlation energy = " << ccsd.energy << '\n'
           << "** Total energy = " << hf.energy + ccsd.energy << '\n';
+}
+
+void Report::ccsd_t_result(const RhfResult& hf, const CcsdTResult& ccsd_t, bool frozen_core) const {
+  const double triples = ccsd_t.triples_energy.value();
+  output_ << "** CCSD(T) mode = " << (frozen_core ? "Frozen core" : "Full") << '\n'
+          << "** Frozen occupied orbitals = " << ccsd_t.frozen << '\n'
+          << "** Correlated occupied orbitals = " << ccsd_t.occupied << '\n'
+          << "** CCSD correlation energy = " << ccsd_t.ccsd_energy << '\n'
+          << "** (T) correction energy = " << triples << '\n'
+          << "** Total energy = " << hf.energy + ccsd_t.ccsd_energy + triples << '\n';
 }
 
 void Report::hf_orbitals_written(std::string_view filename) const {

@@ -46,6 +46,13 @@ AoIntegrals& AoIntegrals::operator=(AoIntegrals&&) noexcept = default;
 
 const Molecule& AoIntegrals::molecule() const { return impl_->system.molecule; }
 const std::string& AoIntegrals::basis_name() const { return impl_->system.basis_name; }
+const std::string& AoIntegrals::basis_name(int atomic_number) const {
+  const auto& names = impl_->system.basis.element_names;
+  if (atomic_number <= 0 || static_cast<size_t>(atomic_number) >= names.size() ||
+      names[atomic_number].empty())
+    throw std::invalid_argument("No basis assigned to atomic number " + std::to_string(atomic_number));
+  return names[atomic_number];
+}
 const libint2::BasisSet& AoIntegrals::basis() const { return impl_->system.basis.orbitals; }
 const std::vector<int>& AoIntegrals::ecp_core_electrons() const {
   return impl_->system.basis.ecp.core_electrons;

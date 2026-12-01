@@ -79,11 +79,15 @@ struct CcsdIteration {
   double elapsed_seconds;
 };
 
+struct CcsdTriplesStarted { int threads; };
+struct CcsdTriplesCompleted { double elapsed_seconds; };
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfStage, SadAtomicNonconvergence,
                                    FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
-                                   CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration>;
+                                   CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
+                                   CcsdTriplesStarted, CcsdTriplesCompleted>;
 
 // Events are delivered synchronously on the calling thread. An empty callback
 // disables reporting.

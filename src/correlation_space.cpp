@@ -1,24 +1,5 @@
-/*
- *  Original file: hartree-fock++.cc
- *  Modified by Xiaoyi Zhai, code for MP2 energy calculation was added.
- *  Copyright (C) 2004-2026 Edward F. Valeev
- *
- *  This file is part of Libint library.
- *
- *  Libint library is free software: you can redistribute it and/or modify
- *  it under the terms of the GNU Lesser General Public License as published by
- *  the Free Software Foundation, either version 3 of the License, or
- *  (at your option) any later version.
- *
- *  Libint library is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU Lesser General Public License for more details.
- *
- *  You should have received a copy of the GNU Lesser General Public License
- *  along with Libint library.  If not, see <http://www.gnu.org/licenses/>.
- *
- */
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
 #include "correlation_space.hpp"
 
@@ -27,18 +8,21 @@
 #include <stdexcept>
 
 namespace tscf::detail {
+namespace {
 
-Eigen::Index count_frozen_core_orbitals(const std::vector<libint2::Atom>& atoms,
-                               const std::string& basisname,
-                               const std::vector<int>& core_electrons) {
+bool uses_g2_core(std::string_view basis_name) {
   std::string basis_family;
-  for (const unsigned char ch : basisname) {
+  for (const unsigned char ch : basis_name) {
     if (ch != '+') basis_family += static_cast<char>(std::tolower(ch));
   }
-  const bool freeze_g2 = basis_family.rfind("6-31g", 0) == 0 ||
-                         basis_family.rfind("6-311g", 0) == 0 ||
-                         basis_family.rfind("mc-311g", 0) == 0;
+  return basis_family.rfind("6-31g", 0) == 0 ||
+         basis_family.rfind("6-311g", 0) == 0 ||
+         basis_family.rfind("mc-311g", 0) == 0;
+}
 
+}  // namespace
+
+Eigen::Index count_frozen_core_orbitals(const AoIntegrals& integrals) {
   struct CoreRange {
     int last_atomic_number;
     int default_count;
@@ -63,6 +47,8 @@ Eigen::Index count_frozen_core_orbitals(const std::vector<libint2::Atom>& atoms,
       {118, 55, 55},  // Nh-Og
   };
 
+  const auto& atoms = integrals.molecule().atoms;
+  const auto& core_electrons = integrals.ecp_core_electrons();
   Eigen::Index count = 0;
   for (size_t i = 0; i < atoms.size(); ++i) {
     const auto z = atoms[i].atomic_number;
@@ -73,6 +59,8 @@ Eigen::Index count_frozen_core_orbitals(const std::vector<libint2::Atom>& atoms,
     if (z < 1 || range == std::end(core_ranges))
       throw std::invalid_argument("Invalid atomic number for frozen core: " +
                                   std::to_string(z));
+    const bool freeze_g2 = range->default_count != range->g2_count &&
+                           uses_g2_core(integrals.basis_name(z));
     const auto all_electron_count = freeze_g2 ? range->g2_count : range->default_count;
     count += std::max(0, all_electron_count - core_electrons[i] / 2);
   }

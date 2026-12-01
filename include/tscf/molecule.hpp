@@ -19,9 +19,15 @@ struct EcpOverride {
   std::string filename;
 };
 
+struct ElementBasis {
+  std::string element;
+  std::string name;
+};
+
 struct BasisOptions {
   std::string name;
   std::vector<EcpOverride> ecp_overrides;
+  std::vector<ElementBasis> element_bases;
 };
 
 // Returns zero for an unrecognized symbol.

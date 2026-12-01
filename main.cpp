@@ -1,24 +1,5 @@
-/*
- *  Original file: hartree-fock++.cc
- *  Modified by Xiaoyi Zhai, code for MP2 energy calculation was added.
- *  Copyright (C) 2004-2026 Edward F. Valeev
- *
- *  This file is part of Libint library.
- *
- *  Libint library is free software: you can redistribute it and/or modify
- *  it under the terms of the GNU Lesser General Public License as published by
- *  the Free Software Foundation, either version 3 of the License, or
- *  (at your option) any later version.
- *
- *  Libint library is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU Lesser General Public License for more details.
- *
- *  You should have received a copy of the GNU Lesser General Public License
- *  along with Libint library.  If not, see <http://www.gnu.org/licenses/>.
- *
- */
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
 #include "input.hpp"
 #include "memory_limit.hpp"
@@ -61,6 +42,14 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
       return 1;
     }
     report.ccsd_result(hf, ccsd, job.ccsd.frozen_core);
+  } else if (job.method == tscf::cli::Method::ccsd_t) {
+    job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    const auto ccsd_t = tscf::run_ccsd_t(integrals, hf, job.ccsd, progress);
+    if (!ccsd_t.triples_energy) {
+      errors.ccsd_not_converged(ccsd_t.iterations);
+      return 1;
+    }
+    report.ccsd_t_result(hf, ccsd_t, job.ccsd.frozen_core);
   }
 
   constexpr auto hf_filename = "hf.molden";

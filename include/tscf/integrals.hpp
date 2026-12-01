@@ -28,7 +28,10 @@ class AoIntegrals {
   AoIntegrals& operator=(AoIntegrals&&) noexcept;
 
   const Molecule& molecule() const;
+  // Returns "mixed" when the basis was specified per element.
   const std::string& basis_name() const;
+  // Throws if this element is absent from the molecule.
+  const std::string& basis_name(int atomic_number) const;
   const libint2::BasisSet& basis() const;
   const std::vector<int>& ecp_core_electrons() const;
   int electron_count() const;

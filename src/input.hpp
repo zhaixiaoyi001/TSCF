@@ -7,7 +7,7 @@
 
 namespace tscf::cli {
 
-enum class Method { rhf, mp2, ccsd };
+enum class Method { rhf, mp2, ccsd, ccsd_t };
 
 struct Job {
   Method method;

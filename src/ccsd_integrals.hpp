@@ -44,6 +44,7 @@ class CcsdIntegrals {
   ScratchIo virtual_io() const;
   const ScratchDirectory* scratch_directory() const { return scratch_.get(); }
   void release_half_transform_directory();
+  void release_virtual_storage();
 
  private:
   std::size_t pair_index(std::size_t p, std::size_t q) const {
@@ -66,12 +67,15 @@ class CcsdIntegrals {
 
 CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& coefficients,
                                   std::size_t occupied, const CcsdOptions& options,
-                                  std::size_t iteration_workspace, CcsdStorageLimits limits,
-                                  const ProgressCallback& progress);
+                                  std::size_t iteration_workspace, std::size_t triples_workspace,
+                                  CcsdStorageLimits limits, const ProgressCallback& progress);
 
 CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
                                  const CcsdOptions& options, const ProgressCallback& progress,
                                  CcsdStorageLimits limits);
+CcsdTResult run_ccsd_t_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
+                                    const CcsdOptions& options, const ProgressCallback& progress,
+                                    CcsdStorageLimits limits);
 
 void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& t2,
                             CcsdIntegrals& integrals, Matrix& next_t1, Matrix& next_t2);

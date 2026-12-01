@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <limits>
+#include <optional>
 
 namespace tscf {
 
@@ -28,8 +29,19 @@ struct CcsdResult {
   Matrix t2;  // (i * virtuals + a, j * virtuals + b), symmetric.
 };
 
+struct CcsdTResult {
+  double ccsd_energy = 0.0;  // CCSD correlation energy in hartree.
+  std::optional<double> triples_energy;  // (T) correction in hartree, absent if CCSD did not converge.
+  Eigen::Index frozen = 0;
+  Eigen::Index occupied = 0;
+  Eigen::Index virtuals = 0;
+  int iterations = 0;
+};
+
 // Reference must be a converged RHF result from the same AO integrals.
 CcsdResult run_ccsd(const AoIntegrals& integrals, const RhfResult& reference,
                     const CcsdOptions& options = {}, const ProgressCallback& progress = {});
+CcsdTResult run_ccsd_t(const AoIntegrals& integrals, const RhfResult& reference,
+                       const CcsdOptions& options = {}, const ProgressCallback& progress = {});
 
 }  // namespace tscf

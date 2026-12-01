@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <locale>
+#include <map>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -25,6 +26,7 @@ std::string basis_filename(std::string name) {
   name = lowercase(std::move(name));
   if (name == "sbkjc") return "sbkjc-vdz";
   if (name == "6-31g*" || name == "6-31g(d)") return "6-31g-star";
+  if (name == "6-311g*" || name == "6-311g(d)") return "6-311g-star";
   if (name == "lan2dz") return "lanl2dz";
   if (name == "lan2tz") return "lanl2tz";
   if (name.empty() || name.find_first_of("/\\") != std::string::npos)
@@ -273,17 +275,51 @@ void apply_ecp_overrides(ElementEcps& ecps, const std::vector<Atom>& atoms,
 
 MolecularBasis load_molecular_basis(const BasisOptions& basis,
                                     const std::vector<Atom>& atoms) {
-  const auto canonical = basis_filename(basis.name);
-  const auto path = std::string(MP2_BASIS_DIR) + '/' + canonical + ".g94";
-  auto [element_shells, element_ecps] = read_basis_file(path, canonical);
+  const bool per_element = !basis.element_bases.empty();
+  if (per_element && !basis.name.empty())
+    throw std::invalid_argument("Specify either a global basis or per-element basis assignments");
+  if (!per_element && basis.name.empty())
+    throw std::invalid_argument("An orbital basis or per-element basis assignments are required");
+
+  const auto& elements = libint2::chemistry::get_element_info();
+  std::vector<std::string> assignments(elements.size() + 1);
+  for (const auto& entry : basis.element_bases) {
+    const int z = atomic_number(entry.element);
+    if (z == 0) throw std::invalid_argument("Unknown basis element '" + entry.element + "'");
+    if (entry.name.empty())
+      throw std::invalid_argument("Empty basis name for '" + entry.element + "'");
+    if (!assignments[z].empty())
+      throw std::invalid_argument("Duplicate basis assignment for '" + entry.element + "'");
+    assignments[z] = entry.name;
+  }
+
+  std::vector<std::string> element_names(elements.size() + 1);
+  std::map<std::string, std::vector<int>> elements_by_basis;
   for (const auto& atom : atoms) {
-    const auto z = atom.atomic_number;
-    if (element_shells.at(z).empty()) {
-      const auto& symbol = libint2::chemistry::get_element_info().at(z - 1).symbol;
-      throw std::runtime_error("Missing orbital basis for " + symbol + " in " + path);
+    const int z = atom.atomic_number;
+    if (!element_names[z].empty()) continue;
+    const auto& name = per_element ? assignments[z] : basis.name;
+    if (name.empty())
+      throw std::invalid_argument("Missing basis assignment for " + elements[z - 1].symbol);
+    elements_by_basis[basis_filename(name)].push_back(z);
+    element_names[z] = name;
+  }
+
+  ElementShells element_shells(elements.size() + 1);
+  ElementEcps element_ecps;
+  for (const auto& [canonical, selected_elements] : elements_by_basis) {
+    const auto path = std::string(MP2_BASIS_DIR) + '/' + canonical + ".g94";
+    auto [shells, ecps] = read_basis_file(path, canonical);
+    for (const int z : selected_elements) {
+      if (shells[z].empty())
+        throw std::runtime_error("Missing orbital basis for " + elements[z - 1].symbol +
+                                 " in " + path);
+      element_shells[z] = std::move(shells[z]);
+      const auto ecp = ecps.find(z);
+      if (ecp != ecps.end()) element_ecps.emplace(z, std::move(ecp->second));
     }
   }
-  BasisSet orbitals(atoms, element_shells, basis.name, true);
+  BasisSet orbitals(atoms, element_shells, per_element ? "mixed" : basis.name, true);
   apply_ecp_overrides(element_ecps, atoms, basis.ecp_overrides);
 
   MolecularEcp ecp;
@@ -298,7 +334,7 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
     ecp.potentials.addECP(potential, potential.atom_id);
     ecp.core_electrons[i] = definition->second.core_electrons;
   }
-  return {std::move(orbitals), std::move(ecp)};
+  return {std::move(orbitals), std::move(ecp), std::move(element_names)};
 }
 
 }  // namespace tscf::detail

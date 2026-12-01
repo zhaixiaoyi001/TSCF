@@ -1,32 +1,17 @@
-/*
- *  Original file: hartree-fock++.cc
- *  Copyright (C) 2004-2026 Edward F. Valeev
- *
- *  This file is part of Libint library.
- *
- *  Libint library is free software: you can redistribute it and/or modify
- *  it under the terms of the GNU Lesser General Public License as published by
- *  the Free Software Foundation, either version 3 of the License, or
- *  (at your option) any later version.
- *
- *  Libint library is distributed in the hope that it will be useful,
- *  but WITHOUT ANY WARRANTY; without even the implied warranty of
- *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
- *  GNU Lesser General Public License for more details.
- *
- *  You should have received a copy of the GNU Lesser General Public License
- *  along with Libint library.  If not, see <http://www.gnu.org/licenses/>.
- *
- */
+// SPDX-License-Identifier: GPL-3.0-only
+// Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
 #include "tscf/orbitals.hpp"
 
 #include "execution.hpp"
 
 #include <Eigen/Eigenvalues>
+#include <libint2/engine.h>
 #include <libint2/lcao/molden.h>
+#include <libint2/solidharmonics.h>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +70,63 @@ void write_atomic_molden(const std::string& filename,
   }
 }
 
+void write_molden(const std::string& filename, const AoIntegrals& integrals,
+                  const Matrix& coefficients, const Eigen::VectorXd& occupations,
+                  const Eigen::VectorXd& energies = {}) {
+  const auto& basis = integrals.basis();
+  constexpr int cartesian = 1, spherical = 2;
+  std::array<int, 5> representations{};
+  for (const auto& shell : basis) {
+    const auto& contraction = shell.contr.front();
+    if (contraction.l >= 2 && contraction.l <= 4)
+      representations[contraction.l] |= contraction.pure ? spherical : cartesian;
+  }
+  const auto mixed = cartesian | spherical;
+  if (std::find(representations.begin(), representations.end(), mixed) == representations.end()) {
+    const libint2::molden::Export exporter(integrals.molecule().atoms, basis, coefficients,
+                                            occupations, energies);
+    write_atomic_molden(filename, exporter, integrals.ecp_core_electrons());
+    return;
+  }
+
+  auto shells = basis.shells();
+  for (auto& shell : shells) {
+    auto& contraction = shell.contr.front();
+    if (contraction.l <= 4 && representations[contraction.l] == mixed) contraction.pure = false;
+  }
+  Matrix expanded(libint2::nbf(shells), coefficients.cols());
+  libint2::Engine overlap(libint2::Operator::overlap, basis.max_nprim(), basis.max_l(), 0);
+  overlap.set_precision(0.0);
+  const auto& first_ao = basis.shell2bf();
+  const auto diagonal = integrals.overlap().diagonal();
+  Eigen::Index row = 0;
+  for (size_t s = 0; s < shells.size(); ++s) {
+    const auto source = coefficients.middleRows(first_ao[s], basis[s].size());
+    const auto shell_size = shells[s].size();
+    auto target = expanded.middleRows(row, shell_size);
+    if (target.rows() == source.rows()) {
+      target = source;
+      target.array().colwise() *= diagonal.segment(first_ao[s], shell_size).array().sqrt();
+    } else {
+      using libint2::solidharmonics::SolidHarmonicsCoefficients;
+      const auto& transform = SolidHarmonicsCoefficients<double>::instance(shells[s].contr.front().l);
+      // Expand the MO in Libint's Cartesian AOs, then convert to unit-norm Molden AOs.
+      target.setZero();
+      for (Eigen::Index m = 0; m < source.rows(); ++m)
+        for (size_t i = 0; i < transform.nnz(m); ++i)
+          target.row(transform.row_idx(m)[i]) += transform.row_values(m)[i] * source.row(m);
+      const auto* buf = overlap.compute(shells[s], shells[s])[0];
+      const Eigen::Map<const Matrix> self_overlap(buf, shell_size, shell_size);
+      target.array().colwise() *= self_overlap.diagonal().array().sqrt();
+    }
+    row += shell_size;
+  }
+
+  const libint2::molden::Export exporter(integrals.molecule().atoms, shells, expanded,
+                                          occupations, energies);
+  write_atomic_molden(filename, exporter, integrals.ecp_core_electrons());
+}
+
 }  // namespace
 
 void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
@@ -96,10 +138,7 @@ void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
     throw std::invalid_argument("HF Molden export requires a matching RHF reference");
   Eigen::VectorXd occupations = Eigen::VectorXd::Zero(n_mo);
   occupations.head(reference.occupied).setConstant(2.0);
-  const libint2::molden::Export exporter(integrals.molecule().atoms, integrals.basis(),
-                                         reference.coefficients, occupations,
-                                         reference.orbital_energies);
-  write_atomic_molden(filename, exporter, integrals.ecp_core_electrons());
+  write_molden(filename, integrals, reference.coefficients, occupations, reference.orbital_energies);
 }
 
 void write_mp2_natural_molden(const std::string& filename,
@@ -147,10 +186,7 @@ void write_mp2_natural_molden(const std::string& filename,
 
   // The default Molden orbital energy is zero. Only occupations have meaning
   // for the eigenvectors of the MP2 density.
-  const libint2::molden::Export exporter(integrals.molecule().atoms, integrals.basis(),
-                                         sorted_coefficients,
-                                         sorted_occupations);
-  write_atomic_molden(filename, exporter, integrals.ecp_core_electrons());
+  write_molden(filename, integrals, sorted_coefficients, sorted_occupations);
 }
 
 }  // namespace tscf

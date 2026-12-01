@@ -92,19 +92,26 @@ std::optional<Method> parse_method(const std::string& token) {
   if (method == "hf" || method == "rhf") return Method::rhf;
   if (method == "mp2") return Method::mp2;
   if (method == "ccsd") return Method::ccsd;
+  if (method == "ccsd(t)") return Method::ccsd_t;
   return std::nullopt;
 }
 
 void read_method_and_basis(Input& input, Job& job) {
-  input.require("a method and basis line starting with !");
+  input.require("a method line starting with !");
   if (input.line.empty() || input.line.front() != '!')
-    input.fail("expected ! followed by a method and a basis");
+    input.fail("expected ! followed by a method and an optional basis");
   const auto tokens = words(input.line.substr(1));
-  if (tokens.size() != 2) input.fail("expected one method and one basis after !");
+  if (tokens.empty() || tokens.size() > 2)
+    input.fail("expected one method and at most one basis after !");
   const auto first = parse_method(tokens[0]);
+  if (tokens.size() == 1) {
+    if (!first) input.fail("unknown method '" + tokens[0] + "'");
+    job.method = *first;
+    return;
+  }
   const auto second = parse_method(tokens[1]);
   if (first.has_value() == second.has_value())
-    input.fail("expected exactly one method (HF, RHF, MP2, or CCSD) and one basis");
+    input.fail("expected exactly one method (HF, RHF, MP2, CCSD, or CCSD(T)) and one basis");
   job.method = first ? *first : *second;
   job.basis.name = first ? tokens[1] : tokens[0];
 }
@@ -221,6 +228,46 @@ void read_ccsd_options(Input& input, CcsdOptions& options) {
   input.fail("expected %end for %ccsd block");
 }
 
+std::string_view trim_field(std::string_view field) {
+  constexpr auto blanks = " \t\r";
+  const auto first = field.find_first_not_of(blanks);
+  if (first == std::string_view::npos) return {};
+  return field.substr(first, field.find_last_not_of(blanks) - first + 1);
+}
+
+void read_basis_options(Input& input, std::vector<ElementBasis>& assignments) {
+  std::unordered_set<int> elements;
+  while (input.next()) {
+    if (input.line.empty()) continue;
+    if (lowercase(input.line) == "%end") {
+      if (assignments.empty()) input.fail("%basis block requires an element and a basis name");
+      return;
+    }
+    if (input.line.front() == '%') input.fail("expected %end for %basis block");
+
+    const std::string_view row(input.line);
+    const auto split = row.find_last_of(" \t\r");
+    if (split == std::string_view::npos)
+      input.fail("expected comma-separated elements followed by a basis name");
+    const std::string basis_name(row.substr(split + 1));
+    if (basis_name.front() == ',' || basis_name.back() == ',')
+      input.fail("expected comma-separated elements followed by a basis name");
+    auto remaining = trim_field(row.substr(0, split));
+    for (;;) {
+      const auto comma = remaining.find(',');
+      const std::string element(trim_field(remaining.substr(0, comma)));
+      if (element.empty()) input.fail("empty element in %basis list");
+      const int z = atomic_number(element);
+      if (z == 0) input.fail("unknown basis element '" + element + "'");
+      if (!elements.insert(z).second) input.fail("duplicate basis assignment for '" + element + "'");
+      assignments.push_back({element, basis_name});
+      if (comma == std::string_view::npos) break;
+      remaining.remove_prefix(comma + 1);
+    }
+  }
+  input.fail("expected %end for %basis block");
+}
+
 void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::path& directory) {
   std::unordered_set<int> elements;
   const auto start = input.line.find_first_of(" \t\r");
@@ -284,7 +331,8 @@ Job read_job(const std::filesystem::path& filename) {
   Input input(filename);
   Job job{};
   read_method_and_basis(input, job);
-  if (job.method == Method::ccsd)
+  const bool coupled_cluster = job.method == Method::ccsd || job.method == Method::ccsd_t;
+  if (coupled_cluster)
     job.ccsd.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
   job.threads = read_threads(input);
   job.memory_limit = apply_memory_limit(read_memory(input));
@@ -298,6 +346,8 @@ Job read_job(const std::filesystem::path& filename) {
     const auto marker = lowercase(input.line.substr(0, input.line.find_first_of(" \t\r")));
     if (marker == "%xyz") {
       if (lowercase(input.line) != "%xyz") input.fail("%xyz must be on its own line");
+      if (job.basis.name.empty() && job.basis.element_bases.empty())
+        input.fail("expected a basis in the ! line or a %basis block");
       read_geometry(input, job.molecule);
       return job;
     }
@@ -310,9 +360,14 @@ Job read_job(const std::filesystem::path& filename) {
     } else if (marker == "%ccsd") {
       if (lowercase(input.line) != "%ccsd") input.fail("%ccsd must be on its own line");
       if (seen_ccsd) input.fail("duplicate %ccsd block");
-      if (job.method != Method::ccsd) input.fail("%ccsd options require the CCSD method");
+      if (!coupled_cluster) input.fail("%ccsd options require CCSD or CCSD(T)");
       seen_ccsd = true;
       read_ccsd_options(input, job.ccsd);
+    } else if (marker == "%basis") {
+      if (lowercase(input.line) != "%basis") input.fail("%basis must be on its own line");
+      if (!job.basis.element_bases.empty()) input.fail("duplicate %basis block");
+      if (!job.basis.name.empty()) input.fail("%basis requires a method-only ! line");
+      read_basis_options(input, job.basis.element_bases);
     } else if (marker == "%ecp") {
       if (seen_ecp) input.fail("duplicate %ecp block");
       seen_ecp = true;

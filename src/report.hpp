@@ -20,6 +20,7 @@ class Report {
   void rhf_result(const RhfResult& result) const;
   void mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const;
   void ccsd_result(const RhfResult& hf, const CcsdResult& ccsd, bool frozen_core) const;
+  void ccsd_t_result(const RhfResult& hf, const CcsdTResult& ccsd_t, bool frozen_core) const;
   void hf_orbitals_written(std::string_view filename) const;
   void mp2_natural_orbitals_written(std::string_view filename) const;
 

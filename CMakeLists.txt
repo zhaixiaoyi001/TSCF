@@ -29,6 +29,7 @@ add_library(tscf_core STATIC
     src/ccsd.cpp
     src/ccsd_integrals.cpp
     src/ccsd_scratch.cpp
+    src/ccsd_triples.cpp
     src/correlation_space.cpp
     src/ecp.cpp
     src/execution.cpp
