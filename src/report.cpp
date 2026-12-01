@@ -16,6 +16,24 @@ std::string_view skip_message(Mp2SkipReason reason) {
   return {};
 }
 
+void write_timing(std::ostream& output, std::string_view label, double seconds) {
+  const auto flags = output.flags();
+  const auto digits = output.precision();
+  output << label << " = " << std::fixed << std::setprecision(5) << seconds << " s\n";
+  output.flags(flags);
+  output.precision(digits);
+}
+
+void write_threshold(std::ostream& output, std::string_view label, double value,
+                     std::string_view unit = {}) {
+  const auto flags = output.flags();
+  const auto digits = output.precision();
+  output << label << " convergence threshold = " << std::scientific << std::setprecision(6)
+         << value << unit << '\n';
+  output.flags(flags);
+  output.precision(digits);
+}
+
 struct FormatProgress {
   std::ostream& output;
 
@@ -67,14 +85,8 @@ struct FormatProgress {
            << " after " << event.iterations << " iterations. Using the lowest-energy density.\n";
   }
 
-  void operator()(const FockPrecision& event) const {
-    output << "compute_2body_fock:precision = " << event.requested << std::endl;
-    output << "will set Engine::precision as low as = " << event.engine << std::endl;
-  }
-
-  void operator()(const FockIntegralCount& event) const {
-    output << "# of integrals = " << event.integrals << std::endl;
-  }
+  void operator()(const FockPrecision&) const {}
+  void operator()(const FockIntegralCount&) const {}
 
   void operator()(const ScfIteration& event) const {
     const auto flags = output.flags();
@@ -128,12 +140,29 @@ struct FormatProgress {
   }
 
   void operator()(const CcsdTriplesStarted& event) const {
-    output << "Starting CCSD(T) triples correction with " << event.threads << " thread(s)\n"
-           << std::flush;
+    output << "=== (T) triples correction ===\n"
+           << "Triples threads = " << event.threads << '\n' << std::flush;
   }
 
   void operator()(const CcsdTriplesCompleted& event) const {
     output << "CCSD(T) triples correction completed in " << event.elapsed_seconds << " s\n";
+  }
+
+  void operator()(const Mp2Timing& event) const {
+    write_timing(output, "MP2 AO-to-MO transformation time", event.ao_to_mo_seconds);
+    write_timing(output, "MP2 correlation energy time", event.energy_seconds);
+    if (event.density_seconds)
+      write_timing(output, "MP2 density matrix time", *event.density_seconds);
+    write_timing(output, "MP2 total wall time", event.elapsed_seconds);
+  }
+
+  void operator()(const CcsdIterationsTiming& event) const {
+    write_timing(output, "CCSD amplitude iteration time", event.elapsed_seconds);
+  }
+
+  void operator()(const CcsdTiming& event) const {
+    write_timing(output, event.with_triples ? "CCSD(T) total wall time" : "CCSD total wall time",
+                 event.elapsed_seconds);
   }
 };
 
@@ -163,9 +192,16 @@ void Report::usage(std::string_view program) const {
           << "accepts full or frozen-core (default). Use %ecp for ELEMENT=FILE entries.\n";
 }
 
-void Report::resources(int threads, std::size_t memory_limit) const {
+void Report::resources(int threads, std::size_t memory_limit, std::size_t basis_functions) const {
+  constexpr double bytes_per_gb = 1024.0 * 1024 * 1024;
+  const auto flags = output_.flags();
+  const auto digits = output_.precision();
   output_ << "Requested threads = " << threads << '\n'
-          << "Process address-space limit = " << memory_limit << " bytes\n";
+          << "Process address-space limit = " << std::defaultfloat << std::setprecision(12)
+          << memory_limit / bytes_per_gb << " GB\n"
+          << "Number of basis functions = " << basis_functions << '\n';
+  output_.flags(flags);
+  output_.precision(digits);
 }
 
 void Report::molecule(const AoIntegrals& integrals) const {
@@ -176,12 +212,35 @@ void Report::molecule(const AoIntegrals& integrals) const {
       output_ << "ECP on atom " << i + 1 << " replaces " << cores[i] << " core electrons\n";
   }
   output_ << std::fixed << std::setprecision(12)
-          << "Nuclear repulsion energy = " << integrals.nuclear_repulsion() << '\n'
-          << "orbital basis set rank = " << integrals.overlap().rows() << '\n';
+          << "Nuclear repulsion energy = " << integrals.nuclear_repulsion() << '\n';
+}
+
+void Report::input_file(std::string_view text) const {
+  output_ << "\n=== INPUT ===\n" << text;
+  if (!text.empty() && text.back() != '\n') output_ << '\n';
+  output_ << '\n';
+}
+
+void Report::rhf_started(const RhfOptions& options) const {
+  output_ << "=== RHF SCF ===\n";
+  write_threshold(output_, "Relative energy change", options.convergence);
+  write_threshold(output_, "Normalized commutator", options.convergence);
+  output_ << std::flush;
+}
+
+void Report::mp2_started() const {
+  output_ << "=== MP2 ===\n" << std::flush;
+}
+
+void Report::ccsd_started(const CcsdOptions& options, bool with_triples) const {
+  output_ << (with_triples ? "=== CCSD(T) ===\n" : "=== CCSD ===\n");
+  write_threshold(output_, "CCSD energy change", options.energy_convergence, " hartree");
+  write_threshold(output_, "CCSD amplitude residual", options.amplitude_convergence);
+  output_ << std::flush;
 }
 
 void Report::rhf_result(const RhfResult& result) const {
-  output_ << "** Hartree-Fock energy = " << result.energy << '\n';
+  output_ << "** Hartree-Fock energy = " << result.energy << "\n\n";
 }
 
 void Report::mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const {
@@ -218,6 +277,10 @@ void Report::hf_orbitals_written(std::string_view filename) const {
 
 void Report::mp2_natural_orbitals_written(std::string_view filename) const {
   output_ << "wrote MP2 natural orbitals to " << filename << '\n';
+}
+
+void Report::job_wall_time(double seconds) const {
+  write_timing(output_, "Total job wall time", seconds);
 }
 
 void Report::rhf_not_converged(int iterations) const {

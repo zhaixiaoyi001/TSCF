@@ -503,7 +503,10 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
 
   auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options,
                                iteration_workspace, triples_workspace, limits, progress);
+  const auto iteration_start = progress ? Clock::now() : Clock::time_point{};
   iterate_ccsd(fock, g, result, options, progress);
+  if (progress) progress(CcsdIterationsTiming{
+      std::chrono::duration<double>(Clock::now() - iteration_start).count()});
   if (with_triples && result.converged) {
     job.triples_energy = 0.0;
     if (triples_threads) {
@@ -520,15 +523,26 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
 CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
                                  const CcsdOptions& options, const ProgressCallback& progress,
                                  CcsdStorageLimits limits) {
-  return run_coupled_cluster(integrals, reference, options, progress, limits, false).ccsd;
+  const auto start = progress ? Clock::now() : Clock::time_point{};
+  auto result = run_coupled_cluster(integrals, reference, options, progress, limits, false).ccsd;
+  if (progress && result.iterations > 0) progress(CcsdTiming{
+      false, std::chrono::duration<double>(Clock::now() - start).count()});
+  return result;
 }
 
 CcsdTResult run_ccsd_t_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
                                     const CcsdOptions& options, const ProgressCallback& progress,
                                     CcsdStorageLimits limits) {
-  const auto job = run_coupled_cluster(integrals, reference, options, progress, limits, true);
-  const auto& cc = job.ccsd;
-  return {cc.energy, job.triples_energy, cc.frozen, cc.occupied, cc.virtuals, cc.iterations};
+  const auto start = progress ? Clock::now() : Clock::time_point{};
+  CcsdTResult result;
+  {
+    const auto job = run_coupled_cluster(integrals, reference, options, progress, limits, true);
+    const auto& cc = job.ccsd;
+    result = {cc.energy, job.triples_energy, cc.frozen, cc.occupied, cc.virtuals, cc.iterations};
+  }
+  if (progress && result.iterations > 0) progress(CcsdTiming{
+      true, std::chrono::duration<double>(Clock::now() - start).count()});
+  return result;
 }
 
 }  // namespace tscf::detail

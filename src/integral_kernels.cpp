@@ -210,7 +210,7 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
   const auto ln_max_engine_precision = std::log(max_engine_precision);
   std::vector<std::vector<size_t>> rows(nshells);
   shellpair_data_t data(nshells);
-  if (progress) progress(ShellPairsStarted{});
+  if (progress) progress(ShellPairsStarted{static_cast<std::size_t>(basis.nbf())});
   libint2::Timers<1> timer;
   timer.start(0);
 

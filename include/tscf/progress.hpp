@@ -2,11 +2,12 @@
 
 #include <cstddef>
 #include <functional>
+#include <optional>
 #include <variant>
 
 namespace tscf {
 
-struct ShellPairsStarted {};
+struct ShellPairsStarted { std::size_t basis_functions = 0; };
 struct ShellPairsCompleted {
   std::size_t retained;
   std::size_t total;
@@ -82,12 +83,29 @@ struct CcsdIteration {
 struct CcsdTriplesStarted { int threads; };
 struct CcsdTriplesCompleted { double elapsed_seconds; };
 
+// Stage times are summed over all virtual batches. The total also covers setup and cleanup.
+struct Mp2Timing {
+  double ao_to_mo_seconds = 0.0;
+  double energy_seconds = 0.0;
+  std::optional<double> density_seconds;
+  double elapsed_seconds = 0.0;
+};
+
+// Includes amplitude initialization and DIIS.
+struct CcsdIterationsTiming { double elapsed_seconds; };
+
+struct CcsdTiming {
+  bool with_triples;  // The requested method is CCSD(T).
+  double elapsed_seconds;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfStage, SadAtomicNonconvergence,
                                    FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
-                                   CcsdTriplesStarted, CcsdTriplesCompleted>;
+                                   CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
+                                   CcsdIterationsTiming, CcsdTiming>;
 
 // Events are delivered synchronously on the calling thread. An empty callback
 // disables reporting.

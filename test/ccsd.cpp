@@ -1,4 +1,5 @@
 #include "tscf/ccsd.hpp"
+#include "tscf/mp2.hpp"
 
 #include "array_size.hpp"
 #include "ccsd_integrals.hpp"
@@ -49,6 +50,10 @@ void fails_with(Work work, std::string_view expected) {
     throw;
   }
   throw std::runtime_error("Expected failure: " + std::string(expected));
+}
+
+bool valid_wall_time(double seconds) {
+  return std::isfinite(seconds) && seconds >= 0.0;
 }
 
 libint2::Atom atom(int z, double x, double y, double length) {
@@ -141,6 +146,40 @@ void check_triples(const tscf::RhfResult& hf, const tscf::CcsdTResult& cc,
   near(hf.energy + cc.ccsd_energy + *cc.triples_energy, total, 1e-7, label);
 }
 
+void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) {
+  auto timed_mp2 = [&](const tscf::Mp2Options& options, bool expect_multiple_batches) {
+    bool planned = false;
+    std::optional<tscf::Mp2Timing> timing;
+    const auto result = tscf::run_mp2(integrals, rhf, options,
+        [&](const tscf::ProgressEvent& event) {
+          if (const auto* plan = std::get_if<tscf::Mp2BatchPlan>(&event)) {
+            require(!planned && !timing, "one MP2 batch plan before timing");
+            require((plan->width < plan->virtual_orbitals) == expect_multiple_batches,
+                    "MP2 test must exercise the expected batch count");
+            planned = true;
+          } else if (const auto* times = std::get_if<tscf::Mp2Timing>(&event)) {
+            require(planned && !timing, "one MP2 timing event after the batch plan");
+            timing = *times;
+          }
+        });
+    require(timing && valid_wall_time(timing->ao_to_mo_seconds) &&
+            valid_wall_time(timing->energy_seconds) && valid_wall_time(timing->elapsed_seconds),
+            "MP2 phase and total times must be finite and nonnegative");
+    require(timing->density_seconds.has_value() == options.compute_density &&
+            valid_wall_time(timing->density_seconds.value_or(0.0)), "optional MP2 density timing");
+    require(timing->elapsed_seconds >= timing->ao_to_mo_seconds + timing->energy_seconds +
+            timing->density_seconds.value_or(0.0), "MP2 total time covers all stages");
+    return result;
+  };
+
+  const auto single_batch = timed_mp2({}, false);
+  tscf::Mp2Options batched_options;
+  batched_options.compute_density = true;
+  batched_options.memory_bytes = 512;  // Fits one virtual orbital per batch for H2/6-31G.
+  const auto batched = timed_mp2(batched_options, true);
+  near(batched.energy, single_batch.energy, 1e-12, "timed MP2 energy across batch sizes");
+}
+
 void molecular_cases() {
   const tscf::AoIntegrals hydrogen({{atom(1, 0, 0, 0), atom(1, 0, 0, .74)}}, {"sto-3g"});
   const auto h2_rhf = tscf::run_rhf(hydrogen);
@@ -149,9 +188,28 @@ void molecular_cases() {
   near(h2_rhf.energy + h2_ccsd.energy, -1.1372838344883, 1e-7, "H2 PySCF FCI");
   tscf::CcsdOptions one_iteration;
   one_iteration.max_iterations = 1;
-  const auto incomplete = tscf::run_ccsd(hydrogen, h2_rhf, one_iteration);
+  int iterations_reported = 0;
+  std::optional<double> iteration_seconds;
+  bool total_reported = false;
+  const auto incomplete = tscf::run_ccsd(hydrogen, h2_rhf, one_iteration,
+      [&](const tscf::ProgressEvent& event) {
+        if (std::holds_alternative<tscf::CcsdIteration>(event)) {
+          require(!iteration_seconds, "CCSD iteration precedes its stage total");
+          ++iterations_reported;
+        } else if (const auto* iterations = std::get_if<tscf::CcsdIterationsTiming>(&event)) {
+          require(iterations_reported == 1 && !iteration_seconds &&
+                  valid_wall_time(iterations->elapsed_seconds), "CCSD iteration stage timing");
+          iteration_seconds = iterations->elapsed_seconds;
+        } else if (const auto* total = std::get_if<tscf::CcsdTiming>(&event)) {
+          require(iteration_seconds && !total_reported && !total->with_triples &&
+                  valid_wall_time(total->elapsed_seconds) && total->elapsed_seconds >= *iteration_seconds,
+                  "CCSD total time follows the iteration stage timing");
+          total_reported = true;
+        }
+      });
   require(!incomplete.converged && incomplete.iterations == 1 && incomplete.t2.allFinite(),
           "one iteration returns finite unconverged amplitudes");
+  require(total_reported, "unconverged CCSD reports total time");
   auto bad_reference = h2_rhf;
   bad_reference.converged = false;
   fails_with([&] { tscf::run_ccsd(hydrogen, bad_reference); }, "converged RHF");
@@ -159,9 +217,22 @@ void molecular_cases() {
 
   const tscf::AoIntegrals extended_hydrogen(hydrogen.molecule(), {"6-31g"});
   const auto extended_h2_rhf = tscf::run_rhf(extended_hydrogen);
-  const auto extended_h2 = tscf::run_ccsd_t(extended_hydrogen, extended_h2_rhf);
+  mp2_timing(extended_hydrogen, extended_h2_rhf);
+  bool skipped_triples_total_reported = false;
+  const auto extended_h2 = tscf::run_ccsd_t(extended_hydrogen, extended_h2_rhf, {},
+      [&](const tscf::ProgressEvent& event) {
+        require(!std::holds_alternative<tscf::CcsdTriplesStarted>(event) &&
+                !std::holds_alternative<tscf::CcsdTriplesCompleted>(event),
+                "skipped triples have no progress events");
+        if (const auto* total = std::get_if<tscf::CcsdTiming>(&event)) {
+          require(!skipped_triples_total_reported && total->with_triples &&
+                  valid_wall_time(total->elapsed_seconds), "CCSD(T) total time with skipped triples");
+          skipped_triples_total_reported = true;
+        }
+      });
   require(extended_h2.occupied == 1 && extended_h2.virtuals == 3 &&
           extended_h2.triples_energy == 0.0, "two electrons give zero triples correction");
+  require(skipped_triples_total_reported, "CCSD(T) reports total time with skipped triples");
   check_triples(extended_h2_rhf, extended_h2, 0.0, -1.151672544960219, "H2 PySCF CCSD(T)");
 
   const tscf::AoIntegrals hydrogen_fluoride({{atom(1, 0, 0, 0), atom(9, 0, 0, .917)}},
@@ -172,10 +243,15 @@ void molecular_cases() {
 
   const tscf::AoIntegrals helium({{atom(2, 0, 0, 0)}}, {"sto-3g"});
   const auto he_rhf = tscf::run_rhf(helium);
-  const auto he = tscf::run_ccsd(helium, he_rhf);
+  const auto unexpected_progress = [](const tscf::ProgressEvent&) {
+    throw std::runtime_error("empty virtual space skips correlation progress");
+  };
+  const auto he_mp2 = tscf::run_mp2(helium, he_rhf, {}, unexpected_progress);
+  require(he_mp2.skip_reason == tscf::Mp2SkipReason::no_virtual, "empty virtual space skips MP2");
+  const auto he = tscf::run_ccsd(helium, he_rhf, {}, unexpected_progress);
   require(he.converged && he.virtuals == 0 && he.energy == 0 && he.iterations == 0,
           "empty virtual space");
-  const auto he_triples = tscf::run_ccsd_t(helium, he_rhf);
+  const auto he_triples = tscf::run_ccsd_t(helium, he_rhf, {}, unexpected_progress);
   require(he_triples.virtuals == 0 && he_triples.ccsd_energy == 0 &&
           he_triples.triples_energy == 0.0 && he_triples.iterations == 0,
           "empty virtual space gives zero triples correction");
@@ -375,22 +451,36 @@ void water_triples(const fs::path& test_directory) {
 
   options.memory_bytes = 5 * 1024 * 1024;
   const tscf::detail::CcsdStorageLimits small_volumes{64 * 1024, 256 * 1024};
-  int transforms = 0, starts = 0, completions = 0;
+  int transforms = 0, starts = 0;
+  std::optional<double> iteration_seconds, triples_seconds;
+  bool total_reported = false;
   const auto disk = tscf::detail::run_ccsd_t_with_storage(water, rhf, options,
       [&](const tscf::ProgressEvent& event) {
         if (const auto* plan = std::get_if<tscf::CcsdIntegralPlan>(&event)) {
           require(plan->half_transform_volumes > 1 && plan->virtual_volumes > 1,
                   "triples test must exercise multi-volume CCSD storage");
           ++transforms;
+        } else if (const auto* iterations = std::get_if<tscf::CcsdIterationsTiming>(&event)) {
+          require(transforms == 1 && !iteration_seconds && valid_wall_time(iterations->elapsed_seconds),
+                  "CCSD iteration stage timing follows integral transformation");
+          iteration_seconds = iterations->elapsed_seconds;
         } else if (std::holds_alternative<tscf::CcsdTriplesStarted>(event)) {
+          require(iteration_seconds && starts == 0, "triples follow the CCSD iteration stage");
           require(fs::is_empty(options.scratch_directory), "release CCSD scratch before triples");
           ++starts;
-        } else if (std::holds_alternative<tscf::CcsdTriplesCompleted>(event)) {
-          require(starts == 1, "triples progress event order");
-          ++completions;
+        } else if (const auto* triples = std::get_if<tscf::CcsdTriplesCompleted>(&event)) {
+          require(starts == 1 && !triples_seconds && valid_wall_time(triples->elapsed_seconds),
+                  "triples timing follows the start event");
+          triples_seconds = triples->elapsed_seconds;
+        } else if (const auto* total = std::get_if<tscf::CcsdTiming>(&event)) {
+          require(iteration_seconds && triples_seconds && !total_reported && total->with_triples &&
+                  valid_wall_time(total->elapsed_seconds) &&
+                  total->elapsed_seconds >= *iteration_seconds + *triples_seconds,
+                  "CCSD(T) total time covers the iterations and triples stages");
+          total_reported = true;
         }
       }, small_volumes);
-  require(disk.triples_energy && transforms == 1 && starts == 1 && completions == 1,
+  require(disk.triples_energy && total_reported,
           "disk CCSD(T) must complete with one integral transform");
   near(disk.ccsd_energy, frozen.ccsd_energy, 1e-10, "disk and memory CCSD in triples run");
   near(*disk.triples_energy, *frozen.triples_energy, 1e-10, "disk and memory triples correction");

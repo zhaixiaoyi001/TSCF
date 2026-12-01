@@ -1,6 +1,18 @@
 file(READ "${INPUT}" water)
 set(suite "${CMAKE_CURRENT_BINARY_DIR}/ccsd-cli-test")
 file(MAKE_DIRECTORY "${suite}/jobs" "${suite}/work")
+set(seconds "[0-9]+[.][0-9][0-9][0-9][0-9][0-9]")
+set(job_timing "Total job wall time = (${seconds}) s")
+string(CONCAT resource_summary "^Requested threads = [0-9]+\n"
+    "Process address-space limit = [0-9]+([.][0-9]+)? GB\n"
+    "Number of basis functions = [1-9][0-9]*\nComputing non-negligible shell pairs")
+string(CONCAT rhf_heading "\n=== RHF SCF ===\n"
+    "Relative energy change convergence threshold = 1[.]000000e-09\n"
+    "Normalized commutator convergence threshold = 1[.]000000e-09\n"
+    "overlap condition number = ")
+set(rhf_end "\n[*][*] Hartree-Fock energy = [^\n]+\n\n[^\n]")
+string(CONCAT ccsd_limits "CCSD energy change convergence threshold = 1[.]000000e-09 hartree\n"
+    "CCSD amplitude residual convergence threshold = 1[.]000000e-07\n")
 
 function(run_case name input)
     file(WRITE "${suite}/jobs/${name}.inp" "${input}")
@@ -10,11 +22,35 @@ function(run_case name input)
     if(NOT status EQUAL 0)
         message(FATAL_ERROR "${name} failed (${status})\n${output}${error}")
     endif()
-    foreach(pattern IN LISTS ARGN)
+    foreach(pattern IN ITEMS "${resource_summary}" "${rhf_heading}" "${rhf_end}" ${ARGN})
         if(NOT output MATCHES "${pattern}")
             message(FATAL_ERROR "${name} is missing pattern '${pattern}'\n${output}${error}")
         endif()
     endforeach()
+    set(input_section "\n=== INPUT ===\n${input}")
+    if(NOT input MATCHES "\n$")
+        string(APPEND input_section "\n")
+    endif()
+    string(APPEND input_section "\n=== RHF SCF ===\n")
+    string(FIND "${output}" "${input_section}" input_position)
+    if(input_position EQUAL -1 OR NOT output MATCHES "\nNuclear repulsion energy = [^\n]+\n\n=== INPUT ===\n")
+        message(FATAL_ERROR "${name} must echo the input between the nuclear energy and RHF heading\n${output}")
+    endif()
+    if(output MATCHES "compute_2body_fock:precision|will set Engine::precision as low as|# of integrals =|orbital basis set rank")
+        message(FATAL_ERROR "${name} printed a removed diagnostic\n${output}")
+    endif()
+    string(REGEX MATCHALL "Total job wall time = " job_lines "${output}")
+    list(LENGTH job_lines job_count)
+    if(NOT job_count EQUAL 1 OR error MATCHES "Total job wall time = " OR
+       NOT output MATCHES "\nwrote [^\n]+[.]molden\n${job_timing}\n$")
+        message(FATAL_ERROR "${name} must report job time once after the last Molden export\n${output}${error}")
+    endif()
+    set(job_seconds "${CMAKE_MATCH_1}")
+    if(output MATCHES "\n(MP2|CCSD|CCSD[(]T[)]) total wall time = (${seconds}) s\n")
+        if(CMAKE_MATCH_2 GREATER job_seconds)
+            message(FATAL_ERROR "${name} job time is shorter than the method time\n${output}")
+        endif()
+    endif()
 endfunction()
 
 function(reject_case name input pattern)
@@ -25,28 +61,50 @@ function(reject_case name input pattern)
     if(status EQUAL 0 OR NOT error MATCHES "${pattern}")
         message(FATAL_ERROR "${name} did not fail as expected (${status})\n${output}${error}")
     endif()
+    string(REGEX MATCHALL "Total job wall time = " job_lines "${error}")
+    list(LENGTH job_lines job_count)
+    if(NOT job_count EQUAL 1 OR output MATCHES "Total job wall time = " OR
+       NOT error MATCHES "\n${job_timing}\n$")
+        message(FATAL_ERROR "${name} must report job time once after the error message\n${output}${error}")
+    endif()
 endfunction()
 
+execute_process(COMMAND "${TSCF}" --help
+    RESULT_VARIABLE help_status OUTPUT_VARIABLE help_output ERROR_VARIABLE help_error)
+if(NOT help_status EQUAL 0 OR NOT help_output MATCHES "^Usage:" OR
+   help_output MATCHES "Total job wall time" OR NOT help_error STREQUAL "")
+    message(FATAL_ERROR "Expected usage without job timing\n${help_output}${help_error}")
+endif()
+
 string(REPLACE "! MP2" "! CCSD" ccsd "${water}")
-run_case(ccsd-frozen "${ccsd}" "Total energy = -76[.]242896[56]")
+run_case(ccsd-frozen "${ccsd}" "Total energy = -76[.]242896[56]"
+    "\n=== CCSD ===\n${ccsd_limits}CCSD AO-to-MO half transform"
+    "CCSD AO-to-MO transformation completed" "CCSD amplitude iteration time = ${seconds} s"
+    "CCSD total wall time = ${seconds} s")
 string(REPLACE "0 1\n" "0 1\n%ccsd\nfull\n%end\n" ccsd_full "${ccsd}")
 run_case(ccsd-full "${ccsd_full}" "Total energy = -76[.]244954[12]")
 
 string(REPLACE "! MP2" "! CCSD(T)" ccsd_t "${water}")
 run_case(ccsd-t-frozen "${ccsd_t}" "CCSD[(]T[)] mode = Frozen core"
+    "\n=== CCSD[(]T[)] ===\n${ccsd_limits}CCSD AO-to-MO half transform"
     "CCSD correlation energy = -0[.]239542" "[(]T[)] correction energy = -0[.]0064244"
-    "Total energy = -76[.]24932" "CCSD[(]T[)] triples correction completed")
+    "Total energy = -76[.]24932" "CCSD amplitude iteration time = ${seconds} s"
+    "\n=== [(]T[)] triples correction ===\nTriples threads = 1\nCCSD[(]T[)] triples correction completed"
+    "CCSD[(]T[)] total wall time = ${seconds} s")
 string(REPLACE "! CCSD aug-cc-pVDZ" "! aug-cc-pVDZ cCsD(t)" ccsd_t_full "${ccsd_full}")
 run_case(ccsd-t-full "${ccsd_t_full}" "CCSD[(]T[)] mode = Full"
     "CCSD correlation energy = -0[.]241600" "[(]T[)] correction energy = -0[.]0064538"
     "Total energy = -76[.]25140")
 
 string(REPLACE "! MP2" "! RHF" rhf "${water}")
-run_case(rhf "${rhf}" "orbital basis set rank = 41" "Hartree-Fock energy = -76[.]0033540")
+run_case(rhf "${rhf}" "Number of basis functions = 41" "Hartree-Fock energy = -76[.]0033540")
 string(REPLACE "! RHF aug-cc-pVDZ" "! RHF" method_only "${rhf}")
 set(group "%BaSiS\n  C, n, o,h AuG-Cc-pVDZ\n  Au unused-basis-name\n%EnD\n")
 string(REPLACE "0 1\n" "0 1\n${group}" grouped "${method_only}")
-run_case(rhf-by-element "${grouped}" "orbital basis set rank = 41" "Hartree-Fock energy = -76[.]0033540")
+string(REGEX REPLACE "%mem [0-9]+GB" "%mem 1536MB" grouped_mb "${grouped}")
+string(REGEX REPLACE "\n$" "" grouped_mb "${grouped_mb}")
+run_case(rhf-by-element "${grouped_mb}" "Process address-space limit = 1[.]5 GB\nNumber of basis functions = 41"
+    "Hartree-Fock energy = -76[.]0033540")
 
 set(hi [=[! CCSD(T)
 %np 1
@@ -61,12 +119,16 @@ H 0 0 0
 I 0 0 1.61
 %xyz
 ]=])
-run_case(hi-mixed "${hi}" "# of electrons = 26" "orbital basis set rank = 28"
+run_case(hi-mixed "${hi}" "# of electrons = 26"
+    "Process address-space limit = 2 GB\nNumber of basis functions = 28"
     "ECP on atom 2 replaces 28 core electrons" "Frozen occupied orbitals = 4"
     "[(]T[)] correction energy = -0[.]00238165" "Total energy = -295[.]37583")
 
 string(REPLACE "0 1\n" "0 1\n%mp2\nnatural-orbitals\n%end\n" mp2 "${water}")
-run_case(mp2 "${mp2}" "Total energy = -76[.]235819[45]")
+run_case(mp2 "${mp2}" "Total energy = -76[.]235819[45]"
+    "\n=== MP2 ===\nStarting MP2 AO-to-MO transformation"
+    "MP2 AO-to-MO transformation time = ${seconds} s" "MP2 correlation energy time = ${seconds} s"
+    "MP2 density matrix time = ${seconds} s" "MP2 total wall time = ${seconds} s")
 foreach(orbitals IN ITEMS hf.molden mp2-no.molden)
     file(READ "${suite}/work/${orbitals}" molden)
     if(NOT molden MATCHES "\\[MO\\]")
@@ -90,7 +152,7 @@ C 0 0 0
 O 0 0 1.128
 %xyz
 ]=])
-run_case(co-mixed "${co}" "orbital basis set rank = 29" "Hartree-Fock energy = -112[.]7468596"
+run_case(co-mixed "${co}\n\t\n" "Number of basis functions = 29" "Hartree-Fock energy = -112[.]7468596"
     "wrote HF orbitals to hf[.]molden" "wrote MP2 natural orbitals to mp2-no[.]molden")
 foreach(orbitals IN ITEMS hf.molden mp2-no.molden)
     file(READ "${suite}/work/${orbitals}" molden)

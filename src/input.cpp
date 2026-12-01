@@ -15,6 +15,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 
 namespace tscf::cli {
 namespace {
@@ -28,16 +29,13 @@ bool whitespace(char ch) { return std::isspace(static_cast<unsigned char>(ch)) !
 
 class Input {
  public:
-  explicit Input(const std::filesystem::path& filename) : filename_(filename), stream_(filename) {
+  explicit Input(const std::filesystem::path& filename)
+      : filename_(filename), stream_(filename, std::ios::binary) {
     if (!stream_) throw std::runtime_error("Could not open input file " + filename_.string());
   }
 
   bool next() {
-    ++line_number_;
-    if (!std::getline(stream_, line)) {
-      if (stream_.bad()) fail("could not read input");
-      return false;
-    }
+    if (!read_line()) return false;
     const auto start = line.find_first_not_of(" \t\r");
     if (start == std::string::npos) {
       line.clear();
@@ -52,6 +50,11 @@ class Input {
     if (!next()) fail("expected " + std::string(description));
   }
 
+  std::string take_text() {
+    while (read_line()) {}
+    return std::move(text_);
+  }
+
   [[noreturn]] void fail(const std::string& message) const {
     throw std::invalid_argument(filename_.string() + ":" + std::to_string(line_number_) +
                                 ": " + message);
@@ -60,8 +63,20 @@ class Input {
   std::string line;
 
  private:
+  bool read_line() {
+    ++line_number_;
+    if (!std::getline(stream_, line)) {
+      if (stream_.bad()) fail("could not read input");
+      return false;
+    }
+    text_ += line;
+    if (!stream_.eof()) text_ += '\n';
+    return true;
+  }
+
   std::filesystem::path filename_;
   std::ifstream stream_;
+  std::string text_;
   size_t line_number_ = 0;
 };
 
@@ -349,6 +364,7 @@ Job read_job(const std::filesystem::path& filename) {
       if (job.basis.name.empty() && job.basis.element_bases.empty())
         input.fail("expected a basis in the ! line or a %basis block");
       read_geometry(input, job.molecule);
+      job.input_text = input.take_text();
       return job;
     }
     if (marker == "%mp2") {

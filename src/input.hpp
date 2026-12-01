@@ -4,6 +4,7 @@
 #include "tscf/mp2.hpp"
 
 #include <filesystem>
+#include <string>
 
 namespace tscf::cli {
 
@@ -17,6 +18,7 @@ struct Job {
   std::size_t memory_limit;
   Mp2Options mp2;
   CcsdOptions ccsd;
+  std::string input_text;
 };
 
 Job read_job(const std::filesystem::path& filename);

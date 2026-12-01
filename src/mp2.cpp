@@ -8,6 +8,7 @@
 #include "execution.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -15,6 +16,9 @@
 namespace tscf {
 
 namespace {
+
+using Clock = std::chrono::steady_clock;
+using Seconds = std::chrono::duration<double>;
 
 void accumulate_mp2_density(const std::vector<double>& mo_ints,
                             const Eigen::VectorXd& eps, size_t first_b,
@@ -69,10 +73,9 @@ size_t mp2_batch_width(size_t n_ao, size_t n_occ, size_t n_virt,
   return std::min(n_virt, (options.memory_bytes - fixed) / per_virtual);
 }
 
-}  // namespace
-
-Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
-                  const Mp2Options& options, const ProgressCallback& progress) {
+Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
+                      const Mp2Options& options, const ProgressCallback& progress,
+                      Mp2Timing& timing) {
   if (!reference.converged)
     throw std::invalid_argument("MP2 requires a converged RHF reference");
   const auto n_ao = integrals.overlap().rows();
@@ -112,16 +115,21 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   const Eigen::VectorXd eps = reference.orbital_energies.tail(n_occ + n_virt);
   Matrix amplitudes, spin_adapted;
   if (options.compute_density) {
+    timing.density_seconds = 0.0;
     result.density.setZero(n_occ + n_virt, n_occ + n_virt);
     amplitudes.resize(n_occ, n_virt);
     spin_adapted.resize(n_occ, n_virt);
   }
   if (progress) progress(Mp2BatchPlan{batch_width, n_virt});
+  const auto now = [&progress] { return progress ? Clock::now() : Clock::time_point{}; };
 
   for (size_t first_b = 0; first_b < n_virt; first_b += batch_width) {
     const size_t width = std::min(batch_width, n_virt - first_b);
     const size_t o_batch = n_occ * width;
+    const auto transform_start = now();
     const auto mo_ints = transform_ovov(integrals, C_occ, C_virt, first_b, width);
+    const auto energy_start = now();
+    timing.ao_to_mo_seconds += Seconds(energy_start - transform_start).count();
     double batch_energy = 0.0;
 #pragma omp parallel for num_threads(threads) reduction(+:batch_energy) collapse(2)
     for (size_t i = 0; i < n_occ; ++i) {
@@ -137,11 +145,16 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
       }
     }
     result.energy += batch_energy;
-    if (options.compute_density)
+    const auto energy_end = now();
+    timing.energy_seconds += Seconds(energy_end - energy_start).count();
+    if (options.compute_density) {
       accumulate_mp2_density(mo_ints, eps, first_b, width, amplitudes, spin_adapted,
                              result.density);
+      *timing.density_seconds += Seconds(now() - energy_end).count();
+    }
   }
   if (options.compute_density) {
+    const auto density_start = now();
     // Add the transposed correction and the RHF occupations in place.
     for (Eigen::Index i = 0; i < result.density.rows(); ++i) {
       for (Eigen::Index j = 0; j < i; ++j) {
@@ -151,9 +164,24 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
       result.density(i, i) *= 2.0;
     }
     result.density.diagonal().head(result.occupied).array() += 2.0;
+    *timing.density_seconds += Seconds(now() - density_start).count();
   }
   if (!std::isfinite(result.energy) || !result.density.allFinite())
     throw std::runtime_error("MP2 produced a non-finite energy or density");
+  return result;
+}
+
+}  // namespace
+
+Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
+                  const Mp2Options& options, const ProgressCallback& progress) {
+  const auto start = progress ? Clock::now() : Clock::time_point{};
+  Mp2Timing timing;
+  auto result = compute_mp2(integrals, reference, options, progress, timing);
+  if (progress && result.skip_reason == Mp2SkipReason::none) {
+    timing.elapsed_seconds = Seconds(Clock::now() - start).count();
+    progress(timing);
+  }
   return result;
 }
 

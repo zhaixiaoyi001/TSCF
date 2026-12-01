@@ -6,23 +6,32 @@
 #include "report.hpp"
 #include "tscf/orbitals.hpp"
 
+#include <chrono>
 #include <exception>
 #include <iostream>
 #include <new>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 
 namespace {
 
 int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
             const tscf::cli::Report& errors) {
-  report.resources(job.threads, job.memory_limit);
   const auto progress = report.progress_callback();
+  const tscf::ProgressCallback ao_progress = [&](const tscf::ProgressEvent& event) {
+    if (const auto* started = std::get_if<tscf::ShellPairsStarted>(&event))
+      report.resources(job.threads, job.memory_limit, started->basis_functions);
+    progress(event);
+  };
   const tscf::AoIntegrals integrals(std::move(job.molecule), std::move(job.basis),
-                                   job.threads, progress);
+                                   job.threads, ao_progress);
   report.molecule(integrals);
-  const auto hf = tscf::run_rhf(integrals, {}, progress);
+  report.input_file(job.input_text);
+  const tscf::RhfOptions rhf_options;
+  report.rhf_started(rhf_options);
+  const auto hf = tscf::run_rhf(integrals, rhf_options, progress);
   if (!hf.converged) {
     errors.rhf_not_converged(hf.iterations);
     return 1;
@@ -32,10 +41,12 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
   tscf::Mp2Result mp2;
   if (job.method == tscf::cli::Method::mp2) {
     job.mp2.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    report.mp2_started();
     mp2 = tscf::run_mp2(integrals, hf, job.mp2, progress);
     report.mp2_result(hf, mp2, job.mp2.frozen_core);
   } else if (job.method == tscf::cli::Method::ccsd) {
     job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    report.ccsd_started(job.ccsd, false);
     const auto ccsd = tscf::run_ccsd(integrals, hf, job.ccsd, progress);
     if (!ccsd.converged) {
       errors.ccsd_not_converged(ccsd.iterations);
@@ -44,6 +55,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
     report.ccsd_result(hf, ccsd, job.ccsd.frozen_core);
   } else if (job.method == tscf::cli::Method::ccsd_t) {
     job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    report.ccsd_started(job.ccsd, true);
     const auto ccsd_t = tscf::run_ccsd_t(integrals, hf, job.ccsd, progress);
     if (!ccsd_t.triples_energy) {
       errors.ccsd_not_converged(ccsd_t.iterations);
@@ -81,8 +93,10 @@ int main(int argc, char* argv[]) {
     return 1;
   }
 
+  const auto start = std::chrono::steady_clock::now();
+  int status = 1;
   try {
-    return run_job(tscf::cli::read_job(argv[1]), report, errors);
+    status = run_job(tscf::cli::read_job(argv[1]), report, errors);
   } catch (const std::bad_alloc&) {
     errors.memory_error();
   } catch (const std::exception& error) {
@@ -94,5 +108,7 @@ int main(int argc, char* argv[]) {
   } catch (...) {
     errors.unknown_error();
   }
-  return 1;
+  const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+  (status == 0 ? report : errors).job_wall_time(elapsed.count());
+  return status;
 }
