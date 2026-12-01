@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <locale>
 #include <map>
@@ -15,6 +17,14 @@ namespace tscf::detail {
 namespace {
 
 constexpr std::string_view angular_labels = "spdfghijklmno";
+
+std::filesystem::path basis_directory() {
+  if (const char* directory = std::getenv("TSCF_BASIS_DIR"); directory && *directory)
+    return directory;
+  if (std::filesystem::is_directory(TSCF_INSTALL_BASIS_DIR))
+    return TSCF_INSTALL_BASIS_DIR;
+  return MP2_BASIS_DIR;
+}
 
 std::string lowercase(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(),
@@ -307,8 +317,9 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
 
   ElementShells element_shells(elements.size() + 1);
   ElementEcps element_ecps;
+  const auto directory = basis_directory();
   for (const auto& [canonical, selected_elements] : elements_by_basis) {
-    const auto path = std::string(MP2_BASIS_DIR) + '/' + canonical + ".g94";
+    const auto path = (directory / (canonical + ".g94")).string();
     auto [shells, ecps] = read_basis_file(path, canonical);
     for (const int z : selected_elements) {
       if (shells[z].empty())

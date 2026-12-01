@@ -21,19 +21,22 @@ export ecpint_ROOT="$HOME/opt/libecpint"
 
 You can also pass dependency installation prefixes to CMake through `CMAKE_PREFIX_PATH`.
 
-Build from the repository root.
+Configure the installation prefix, then build and install from the repository root.
 
 ```sh
-cmake -S . -B build
+cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build
+cmake --install build
 ```
+
+CMake prints the compiler and dependency versions during configuration. The default layout under the prefix places the executable in `bin/` and the basis and ECP data in `share/tscf/basis/`.
 
 ## Example
 
 Run the bundled [water calculation](test/h2o.inp) with MP2 and the aug-cc-pVDZ basis set.
 
 ```sh
-./build/TSCF test/h2o.inp
+"$HOME/.local/bin/TSCF" test/h2o.inp
 ```
 
 The program prints an MP2 total energy of approximately −76.23581946 hartree and writes the Hartree–Fock orbitals to `hf.molden` in the working directory.
