@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// CLI entry point for a single-point calculation. Reads one job, runs RHF
+// and any requested correlation method, and exports orbitals on success.
+
 #include "input.hpp"
+#include "memory_estimate.hpp"
 #include "memory_limit.hpp"
 #include "report.hpp"
 #include "tscf/orbitals.hpp"
@@ -17,12 +21,17 @@
 
 namespace {
 
+// Consumes a parsed job with its process limit already applied. Reports
+// progress and writes Molden output in the working directory. Returns 1 for
+// nonconvergence or unavailable requested orbitals. Lets exceptions propagate.
 int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
             const tscf::cli::Report& errors) {
+  report.resources(job.threads, job.memory_limit);
   const auto progress = report.progress_callback();
+  // Adds the AO count once the basis size is known.
   const tscf::ProgressCallback ao_progress = [&](const tscf::ProgressEvent& event) {
     if (const auto* started = std::get_if<tscf::ShellPairsStarted>(&event))
-      report.resources(job.threads, job.memory_limit, started->basis_functions);
+      report.basis_functions(started->basis_functions);
     progress(event);
   };
   const tscf::AoIntegrals integrals(std::move(job.molecule), std::move(job.basis),
@@ -65,7 +74,8 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
   }
 
   constexpr auto hf_filename = "hf.molden";
-  tscf::write_hf_molden(hf_filename, integrals, hf);
+  tscf::write_hf_molden(hf_filename, integrals, hf, progress,
+                      tscf::detail::array_bytes<double>(mp2.density.size()));
   report.hf_orbitals_written(hf_filename);
   if (job.mp2.compute_density) {
     if (mp2.skip_reason != tscf::Mp2SkipReason::none) {
@@ -81,6 +91,8 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
 
 }  // namespace
 
+// Handles help or runs one input file, translating job exceptions to CLI errors
+// and reporting elapsed wall time for every attempted calculation.
 int main(int argc, char* argv[]) {
   const tscf::cli::Report report(std::cout);
   const tscf::cli::Report errors(std::cerr);

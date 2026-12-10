@@ -1,3 +1,6 @@
+// Loads Gaussian94 orbital bases and ECPs and assembles the
+// selected molecular basis.
+
 #include "basis_data.hpp"
 
 #include <algorithm>
@@ -18,6 +21,8 @@ namespace {
 
 constexpr std::string_view angular_labels = "spdfghijklmno";
 
+// Resolves the environment override, then the installed and
+// configured basis paths.
 std::filesystem::path basis_directory() {
   if (const char* directory = std::getenv("TSCF_BASIS_DIR"); directory && *directory)
     return directory;
@@ -26,12 +31,14 @@ std::filesystem::path basis_directory() {
   return MP2_BASIS_DIR;
 }
 
+// Normalizes case for basis names and Gaussian94 labels.
 std::string lowercase(std::string text) {
   std::transform(text.begin(), text.end(), text.begin(),
                  [](unsigned char c) { return std::tolower(c); });
   return text;
 }
 
+// Maps an orbital basis name or alias to a .g94 file stem. Rejects paths.
 std::string basis_filename(std::string name) {
   name = lowercase(std::move(name));
   if (name == "sbkjc") return "sbkjc-vdz";
@@ -44,12 +51,16 @@ std::string basis_filename(std::string name) {
   return name;
 }
 
+// Reads significant Gaussian94 records with file and line context for errors.
 class Gaussian94Input {
  public:
+  // Opens the specified file and throws if it cannot be read.
   explicit Gaussian94Input(const std::string& path) : path_(path), stream_(path) {
     if (!stream_) throw std::runtime_error("Could not open Gaussian94 basis file " + path_);
   }
 
+  // Advances to the next nonblank record after removing trailing comments.
+  // Returns false only at EOF.
   bool next() {
     while (std::getline(stream_, line)) {
       ++line_number_;
@@ -65,10 +76,13 @@ class Gaussian94Input {
     return false;
   }
 
+  // Advances to a required record or reports what was expected at EOF.
   void require_next(const char* description) {
     if (!next()) fail(std::string("unexpected end of file while reading ") + description);
   }
 
+  // Extracts exactly the requested fields, optionally accepting
+  // Fortran D exponents.
   template <typename... Fields>
   void read_fields(const char* description, bool fortran_numbers, Fields&... fields) const {
     auto text = line;
@@ -83,6 +97,7 @@ class Gaussian94Input {
       fail(std::string("invalid ") + description);
   }
 
+  // Throws a diagnostic for the current record with its file and line number.
   [[noreturn]] void fail(const std::string& message) const {
     throw std::runtime_error(path_ + ':' + std::to_string(line_number_) + ": " + message);
   }
@@ -95,6 +110,7 @@ class Gaussian94Input {
   size_t line_number_ = 0;
 };
 
+// Stores an element's scalar potential before placing it on any atom.
 struct ElementEcp {
   int core_electrons = 0;
   libecpint::ECP potential;
@@ -103,6 +119,8 @@ struct ElementEcp {
 using ElementShells = std::vector<std::vector<Shell>>;
 using ElementEcps = std::unordered_map<int, ElementEcp>;
 
+// Builds an origin-centered shell from exponents and contraction coefficients
+// in the requested angular representation.
 Shell make_orbital_shell(libint2::svector<double> exponents, int l, bool pure,
                          libint2::svector<double> coefficients) {
   // Embed primitive normalization, preserving the tabulated contraction.
@@ -118,6 +136,8 @@ Shell make_orbital_shell(libint2::svector<double> exponents, int l, bool pure,
   return Shell(std::move(exponents), {{l, pure, std::move(coefficients)}}, {}, false);
 }
 
+// Reads one element's orbital shells through the terminating **** separator.
+// Splits combined SP records into two shells with shared exponents.
 void read_shells(Gaussian94Input& input, const std::string& basis,
                  std::vector<Shell>& shells) {
   const bool cartesian = basis == "lanl2dz" || basis == "lanl2tz";
@@ -174,6 +194,8 @@ void read_shells(Gaussian94Input& input, const std::string& basis,
   if (shells.empty()) input.fail("empty orbital basis block");
 }
 
+// Reads and validates the scalar ECP channels and replaced core count
+// for an element.
 ElementEcp read_ecp(Gaussian94Input& input, int z, const std::string& symbol) {
   std::string name;
   int local_l;
@@ -220,6 +242,8 @@ ElementEcp read_ecp(Gaussian94Input& input, int z, const std::string& symbol) {
   return ecp;
 }
 
+// Reads the orbital blocks and optional trailing ECP blocks keyed
+// by atomic number.
 std::pair<ElementShells, ElementEcps> read_basis_file(const std::string& path,
                                                      const std::string& name) {
   Gaussian94Input input(path);
@@ -247,6 +271,8 @@ std::pair<ElementShells, ElementEcps> read_basis_file(const std::string& path,
   return {std::move(shells), std::move(ecps)};
 }
 
+// Replaces the selected element's built-in potential with its explicit file.
+// Overrides must name unique elements that occur in `atoms`.
 void apply_ecp_overrides(ElementEcps& ecps, const std::vector<Atom>& atoms,
                          const std::vector<EcpOverride>& options) {
   std::unordered_map<int, std::string> paths;
@@ -303,6 +329,7 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
     assignments[z] = entry.name;
   }
 
+  // Parse each selected file once and take only the elements assigned to it.
   std::vector<std::string> element_names(elements.size() + 1);
   std::map<std::string, std::vector<int>> elements_by_basis;
   for (const auto& atom : atoms) {
@@ -333,6 +360,7 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
   BasisSet orbitals(atoms, element_shells, per_element ? "mixed" : basis.name, true);
   apply_ecp_overrides(element_ecps, atoms, basis.ecp_overrides);
 
+  // Place a copy of each selected element potential at each matching atom.
   MolecularEcp ecp;
   ecp.core_electrons.resize(atoms.size());
   for (size_t i = 0; i < atoms.size(); ++i) {

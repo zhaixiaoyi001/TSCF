@@ -2,6 +2,8 @@
  *  By Xiaoyi Zhai, code for ao2mo integral transformation.
  */
 
+// Produces screened AO pair matrices and transforms the MP2 (ia|jb) blocks.
+
 #include "ao2mo.hpp"
 
 #include "array_size.hpp"
@@ -15,6 +17,23 @@ namespace {
 constexpr double schwarz_threshold = 1e-12;
 
 }  // namespace
+
+AoPairCounts ao_pair_counts(const BasisSet& basis) {
+  std::size_t largest = 0;
+  std::size_t second_largest = 0;
+  for (const auto& shell : basis) {
+    const auto size = shell.size();
+    if (size >= largest) {
+      second_largest = largest;
+      largest = size;
+    } else {
+      second_largest = std::max(second_largest, size);
+    }
+  }
+  // A diagonal shell pair is triangular. A pair of distinct shells is full.
+  return {triangular_size(basis.size()), triangular_size(basis.nbf()),
+          std::max(triangular_size(largest), checked_product(largest, second_largest))};
+}
 
 AoPairSource::AoPairSource(const AoIntegrals& integrals)
     : basis_(integrals.basis()), shell2bf_(basis_.shell2bf()) {
@@ -31,9 +50,9 @@ AoPairSource::AoPairSource(const AoIntegrals& integrals)
       }
       const auto count = ao_pairs_.size() - begin;
       shell_pairs_.push_back({first, second, begin, count, schwarz(first, second)});
-      max_shell_pairs_ = std::max(max_shell_pairs_, count);
     }
   }
+  // Keep bra rows in AO order and sort ket pairs so screening selects a prefix.
   ket_pairs_ = shell_pairs_;
   std::sort(ket_pairs_.begin(), ket_pairs_.end(),
             [](const AoShellPair& a, const AoShellPair& b) { return a.bound > b.bound; });
@@ -129,6 +148,8 @@ std::vector<double> transform_ovov(const AoIntegrals& integrals, const Matrix& C
   std::vector<double> half_mo(detail::checked_product(pairs.size(), o_batch));
   const auto C_virt_batch = C_virt.middleCols(first_virtual, width);
 
+  // Transform the ket to (jb) first so the half transform only
+  // stores this batch.
   detail::parallel_do(threads, [&](int id, int team) {
     if (static_cast<std::size_t>(id) >= shells.size()) return;
     auto engine = source.make_engine();
@@ -142,6 +163,7 @@ std::vector<double> transform_ovov(const AoIntegrals& integrals, const Matrix& C
     }
   });
 
+  // Reassemble the AO bra triangle for each (jb) and transform it to all (ia).
   std::vector<double> mo_ints(detail::checked_product(ov, o_batch));
   detail::parallel_do(threads, [&](int id, int team) {
     if (static_cast<std::size_t>(id) >= o_batch) return;

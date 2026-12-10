@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Runs closed-shell RHF with a conditioned overlap basis, a SAD
+// guess, and DIIS.
+
 #include "tscf/rhf.hpp"
 
+#include "basis_data.hpp"
 #include "execution.hpp"
 #include "linalg.hpp"
+#include "memory_estimate.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <libint2/diis.h>
@@ -16,6 +21,34 @@
 #include <stdexcept>
 
 namespace tscf {
+namespace {
+
+constexpr unsigned diis_history = 5;
+
+// Estimates RHF storage using the full AO dimension as an upper bound on the
+// conditioned rank. The AO matrices and screening data are tracked separately.
+std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& options) {
+  using detail::checked_product;
+  using detail::checked_sum;
+  const std::size_t ao = integrals.overlap().rows();
+  const auto square = detail::matrix_bytes(ao, ao);
+  const auto vectors = detail::array_bytes<double>(checked_product(5, ao));
+  const auto conditioning = checked_sum(checked_product(6, square), vectors);
+  const auto sad = checked_sum(checked_product(2, square), detail::sad_workspace_bytes(
+      integrals.molecule().atoms, integrals.basis(), integrals.threads()));
+
+  // The overlap transforms, densities, Fock and coefficients persist across
+  // iterations, along with pairs of Fock and residual matrices held by DIIS.
+  const auto history = std::min<unsigned>(diis_history, options.max_iterations);
+  const auto persistent = checked_product(6 + 2 * history, square);
+  const auto shells = integrals.basis().size();
+  const auto fock = checked_sum(checked_product(integrals.threads() + 1, square),
+                               detail::matrix_bytes(shells, shells));
+  const auto diagonalization = checked_sum(checked_product(5, square), vectors);
+  return std::max({conditioning, sad, checked_sum(persistent, std::max(fock, diagonalization))});
+}
+
+}  // namespace
 
 RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
                   const ProgressCallback& progress) {
@@ -25,6 +58,8 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
       options.convergence <= 0.0)
     throw std::invalid_argument("RHF requires positive iteration and convergence limits");
 
+  if (progress) progress(MemoryEstimate{MemoryStage::rhf, integrals.retained_memory_bytes(),
+                                        rhf_workspace_bytes(integrals, options)});
   const detail::ScopedThreads scope(integrals.threads());
   const Matrix& S = integrals.overlap();
   const Matrix& H = integrals.core_hamiltonian();
@@ -43,7 +78,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   if (progress) progress(ScfStage::sad_completed);
   Matrix D_diff = D;
   Matrix F = H;
-  libint2::DIIS<Matrix> diis(3);
+  libint2::DIIS<Matrix> diis(3, diis_history);
   const auto n2 = D.size();
   bool reset_incremental = false;
   bool incremental_started = false;
@@ -56,6 +91,8 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     const auto start = std::chrono::steady_clock::now();
     const int iter = ++result.iterations;
     const double last_energy = ehf;
+    // Near convergence, apply 2J - K to the density change. Periodic full
+    // rebuilds limit the accumulation of integral screening errors.
     if (!incremental_started && rms_error < 1e-5) {
       incremental_started = true;
       reset_incremental = false;
@@ -77,6 +114,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     const double precision = std::min(std::min(1e-3 / conditioned_overlap, 1e-7),
                                       std::max(rms_error / 1e4, epsilon));
     F += integrals.rhf_fock_contribution(D_diff, precision, progress);
+    // D is per spin, so the electronic energy contracts D with H + F.
     ehf = D.cwiseProduct(H + F).sum();
     const double energy_change = ehf == 0.0 ? std::abs(last_energy)
                                              : std::abs((ehf - last_energy) / ehf);
@@ -87,6 +125,8 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     if (rms_error < next_reset_threshold || iter - last_reset_iteration >= 8)
       reset_incremental = true;
 
+    // Extrapolate a copy for diagonalization. The next incremental build
+    // must start from the Fock matrix that corresponds to D.
     Matrix extrapolated = F;
     diis.extrapolate(extrapolated, commutator);
     Eigen::SelfAdjointEigenSolver<Matrix> solver(X.transpose() * extrapolated * X);

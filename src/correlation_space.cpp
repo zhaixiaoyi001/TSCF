@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Counts frozen spatial core orbitals using the selected basis family and ECPs.
+
 #include "correlation_space.hpp"
 
 #include <algorithm>
@@ -10,6 +12,8 @@
 namespace tscf::detail {
 namespace {
 
+// Identifies Pople basis families that use the G2 filled
+// d-shell core convention.
 bool uses_g2_core(std::string_view basis_name) {
   std::string basis_family;
   for (const unsigned char ch : basis_name) {
@@ -62,6 +66,7 @@ Eigen::Index count_frozen_core_orbitals(const AoIntegrals& integrals) {
     const bool freeze_g2 = range->default_count != range->g2_count &&
                            uses_g2_core(integrals.basis_name(z));
     const auto all_electron_count = freeze_g2 ? range->g2_count : range->default_count;
+    // ECP electrons have already been removed from the explicit occupied space.
     count += std::max(0, all_electron_count - core_electrons[i] / 2);
   }
   return count;

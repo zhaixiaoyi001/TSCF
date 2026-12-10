@@ -1,3 +1,4 @@
+// CLI text reporting for job input, progress, energies, timings, and errors.
 #pragma once
 
 #include "tscf/ccsd.hpp"
@@ -8,32 +9,58 @@
 
 namespace tscf::cli {
 
+// Writes report sections to a stream owned by the caller.
 class Report {
  public:
+  // Borrows `output` for the lifetime of this report.
   explicit Report(std::ostream& output) : output_(output) {}
 
+  // Returns a progress formatter that can be used while `output` is alive.
   ProgressCallback progress_callback() const;
 
+  // Writes the command syntax and supported input directives.
   void usage(std::string_view program) const;
-  void resources(int threads, std::size_t memory_limit, std::size_t basis_functions) const;
+  // Reports and flushes the requested CPU thread count and applied byte limit.
+  void resources(int threads, std::size_t memory_limit) const;
+  // Reports the AO count once the basis has been prepared.
+  void basis_functions(std::size_t count) const;
+  // Reports explicit electrons, ECP core counts, and nuclear repulsion.
   void molecule(const AoIntegrals& integrals) const;
+  // Echoes the original input text as its own report section.
   void input_file(std::string_view text) const;
+  // Writes the RHF section heading and its two convergence thresholds.
   void rhf_started(const RhfOptions& options) const;
+  // Writes and flushes the MP2 section heading.
   void mp2_started() const;
+  // Writes the requested coupled cluster heading and convergence thresholds.
   void ccsd_started(const CcsdOptions& options, bool with_triples) const;
+  // Reports the RHF total energy in hartree.
   void rhf_result(const RhfResult& result) const;
+  // Reports the MP2 correlation and total energies and any skip reason.
   void mp2_result(const RhfResult& hf, const Mp2Result& mp2, bool frozen_core) const;
+  // Reports the CCSD orbital counts, correlation energy, and total energy.
   void ccsd_result(const RhfResult& hf, const CcsdResult& ccsd, bool frozen_core) const;
+  // Reports the CCSD(T) energy components. Requires a
+  // present triples correction.
   void ccsd_t_result(const RhfResult& hf, const CcsdTResult& ccsd_t, bool frozen_core) const;
+  // Confirms where the RHF orbital file was written.
   void hf_orbitals_written(std::string_view filename) const;
+  // Confirms where the MP2 natural orbital file was written.
   void mp2_natural_orbitals_written(std::string_view filename) const;
+  // Reports elapsed wall time for the whole job in seconds.
   void job_wall_time(double seconds) const;
 
+  // Reports that RHF exhausted its iteration budget.
   void rhf_not_converged(int iterations) const;
+  // Reports that CCSD exhausted its iteration budget.
   void ccsd_not_converged(int iterations) const;
+  // Explains why a skipped MP2 calculation cannot supply natural orbitals.
   void mp2_natural_orbitals_skipped(Mp2SkipReason reason) const;
+  // Reports a memory allocation failure in the CLI job.
   void memory_error() const;
+  // Reports an exception that supplied no recognized diagnostic.
   void unknown_error() const;
+  // Writes a supplied diagnostic as a single report entry.
   void error(std::string_view message) const;
 
  private:

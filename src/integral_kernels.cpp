@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Evaluates Libint AO matrices and screening bounds and contracts the
+// RHF Fock term.
+
 #include "integral_kernels.hpp"
 
 #include <algorithm>
@@ -16,6 +19,8 @@ namespace {
 constexpr auto max_engine_precision = std::numeric_limits<double>::epsilon() / 1e10;
 constexpr auto screening_method = ScreeningMethod::SchwarzInf;
 
+// Computes one AO matrix per operator component over the supplied shell pairs.
+// Omitted pairs remain zero. `oparams` configures the Libint operator.
 template <Operator obtype, typename OperatorParams>
 std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
     const BasisSet& obs, const shellpair_list_t& shellpairs,
@@ -42,6 +47,7 @@ std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
 
   auto shell2bf = obs.shell2bf();
 
+  // Handles one worker's shell pairs and writes their disjoint matrix blocks.
   auto compute = [&](int thread_id, int team_size) {
     const auto& buf = engines[thread_id].results();
 
@@ -84,6 +90,8 @@ std::array<Matrix, libint2::operator_traits<obtype>::nopers> compute_1body_ints(
   return result;
 }
 
+// Evaluates shell-pair self integrals without screening to obtain bounds for
+// `Kernel`. Uses one triangle when both shells come from the same basis object.
 template <libint2::Operator Kernel>
 Matrix compute_schwarz_ints(
     const BasisSet& bs1, const BasisSet& _bs2, bool use_2norm,
@@ -100,7 +108,7 @@ Matrix compute_schwarz_ints(
   using libint2::Engine;
   std::vector<Engine> engines(threads);
 
-  // !!! very important: cannot screen primitives in Schwarz computation !!!
+  // Primitive screening could underestimate the bounds used by later screening.
   auto epsilon = 0.;
   engines[0] = Engine(Kernel, std::max(bs1.max_nprim(), bs2.max_nprim()),
                       std::max(bs1.max_l(), bs2.max_l()), 0, epsilon, params);
@@ -114,6 +122,7 @@ Matrix compute_schwarz_ints(
   timer.set_now_overhead(25);
   timer.start(0);
 
+  // Evaluates disjoint shell-pair bounds with this worker's engine.
   auto compute = [&](int thread_id, int team_size) {
     const auto& buf = engines[thread_id].results();
 
@@ -153,6 +162,7 @@ Matrix compute_schwarz_ints(
   return K;
 }
 
+// Returns the largest absolute AO entry per shell block for density screening.
 Matrix compute_shellblock_norm(const BasisSet& obs, const Matrix& A) {
   const auto nsh = obs.size();
   Matrix Ash(nsh, nsh);
@@ -214,11 +224,13 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
   libint2::Timers<1> timer;
   timer.start(0);
 
+  // Screen each shell row independently and generate aligned Libint pair data.
   parallel_do(threads, [&](int thread_id, int team_size) {
     libint2::Engine overlap(Operator::overlap, basis.max_nprim(), basis.max_l(), 0);
     overlap.set_precision(0.0);
     libint2::Engine coulomb(Operator::coulomb, basis.max_nprim(), basis.max_l(), 0);
     coulomb.set_precision(0.0);
+    // Returns the Coulomb Schwarz factor for the two selected primitives.
     const auto schwarz_factor = [&](const Shell& s1, size_t p1, const Shell& s2,
                                     size_t p2) {
       const auto ps1 = s1.extract_primitive(p1, false);
@@ -293,6 +305,8 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
 
   auto shell2bf = obs.shell2bf();
 
+  // Contracts each worker's quartets into a private Fock contribution to
+  // avoid races when permutationally related quartets touch the same block.
   auto lambda = [&](int thread_id, int team_size) {
     auto& engine = engines[thread_id];
     auto& g = G[thread_id];
@@ -446,6 +460,7 @@ Matrix compute_2body_2index_ints(const BasisSet& bs, int threads) {
 
   auto shell2bf = bs.shell2bf();
 
+  // Computes one worker's two-center blocks and their transposes.
   auto compute = [&](int thread_id, int team_size) {
     auto& engine = engines[thread_id];
     const auto& buf = engine.results();

@@ -1,14 +1,98 @@
+// Prepares and owns shared AO integral data and dispatches
+// RHF integral operations.
+
 #include "tscf/integrals.hpp"
 
 #include "basis_data.hpp"
 #include "integral_kernels.hpp"
+#include "memory_estimate.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <utility>
 
 namespace tscf {
+namespace detail {
 
+std::size_t orbital_shell_bytes(const BasisSet& basis) {
+  auto bytes = array_bytes<Shell>(basis.shells().capacity());
+  for (const auto& shell : basis) {
+    bytes = checked_sum(bytes, array_bytes<double>(
+        checked_sum(shell.alpha.size(), shell.max_ln_coeff.size())));
+    bytes = checked_sum(bytes, array_bytes<Shell::Contraction>(shell.contr.size()));
+    for (const auto& contraction : shell.contr)
+      bytes = checked_sum(bytes, array_bytes<double>(contraction.coeff.size()));
+  }
+  return bytes;
+}
+
+std::size_t shell_screening_bytes(std::size_t shells, std::size_t primitive_pairs) {
+  constexpr auto shell_row_bytes = sizeof(shellpair_list_t::value_type) +
+                                 2 * sizeof(shellpair_data_t::value_type) + 2 * sizeof(void*);
+  // The partner and primitive vectors grow as screening finds more entries.
+  // Allow spare capacity for geometric growth when estimating all pairs.
+  constexpr auto shell_pair_bytes = sizeof(libint2::ShellPair) + 2 * sizeof(std::size_t) +
+                                  2 * sizeof(shellpair_data_t::value_type::value_type);
+  return checked_sum(checked_product(shells, shell_row_bytes), checked_sum(
+      checked_product(triangular_size(shells), shell_pair_bytes),
+      array_bytes<libint2::ShellPair::PrimPairData>(checked_product(2, primitive_pairs))));
+}
+
+}  // namespace detail
+namespace {
+
+using detail::array_bytes;
+using detail::checked_product;
+using detail::checked_sum;
+using detail::matrix_bytes;
+
+// Estimates the geometry, basis, effective charges, and ECPs owned by `system`.
+std::size_t molecular_system_bytes(const detail::MolecularSystem& system) {
+  const auto& basis = system.basis;
+  const auto& ecp = basis.ecp;
+  auto bytes = detail::orbital_shell_bytes(basis.orbitals);
+  bytes = checked_sum(bytes, array_bytes<std::size_t>(basis.orbitals.shell2bf().capacity()));
+  bytes = checked_sum(bytes, array_bytes<detail::Atom>(system.molecule.atoms.capacity()));
+  bytes = checked_sum(bytes, array_bytes<detail::PointCharges::value_type>(system.point_charges.capacity()));
+  bytes = checked_sum(bytes, array_bytes<int>(ecp.core_electrons.capacity()));
+  bytes = checked_sum(bytes, array_bytes<std::string>(basis.element_names.capacity()));
+  for (const auto& name : basis.element_names) bytes = checked_sum(bytes, name.size());
+  bytes = checked_sum(bytes, system.basis_name.size());
+  for (int i = 0; i < ecp.potentials.getN(); ++i) {
+    bytes = checked_sum(bytes, sizeof(libecpint::ECP) + sizeof(int));
+    bytes = checked_sum(bytes, array_bytes<libecpint::GaussianECP>(ecp.potentials.getECP(i).getN()));
+  }
+  return bytes;
+}
+
+// Estimates AO preparation before screening, when every shell pair may survive.
+std::size_t ao_preparation_bytes(const detail::MolecularSystem& system) {
+  const auto& basis = system.basis.orbitals;
+  std::size_t primitives = 0;
+  std::size_t primitive_pairs = 0;
+  for (const auto& shell : basis) {
+    primitives = checked_sum(primitives, shell.nprim());
+    primitive_pairs = checked_sum(primitive_pairs, checked_product(primitives, shell.nprim()));
+  }
+  const auto ao_matrix = matrix_bytes(basis.nbf(), basis.nbf());
+  // The one-electron kernels can hold both their result and a returned copy.
+  const auto one_electron = checked_product(4, ao_matrix);
+  const auto schwarz = checked_sum(checked_product(2, ao_matrix), matrix_bytes(basis.size(), basis.size()));
+  auto matrices = std::max(one_electron, schwarz);
+  if (system.basis.ecp.potentials.getN() != 0) {
+    const auto cartesian = detail::triangular_size(basis.max_l() + 1);
+    matrices = std::max(matrices, checked_sum(checked_product(3, ao_matrix),
+                        checked_product(3, matrix_bytes(cartesian, cartesian))));
+  }
+  return checked_sum(molecular_system_bytes(system),
+      checked_sum(detail::shell_screening_bytes(basis.size(), primitive_pairs), matrices));
+}
+
+}  // namespace
+
+// Keeps engine-specific basis and shell screening data behind
+// the public interface.
 struct AoIntegrals::Impl {
   detail::MolecularSystem system;
   int threads;
@@ -28,6 +112,8 @@ AoIntegrals::AoIntegrals(Molecule molecule, BasisOptions options, int threads,
   impl_->system = detail::prepare_molecule(std::move(molecule), options);
   impl_->threads = threads;
 
+  if (progress) progress(MemoryEstimate{MemoryStage::ao_integrals, 0,
+      checked_sum(sizeof(Impl), ao_preparation_bytes(impl_->system))});
   const auto& basis = impl_->system.basis;
   std::tie(impl_->shellpairs, impl_->shellpair_data) =
       detail::compute_shellpairs(basis.orbitals, threads, progress);
@@ -60,6 +146,28 @@ const std::vector<int>& AoIntegrals::ecp_core_electrons() const {
 int AoIntegrals::electron_count() const { return impl_->system.electron_count; }
 double AoIntegrals::nuclear_repulsion() const { return impl_->system.nuclear_repulsion; }
 int AoIntegrals::threads() const { return impl_->threads; }
+
+std::size_t AoIntegrals::retained_memory_bytes() const {
+  auto bytes = checked_sum(sizeof(Impl), molecular_system_bytes(impl_->system));
+  bytes = checked_sum(bytes, array_bytes<double>(checked_sum(impl_->overlap.size(),
+      checked_sum(impl_->hamiltonian.size(), impl_->schwarz.size()))));
+  bytes = checked_sum(bytes, array_bytes<void*>(impl_->shellpairs.bucket_count()));
+  for (const auto& row : impl_->shellpairs) {
+    bytes = checked_sum(bytes, sizeof(row) + sizeof(void*));
+    bytes = checked_sum(bytes, array_bytes<std::size_t>(row.second.capacity()));
+  }
+  using PairRow = detail::shellpair_data_t::value_type;
+  bytes = checked_sum(bytes, array_bytes<PairRow>(impl_->shellpair_data.capacity()));
+  for (const auto& row : impl_->shellpair_data) {
+    bytes = checked_sum(bytes, array_bytes<PairRow::value_type>(row.capacity()));
+    for (const auto& pair : row) {
+      bytes = checked_sum(bytes, sizeof(libint2::ShellPair));
+      bytes = checked_sum(bytes, array_bytes<libint2::ShellPair::PrimPairData>(pair->primpairs.capacity()));
+    }
+  }
+  return bytes;
+}
+
 const Matrix& AoIntegrals::overlap() const { return impl_->overlap; }
 const Matrix& AoIntegrals::core_hamiltonian() const { return impl_->hamiltonian; }
 const Matrix& AoIntegrals::schwarz_bounds() const { return impl_->schwarz; }

@@ -1,3 +1,6 @@
+// Applies the CLI address-space limit and estimates the
+// remaining correlation budget.
+
 #include "memory_limit.hpp"
 
 #include <algorithm>
@@ -17,6 +20,8 @@ namespace tscf::cli {
 #ifdef __linux__
 namespace {
 
+// Reads the process's total virtual size from /proc in bytes. Throws if the
+// page count or page size cannot be converted safely.
 std::size_t address_space() {
   std::ifstream status("/proc/self/statm");
   std::size_t pages;

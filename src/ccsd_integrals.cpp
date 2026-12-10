@@ -1,7 +1,10 @@
+// Plans integral storage and performs the two-stage AO-to-MO
+// transform for CCSD.
+
 #include "ccsd_integrals.hpp"
 
 #include "ao2mo.hpp"
-#include "array_size.hpp"
+#include "memory_estimate.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -13,37 +16,23 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 
+// Converts a double count to bytes with overflow checking.
 std::size_t double_bytes(std::size_t count) {
   return checked_product(count, sizeof(double));
 }
 
+// Counts unique OO and OV pairs, which contain at least one occupied index.
 std::size_t mixed_pair_count(std::size_t occupied, std::size_t virtuals) {
   return checked_sum(triangular_size(occupied), checked_product(occupied, virtuals));
 }
 
+// Counts stored integrals in the mixed-by-mixed triangle
+// and mixed-by-VV rectangle.
 std::size_t mixed_size(std::size_t mixed_pairs, std::size_t virtual_pairs) {
   return checked_sum(triangular_size(mixed_pairs), checked_product(mixed_pairs, virtual_pairs));
 }
 
-struct HalfTransformBlock {
-  std::size_t begin;
-  std::size_t end;
-  ScratchBlock location;
-};
-
-struct IntegralStorage {
-  bool disk_half;
-  bool disk_virtuals;
-  std::size_t ao_panel_rows;
-  std::size_t peak_disk_bytes;
-  std::size_t max_half_block_bytes;
-  std::size_t max_virtual_block_bytes;
-  ScratchLayout half_layout;
-  ScratchLayout virtual_layout;
-  std::vector<HalfTransformBlock> half_blocks;
-  std::vector<VirtualIntegralBlock> virtual_blocks;
-};
-
+// Lists active spatial MO pairs in OO, OV, then VV storage order.
 std::vector<AoPair> mo_pair_order(std::size_t occupied, std::size_t virtuals) {
   std::vector<AoPair> pairs;
   pairs.reserve(triangular_size(occupied + virtuals));
@@ -56,6 +45,8 @@ std::vector<AoPair> mo_pair_order(std::size_t occupied, std::size_t virtuals) {
   return pairs;
 }
 
+// Groups whole rows of the virtual-pair triangle into blocks and appends disk
+// locations to `layout` when supplied.
 std::vector<VirtualIntegralBlock> virtual_blocks(std::size_t pairs, std::size_t block_bytes,
                                                   ScratchLayout* layout) {
   std::vector<VirtualIntegralBlock> blocks;
@@ -71,7 +62,9 @@ std::vector<VirtualIntegralBlock> virtual_blocks(std::size_t pairs, std::size_t 
   return blocks;
 }
 
-std::size_t disk_peak(const IntegralStorage& storage, std::size_t mixed_pairs) {
+// Estimates peak scratch bytes by tracking half-transform volume releases and
+// completed virtual-block writes in bra-transform order.
+std::size_t disk_peak(const CcsdIntegralStorage& storage, std::size_t mixed_pairs) {
   std::size_t live_bytes = 0;
   const auto& half_sizes = storage.half_layout.volume_sizes();
   for (auto size : half_sizes) live_bytes = checked_sum(live_bytes, size);
@@ -93,15 +86,19 @@ std::size_t disk_peak(const IntegralStorage& storage, std::size_t mixed_pairs) {
   return checked_sum(peak, checked_product(volume_count, 4096));
 }
 
-IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::size_t n_mo,
-                             std::size_t occupied, int threads, std::size_t memory,
-                             std::size_t iteration_workspace, std::size_t triples_workspace,
-                             CcsdStorageLimits limits) {
+// Sizes RAM buffers and chooses where the half transform and virtual blocks
+// reside. Throws if the working set or one required disk row cannot fit.
+CcsdIntegralStorage plan_storage(const BasisSet& basis, std::size_t n_mo,
+                                 std::size_t occupied, int threads, std::size_t memory,
+                                 std::size_t iteration_workspace, std::size_t triples_workspace,
+                                 CcsdStorageLimits limits, bool estimate_memory) {
   if (limits.volume_bytes > ccsd_volume_bytes || limits.block_bytes == 0 ||
       limits.volume_bytes == 0)
     throw std::invalid_argument("Invalid CCSD scratch block or volume size");
 
-  const std::size_t p_ao = source.ao_pairs().size();
+  const auto pairs = ao_pair_counts(basis);
+  const std::size_t n_ao = basis.nbf();
+  const std::size_t p_ao = pairs.ao_pairs;
   const std::size_t p_mo = triangular_size(n_mo);
   const std::size_t p_vv = triangular_size(n_mo - occupied);
   const std::size_t p_mixed = p_mo - p_vv;
@@ -114,16 +111,16 @@ IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::
   const auto resident = double_bytes(checked_sum(mixed_size(p_mixed, p_vv),
                                                  checked_sum(coefficient_count, mo_square)));
   const auto per_worker_transform = checked_sum(coefficient_count, mo_square);
-  const auto first_workers = std::min<std::size_t>(threads, source.shell_pairs().size());
+  const auto first_workers = std::min<std::size_t>(threads, pairs.shell_pairs);
   const auto second_workers = std::min<std::size_t>(threads, p_mo);
   const auto first_scratch = double_bytes(checked_product(first_workers, checked_sum(
-      checked_product(ao_square, source.max_shell_pairs()), per_worker_transform)));
+      checked_product(ao_square, pairs.max_shell_pairs), per_worker_transform)));
   const auto second_scratch = double_bytes(checked_product(second_workers,
                                                            checked_sum(ao_square, per_worker_transform)));
   const auto ao_metadata = checked_sum(checked_product(p_ao, sizeof(AoPair)),
-      checked_product(source.shell_pairs().size(), 2 * sizeof(AoShellPair)));
+      checked_product(pairs.shell_pairs, 2 * sizeof(AoShellPair)));
   const auto transform_metadata = checked_sum(ao_metadata, checked_product(p_mo, sizeof(AoPair)));
-  const auto min_half_panel = double_bytes(checked_product(source.max_shell_pairs(),
+  const auto min_half_panel = double_bytes(checked_product(pairs.max_shell_pairs,
                                                            checked_sum(p_mo, 1)));
   const auto min_half_read = double_bytes(checked_sum(p_ao, p_mo));
   const auto min_resident_half = checked_sum(half_bytes, std::max(
@@ -162,19 +159,19 @@ IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::
   std::size_t ao_panel_rows = p_ao;
   if (disk_half) {
     const auto first_available = half_available - first_scratch;
-    const auto per_ao_row = first_available / source.max_shell_pairs() / sizeof(double);
+    const auto per_ao_row = first_available / pairs.max_shell_pairs / sizeof(double);
     width = std::min(width, per_ao_row - p_mo);
     const auto row_bytes = double_bytes(checked_sum(p_mo, width));
     // Stage enough rows for sizable contiguous writes to each MO-pair block.
     const auto panel_target = std::max(target, checked_product(1024 * 1024, p_mo / width));
     ao_panel_rows = std::min(p_ao, std::min(first_available,
                             std::max(min_half_panel, panel_target)) / row_bytes);
-    ao_panel_rows = std::max(ao_panel_rows, source.max_shell_pairs());
+    ao_panel_rows = std::max(ao_panel_rows, pairs.max_shell_pairs);
   }
 
-  IntegralStorage storage{disk_half, disk_virtuals, ao_panel_rows, 0, 0, 0,
-                          ScratchLayout(limits.volume_bytes), ScratchLayout(limits.volume_bytes),
-                          {}, {}};
+  CcsdIntegralStorage storage{disk_half, disk_virtuals, ao_panel_rows, 0, 0, 0, 0, 0.0,
+                              ScratchLayout(limits.volume_bytes), ScratchLayout(limits.volume_bytes),
+                              {}, {}};
   for (std::size_t begin = 0; begin < p_mo; begin += width) {
     const auto count = std::min(width, p_mo - begin);
     const auto bytes = double_bytes(checked_product(p_ao, count));
@@ -189,12 +186,32 @@ IntegralStorage plan_storage(const AoPairSource& source, std::size_t n_ao, std::
       storage.max_virtual_block_bytes = std::max(block.location.size,
                                                   storage.max_virtual_block_bytes);
   storage.peak_disk_bytes = disk_peak(storage, p_mixed);
+  if (estimate_memory) {
+    const auto active_integrals = checked_sum(resident, disk_virtuals ? 0 : virtual_bytes);
+    const auto block_metadata = array_bytes<VirtualIntegralBlock>(storage.virtual_blocks.size());
+    const auto working_set = checked_sum(active_integrals,
+        checked_sum(array_bytes<std::size_t>(checked_sum(p_mixed, 1)), block_metadata));
+    const auto ket = checked_sum(first_scratch,
+        disk_half ? matrix_bytes(ao_panel_rows, checked_sum(p_mo, width)) : 0);
+    const auto bra_workers = std::min<std::size_t>(threads, width);
+    const auto bra_scratch = double_bytes(checked_product(bra_workers,
+                                                          checked_sum(ao_square, per_worker_transform)));
+    const auto bra = checked_sum(checked_sum(bra_scratch, matrix_bytes(width, p_mo)),
+        checked_sum(storage.max_half_block_bytes, storage.max_virtual_block_bytes));
+    const auto pair_metadata = checked_sum(transform_metadata, array_bytes<std::size_t>(basis.size()));
+    const auto transform = checked_sum(checked_sum(storage.metadata_bytes(), pair_metadata),
+        checked_sum(disk_half ? 0 : half_bytes, std::max(ket, bra)));
+    const auto iteration = checked_sum(iteration_workspace, storage.max_virtual_block_bytes);
+    storage.peak_workspace_bytes = checked_sum(working_set, std::max(transform, iteration));
+  }
   return storage;
 }
 
+// Produces AO-by-MO pair integrals in `half` or, if `files` is supplied,
+// stages AO rows in a RAM panel and writes each MO-pair block to disk.
 void transform_ket(const AoPairSource& source, const Matrix& coefficients,
                    const std::vector<AoPair>& mo_pairs, int threads,
-                   const IntegralStorage& storage, std::vector<double>& half,
+                   const CcsdIntegralStorage& storage, std::vector<double>& half,
                    ScratchVolumes* files) {
   const auto& shells = source.shell_pairs();
   std::vector<double> panel;
@@ -214,6 +231,7 @@ void transform_ket(const AoPairSource& source, const Matrix& coefficients,
     if (files) std::fill_n(panel.data(), rows * mo_pairs.size(), 0.0);
     auto* output = files ? panel.data() : half.data() + begin * mo_pairs.size();
 
+    // Give each worker disjoint AO-pair rows. Disk writes follow the team join.
     parallel_do(threads, [&](int id, int team) {
       if (static_cast<std::size_t>(id) >= last - first) return;
       auto engine = source.make_engine();
@@ -242,9 +260,11 @@ void transform_ket(const AoPairSource& source, const Matrix& coefficients,
   }
 }
 
+// Reads the half transform from RAM or `files`, transforms the remaining AO
+// pair, and fills the mixed and virtual blocks in `result`.
 void transform_bra(const AoPairSource& source, const Matrix& coefficients,
                    const std::vector<AoPair>& mo_pairs, int threads,
-                   const IntegralStorage& storage, const std::vector<double>& half,
+                   const CcsdIntegralStorage& storage, const std::vector<double>& half,
                    ScratchVolumes* files, CcsdIntegrals& result) {
   const auto& ao_pairs = source.ao_pairs();
   std::vector<double> half_block(storage.max_half_block_bytes / sizeof(double));
@@ -263,6 +283,7 @@ void transform_bra(const AoPairSource& source, const Matrix& coefficients,
       files->read(block.location, half_block.data());
       input = half_block.data();
       stride = width;
+      // Reclaim the half-transform volume as soon as its last block is in RAM.
       if (i + 1 == storage.half_blocks.size() ||
           block.location.volume != storage.half_blocks[i + 1].location.volume)
         files->release(block.location.volume);
@@ -271,6 +292,7 @@ void transform_bra(const AoPairSource& source, const Matrix& coefficients,
       stride = mo_pairs.size();
     }
 
+    // Reconstruct an AO matrix from each half-transform column independently.
     parallel_do(threads, [&](int id, int team) {
       if (static_cast<std::size_t>(id) >= width) return;
       Matrix ao_pair(coefficients.rows(), coefficients.rows());
@@ -303,6 +325,14 @@ void transform_bra(const AoPairSource& source, const Matrix& coefficients,
 }
 
 }  // namespace
+
+std::size_t CcsdIntegralStorage::metadata_bytes() const {
+  const auto volumes = checked_sum(half_layout.volume_sizes().capacity(),
+                                   virtual_layout.volume_sizes().capacity());
+  return checked_sum(array_bytes<std::size_t>(volumes),
+      checked_sum(array_bytes<HalfTransformBlock>(half_blocks.capacity()),
+                  array_bytes<VirtualIntegralBlock>(virtual_blocks.capacity())));
+}
 
 CcsdIntegrals::CcsdIntegrals(std::size_t occupied, std::size_t virtuals)
     : CcsdIntegrals(occupied, virtuals,
@@ -368,15 +398,28 @@ void CcsdIntegrals::release_virtual_storage() {
   std::vector<double>().swap(virtual_values_);
 }
 
+std::size_t CcsdIntegrals::mixed_storage_bytes() const {
+  return checked_sum(double_bytes(mixed_values_.capacity()),
+                     array_bytes<std::size_t>(mixed_offsets_.capacity()));
+}
+
+CcsdIntegralStorage plan_ccsd_integrals(const AoIntegrals& integrals, std::size_t active,
+                                       std::size_t occupied, std::size_t memory,
+                                       std::size_t iteration_workspace, std::size_t triples_workspace,
+                                       CcsdStorageLimits limits, bool estimate_memory) {
+  const auto start = Clock::now();
+  auto storage = plan_storage(integrals.basis(), active, occupied, integrals.threads(),
+                              memory, iteration_workspace, triples_workspace, limits, estimate_memory);
+  storage.planning_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+  return storage;
+}
+
 CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& coefficients,
                                   std::size_t occupied, const CcsdOptions& options,
-                                  std::size_t iteration_workspace, std::size_t triples_workspace,
-                                  CcsdStorageLimits limits, const ProgressCallback& progress) {
+                                  CcsdIntegralStorage storage, const ProgressCallback& progress) {
   const auto start = Clock::now();
   const auto threads = integrals.threads();
   const AoPairSource source(integrals);
-  auto storage = plan_storage(source, coefficients.rows(), coefficients.cols(), occupied, threads,
-                              options.memory_bytes, iteration_workspace, triples_workspace, limits);
   auto scratch = storage.peak_disk_bytes ? std::make_unique<ScratchDirectory>(
       options.scratch_directory, storage.peak_disk_bytes) : nullptr;
   if (progress) progress(CcsdIntegralPlan{storage.half_layout.volume_sizes().size(),
@@ -398,7 +441,8 @@ CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& co
   result.release_half_transform_directory();
   if (progress) progress(CcsdIntegralProgress{half_io.bytes_read,
       checked_sum(half_io.bytes_written, virtual_io.bytes_written),
-      half_io.seconds + virtual_io.seconds, std::chrono::duration<double>(Clock::now() - start).count()});
+      half_io.seconds + virtual_io.seconds, storage.planning_seconds +
+          std::chrono::duration<double>(Clock::now() - start).count()});
   return result;
 }
 

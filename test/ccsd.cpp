@@ -1,3 +1,6 @@
+// Numerical and storage regressions for CCSD, CCSD(T), and shared RHF
+// and MP2 paths.
+
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
 
@@ -29,10 +32,12 @@ namespace fs = std::filesystem;
 using tscf::Matrix;
 using tscf::detail::triangular_size;
 
+// Fails the test with the supplied diagnostic when a condition is false.
 void require(bool condition, std::string_view message) {
   if (!condition) throw std::runtime_error(std::string(message));
 }
 
+// Checks an absolute tolerance and prints both values if the comparison fails.
 void near(double actual, double expected, double tolerance, std::string_view label) {
   if (!(std::abs(actual - expected) <= tolerance)) {
     std::cerr.precision(16);
@@ -41,6 +46,7 @@ void near(double actual, double expected, double tolerance, std::string_view lab
   }
 }
 
+// Checks for an exception whose diagnostic contains the expected substring.
 template <typename Work>
 void fails_with(Work work, std::string_view expected) {
   try {
@@ -52,15 +58,19 @@ void fails_with(Work work, std::string_view expected) {
   throw std::runtime_error("Expected failure: " + std::string(expected));
 }
 
+// Checks that a reported duration is finite and nonnegative.
 bool valid_wall_time(double seconds) {
   return std::isfinite(seconds) && seconds >= 0.0;
 }
 
+// Creates an atom from Cartesian fixture coordinates in angstrom.
 libint2::Atom atom(int z, double x, double y, double length) {
   constexpr double bohr = libint2::constants::codata_2018::bohr_to_angstrom;
   return {z, x / bohr, y / bohr, length / bohr};
 }
 
+// Compares a noncanonical CCSD update and triples contraction against PySCF
+// for a small deterministic tensor fixture.
 void amplitude_update() {
   constexpr int o = 2, v = 3, n = o + v;
   std::vector<std::pair<int, int>> pairs;
@@ -70,6 +80,8 @@ void amplitude_update() {
     for (int a = o; a < n; ++a) pairs.emplace_back(i, a);
   for (int a = o; a < n; ++a)
     for (int b = o; b <= a; ++b) pairs.emplace_back(a, b);
+  // Gives an unordered orbital pair a fixture index independent
+  // of storage order.
   auto pair_index = [](std::pair<int, int> pair) {
     return triangular_size(std::max(pair.first, pair.second)) + std::min(pair.first, pair.second);
   };
@@ -132,6 +144,7 @@ void amplitude_update() {
              "finite, nonzero triples denominators");
 }
 
+// Checks convergence and the correlation and total CCSD energies in hartree.
 void check_energy(const tscf::RhfResult& hf, const tscf::CcsdResult& cc,
                   double total, double correlation, std::string_view label) {
   require(hf.converged && cc.converged, "RHF and CCSD must converge");
@@ -139,6 +152,8 @@ void check_energy(const tscf::RhfResult& hf, const tscf::CcsdResult& cc,
   near(cc.energy, correlation, 1e-7, label);
 }
 
+// Checks that the triples correction is present and verifies it and
+// the total energy.
 void check_triples(const tscf::RhfResult& hf, const tscf::CcsdTResult& cc,
                    double triples, double total, std::string_view label) {
   require(hf.converged && cc.triples_energy.has_value(), "RHF and CCSD must converge");
@@ -146,14 +161,24 @@ void check_triples(const tscf::RhfResult& hf, const tscf::CcsdTResult& cc,
   near(hf.energy + cc.ccsd_energy + *cc.triples_energy, total, 1e-7, label);
 }
 
+// Verifies MP2 progress ordering, batch-dependent memory, optional density
+// timing, and batch-independent energy.
 void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) {
+  const auto retained = integrals.retained_memory_bytes() + sizeof(double) *
+      (rhf.coefficients.size() + rhf.orbital_energies.size() + rhf.density.size());
+  // Runs one batch configuration and returns the energy and workspace size.
   auto timed_mp2 = [&](const tscf::Mp2Options& options, bool expect_multiple_batches) {
+    std::size_t workspace = 0;
     bool planned = false;
     std::optional<tscf::Mp2Timing> timing;
     const auto result = tscf::run_mp2(integrals, rhf, options,
         [&](const tscf::ProgressEvent& event) {
-          if (const auto* plan = std::get_if<tscf::Mp2BatchPlan>(&event)) {
-            require(!planned && !timing, "one MP2 batch plan before timing");
+          if (const auto* memory = std::get_if<tscf::MemoryEstimate>(&event)) {
+            require(!workspace && !planned && memory->stage == tscf::MemoryStage::mp2 &&
+                    memory->retained_bytes == retained, "MP2 includes the live AO and RHF storage");
+            workspace = memory->workspace_bytes;
+          } else if (const auto* plan = std::get_if<tscf::Mp2BatchPlan>(&event)) {
+            require(workspace > 0 && !planned && !timing, "MP2 memory precedes the batch plan");
             require((plan->width < plan->virtual_orbitals) == expect_multiple_batches,
                     "MP2 test must exercise the expected batch count");
             planned = true;
@@ -169,17 +194,23 @@ void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) 
             valid_wall_time(timing->density_seconds.value_or(0.0)), "optional MP2 density timing");
     require(timing->elapsed_seconds >= timing->ao_to_mo_seconds + timing->energy_seconds +
             timing->density_seconds.value_or(0.0), "MP2 total time covers all stages");
-    return result;
+    return std::make_pair(result.energy, workspace);
   };
 
   const auto single_batch = timed_mp2({}, false);
   tscf::Mp2Options batched_options;
   batched_options.compute_density = true;
+  const auto single_with_density = timed_mp2(batched_options, false);
   batched_options.memory_bytes = 512;  // Fits one virtual orbital per batch for H2/6-31G.
   const auto batched = timed_mp2(batched_options, true);
-  near(batched.energy, single_batch.energy, 1e-12, "timed MP2 energy across batch sizes");
+  require(batched.second < single_with_density.second && single_batch.second < single_with_density.second,
+          "MP2 workspace reflects batch width and optional density arrays");
+  near(batched.first, single_batch.first, 1e-12, "timed MP2 energy across batch sizes");
 }
 
+// Compares small molecules with reference energies and
+// exercises iteration limits,
+// empty correlation spaces, and the ECP-adjusted orbital counts.
 void molecular_cases() {
   const tscf::AoIntegrals hydrogen({{atom(1, 0, 0, 0), atom(1, 0, 0, .74)}}, {"sto-3g"});
   const auto h2_rhf = tscf::run_rhf(hydrogen);
@@ -243,18 +274,25 @@ void molecular_cases() {
 
   const tscf::AoIntegrals helium({{atom(2, 0, 0, 0)}}, {"sto-3g"});
   const auto he_rhf = tscf::run_rhf(helium);
-  const auto unexpected_progress = [](const tscf::ProgressEvent&) {
-    throw std::runtime_error("empty virtual space skips correlation progress");
+  int empty_estimates = 0;
+  // The empty virtual space only reports its retained reference.
+  const auto empty_progress = [&](const tscf::ProgressEvent& event) {
+    const auto* memory = std::get_if<tscf::MemoryEstimate>(&event);
+    const auto stage = empty_estimates == 0 ? tscf::MemoryStage::mp2 : tscf::MemoryStage::ccsd;
+    require(memory && memory->stage == stage && memory->retained_bytes > 0 &&
+            memory->workspace_bytes == 0, "empty virtual space uses only the live reference");
+    ++empty_estimates;
   };
-  const auto he_mp2 = tscf::run_mp2(helium, he_rhf, {}, unexpected_progress);
+  const auto he_mp2 = tscf::run_mp2(helium, he_rhf, {}, empty_progress);
   require(he_mp2.skip_reason == tscf::Mp2SkipReason::no_virtual, "empty virtual space skips MP2");
-  const auto he = tscf::run_ccsd(helium, he_rhf, {}, unexpected_progress);
+  const auto he = tscf::run_ccsd(helium, he_rhf, {}, empty_progress);
   require(he.converged && he.virtuals == 0 && he.energy == 0 && he.iterations == 0,
           "empty virtual space");
-  const auto he_triples = tscf::run_ccsd_t(helium, he_rhf, {}, unexpected_progress);
+  const auto he_triples = tscf::run_ccsd_t(helium, he_rhf, {}, empty_progress);
   require(he_triples.virtuals == 0 && he_triples.ccsd_energy == 0 &&
           he_triples.triples_energy == 0.0 && he_triples.iterations == 0,
           "empty virtual space gives zero triples correction");
+  require(empty_estimates == 3, "one reference-only memory estimate per skipped correlation run");
   const tscf::AoIntegrals li_ion({{atom(3, 0, 0, 0)}, 1}, {"sto-3g"});
   const auto li_rhf = tscf::run_rhf(li_ion);
   const auto li = tscf::run_ccsd(li_ion, li_rhf);
@@ -274,6 +312,7 @@ void molecular_cases() {
   check_triples(hi_rhf, hi_triples, -.000154015441759, -11.762367433745773, "HI PySCF CCSD(T)");
 }
 
+// Checks per-element basis and ECP selection and explicit ECP precedence.
 void mixed_basis(const fs::path& test_directory) {
   const tscf::Molecule hi{{atom(1, 0, 0, 0), atom(53, 0, 0, 1.61)}};
   const tscf::BasisOptions options{"", {}, {{"H", "cc-pVDZ"}, {"i", "cc-pVDZ-PP"}}};
@@ -306,6 +345,8 @@ void mixed_basis(const fs::path& test_directory) {
           overridden.electron_count() == 8, "explicit ECP overrides the selected basis ECP");
 }
 
+// Compares in-memory and disk-backed water CCSD and checks private scratch
+// ownership, block I/O accounting, and cleanup on success and failure.
 void water_storage(const fs::path& test_directory) {
   const tscf::AoIntegrals water({{atom(8, 0, -.07579, 0), atom(1, .86681, .60144, 0),
                                   atom(1, -.86681, .60144, 0)}}, {"aug-cc-pvdz"});
@@ -332,6 +373,8 @@ void water_storage(const fs::path& test_directory) {
   std::mutex mutex;
   std::condition_variable ready;
   int planned = 0;
+  // Waits for both jobs to allocate scratch before either starts transforming.
+  // Checks one complete packed virtual scan per iteration and matching energy.
   auto disk_job = [&] {
     int samples = 0;
     const auto result = tscf::detail::run_ccsd_with_storage(water, rhf, options,
@@ -365,6 +408,8 @@ void water_storage(const fs::path& test_directory) {
   first.get();
   require(fs::is_empty(options.scratch_directory), "successful jobs must clean their scratch files");
 
+  // Truncate the remaining virtual volumes after the transform to force
+  // a short read.
   fails_with([&] {
     tscf::detail::run_ccsd_with_storage(water, rhf, options,
         [&](const tscf::ProgressEvent& event) {
@@ -379,6 +424,8 @@ void water_storage(const fs::path& test_directory) {
   }, "reading scratch path");
   require(fs::is_empty(options.scratch_directory), "failed jobs must clean their scratch files");
 
+  // Occupy the first half-transform filename with a directory to force
+  // an open failure.
   fails_with([&] {
     tscf::detail::run_ccsd_with_storage(water, rhf, options,
         [&](const tscf::ProgressEvent& event) {
@@ -396,17 +443,40 @@ void water_storage(const fs::path& test_directory) {
   }, "preparing scratch directory");
 }
 
+// Checks water CCSD(T) energies, skipped triples on nonconvergence, orbital
+// rotation invariance, two-thread execution, and scratch
+// release before triples.
 void water_triples(const fs::path& test_directory) {
   const tscf::AoIntegrals water({{atom(8, 0, -.07579, 0), atom(1, .86681, .60144, 0),
                                   atom(1, -.86681, .60144, 0)}}, {"aug-cc-pvdz"});
   const auto rhf = tscf::run_rhf(water);
   tscf::CcsdOptions options;
   options.scratch_directory = test_directory / "triples-scratch";
-  const auto frozen = tscf::run_ccsd_t(water, rhf, options);
+  std::optional<tscf::MemoryEstimate> ram_ccsd_memory, ram_triples_memory;
+  const auto frozen = tscf::run_ccsd_t(water, rhf, options,
+      [&](const tscf::ProgressEvent& event) {
+        if (const auto* memory = std::get_if<tscf::MemoryEstimate>(&event)) {
+          if (memory->stage == tscf::MemoryStage::ccsd) ram_ccsd_memory = *memory;
+          if (memory->stage == tscf::MemoryStage::triples) ram_triples_memory = *memory;
+        }
+      });
   check_triples(rhf, frozen, -.006424476847020, -76.249321102091713,
                 "water frozen-core PySCF CCSD(T)");
   require(frozen.frozen == 1 && frozen.occupied == 4 && frozen.virtuals == 36,
           "water frozen-core CCSD(T) orbital counts");
+  const std::size_t active = frozen.occupied + frozen.virtuals;
+  const auto virtual_pairs = triangular_size(frozen.virtuals);
+  const auto mixed_pairs = triangular_size(active) - virtual_pairs;
+  const auto ov = frozen.occupied * frozen.virtuals;
+  const auto retained = water.retained_memory_bytes() + sizeof(double) *
+      (rhf.coefficients.size() + rhf.orbital_energies.size() + rhf.density.size());
+  const auto mixed_bytes = (mixed_pairs + 1) * sizeof(std::size_t) +
+      (triangular_size(mixed_pairs) + mixed_pairs * virtual_pairs) * sizeof(double);
+  const auto triples_retained = retained + mixed_bytes + sizeof(double) *
+      (rhf.coefficients.rows() * active + active * active + ov + ov * ov);
+  require(ram_ccsd_memory && ram_ccsd_memory->retained_bytes == retained &&
+          ram_triples_memory && ram_triples_memory->retained_bytes == triples_retained,
+          "(T) retains mixed integrals, active orbitals, Fock and amplitudes");
 
   auto full_options = options;
   full_options.frozen_core = false;
@@ -428,6 +498,8 @@ void water_triples(const fs::path& test_directory) {
   require(!incomplete.triples_energy && incomplete.iterations == 1 &&
           std::isfinite(incomplete.ccsd_energy), "unconverged CCSD(T) result");
 
+  // Rotations within occupied and virtual spaces preserve the corresponding
+  // projectors while exercising the driver's semicanonicalization.
   auto rotated = rhf;
   Matrix rotation(2, 2);
   rotation << .8, .6, -.6, .8;
@@ -453,10 +525,26 @@ void water_triples(const fs::path& test_directory) {
   const tscf::detail::CcsdStorageLimits small_volumes{64 * 1024, 256 * 1024};
   int transforms = 0, starts = 0;
   std::optional<double> iteration_seconds, triples_seconds;
+  bool disk_ccsd_reported = false, disk_triples_reported = false;
   bool total_reported = false;
   const auto disk = tscf::detail::run_ccsd_t_with_storage(water, rhf, options,
       [&](const tscf::ProgressEvent& event) {
-        if (const auto* plan = std::get_if<tscf::CcsdIntegralPlan>(&event)) {
+        if (const auto* memory = std::get_if<tscf::MemoryEstimate>(&event)) {
+          if (memory->stage == tscf::MemoryStage::ccsd) {
+            require(!disk_ccsd_reported && transforms == 0 &&
+                    memory->retained_bytes == retained &&
+                    memory->workspace_bytes < ram_ccsd_memory->workspace_bytes,
+                    "CCSD reports the reduced workspace for its selected disk layout");
+            disk_ccsd_reported = true;
+          } else if (memory->stage == tscf::MemoryStage::triples) {
+            require(starts == 1 && !disk_triples_reported &&
+                    memory->retained_bytes == triples_retained &&
+                    memory->workspace_bytes == ram_triples_memory->workspace_bytes,
+                    "(T) holds the same data after releasing RAM or disk virtual integrals");
+            disk_triples_reported = true;
+          }
+        } else if (const auto* plan = std::get_if<tscf::CcsdIntegralPlan>(&event)) {
+          require(disk_ccsd_reported, "CCSD reports memory before transforming");
           require(plan->half_transform_volumes > 1 && plan->virtual_volumes > 1,
                   "triples test must exercise multi-volume CCSD storage");
           ++transforms;
@@ -469,7 +557,8 @@ void water_triples(const fs::path& test_directory) {
           require(fs::is_empty(options.scratch_directory), "release CCSD scratch before triples");
           ++starts;
         } else if (const auto* triples = std::get_if<tscf::CcsdTriplesCompleted>(&event)) {
-          require(starts == 1 && !triples_seconds && valid_wall_time(triples->elapsed_seconds),
+          require(starts == 1 && disk_triples_reported && !triples_seconds &&
+                  valid_wall_time(triples->elapsed_seconds),
                   "triples timing follows the start event");
           triples_seconds = triples->elapsed_seconds;
         } else if (const auto* total = std::get_if<tscf::CcsdTiming>(&event)) {
@@ -486,6 +575,8 @@ void water_triples(const fs::path& test_directory) {
   near(*disk.triples_energy, *frozen.triples_energy, 1e-10, "disk and memory triples correction");
 }
 
+// Exercises a sparse write beyond the signed 32-bit offset range and verifies
+// volume rollover and insufficient-space handling.
 void scratch_offsets(const fs::path& path) {
   namespace detail = tscf::detail;
   const detail::ScratchDirectory scratch(path, 0);
@@ -510,6 +601,8 @@ void scratch_offsets(const fs::path& path) {
 
 }  // namespace
 
+// Runs the suite in a private temporary directory and reports
+// a failing assertion.
 int main() {
   try {
     const tscf::detail::ScratchDirectory suite(fs::temp_directory_path(), 0);

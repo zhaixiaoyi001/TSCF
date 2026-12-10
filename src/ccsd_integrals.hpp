@@ -1,3 +1,5 @@
+// Active-space integral blocks and storage-aware entry points
+// for closed-shell CCSD.
 #pragma once
 
 #include "ccsd_scratch.hpp"
@@ -10,43 +12,96 @@
 
 namespace tscf::detail {
 
+// Sets the target I/O block size and the maximum size of a volume in bytes.
 struct CcsdStorageLimits {
   std::size_t block_bytes = ccsd_io_block_bytes;
   std::size_t volume_bytes = ccsd_volume_bytes;
 };
 
+// Locates a half-open range of virtual-pair rows in the
+// packed (VV|VV) triangle.
 struct VirtualIntegralBlock {
   std::size_t begin;
   std::size_t end;
   ScratchBlock location;
 };
 
+// Locates a half-open MO-pair column range in the half transform.
+struct HalfTransformBlock {
+  std::size_t begin;
+  std::size_t end;
+  ScratchBlock location;
+};
+
+// Owns buffer dimensions and scratch layouts for both transform passes.
+struct CcsdIntegralStorage {
+  bool disk_half;
+  bool disk_virtuals;
+  std::size_t ao_panel_rows;
+  std::size_t peak_disk_bytes = 0;
+  std::size_t max_half_block_bytes = 0;
+  std::size_t max_virtual_block_bytes = 0;
+  std::size_t peak_workspace_bytes = 0;
+  double planning_seconds = 0.0;
+  ScratchLayout half_layout;
+  ScratchLayout virtual_layout;
+  std::vector<HalfTransformBlock> half_blocks;
+  std::vector<VirtualIntegralBlock> virtual_blocks;
+
+  // Returns the bytes occupied by the plan's block and volume vectors.
+  std::size_t metadata_bytes() const;
+};
+
 // Spatial MO pairs are grouped as OO, OV, VV. Pairs within OO and VV
 // are triangular, and the VV-by-VV block is triangular in pair space.
+// The object owns all integral storage, including its
+// optional scratch directory.
 class CcsdIntegrals {
  public:
+  // Allocates zero-initialized integral storage entirely in memory.
   CcsdIntegrals(std::size_t occupied, std::size_t virtuals);
+  // Takes ownership of the virtual block layout and scratch directory. A valid
+  // scratch directory is required when `disk_virtuals` is true.
   CcsdIntegrals(std::size_t occupied, std::size_t virtuals,
                 std::vector<VirtualIntegralBlock> virtual_blocks,
                 std::unique_ptr<ScratchDirectory> scratch, bool disk_virtuals);
 
+  // Returns (pq|rs) for active MO indices when at least one index is occupied.
   double mixed(std::size_t p, std::size_t q, std::size_t r, std::size_t s) const {
     auto first = pair_index(p, q);
     auto second = pair_index(r, s);
     if (first > second) std::swap(first, second);
     return mixed_values_[mixed_offsets_[first] + second - first];
   }
+  // Copies the symmetry-unique part of a full MO-pair row into memory.
+  // A VV row requires in-memory virtual storage.
   void set_pair_row(std::size_t pair, const double* values);
+  // Writes a full packed virtual block to disk from `values`. Requires an
+  // enabled disk store and a block from its layout.
   void write_virtual_block(const VirtualIntegralBlock& block, const double* values);
+  // Returns a view of the packed block in memory or fills and returns `buffer`
+  // for disk storage. Disk reads require a buffer of at least
+  // virtual_read_buffer_size() doubles. The in-memory view is valid until
+  // the virtual storage is released or destroyed.
   const double* read_virtual_block(const VirtualIntegralBlock& block, double* buffer);
+  // Returns the block layout used to traverse the virtual-pair triangle.
   const auto& virtual_blocks() const { return virtual_blocks_; }
+  // Returns the largest disk block in doubles, or zero for in-memory storage.
   std::size_t virtual_read_buffer_size() const;
+  // Returns cumulative virtual-block I/O statistics, or zeros for RAM storage.
   ScratchIo virtual_io() const;
+  // Borrows the owned scratch directory if one was needed.
   const ScratchDirectory* scratch_directory() const { return scratch_.get(); }
+  // Removes scratch after the half transform if virtual blocks are in memory.
   void release_half_transform_directory();
+  // Frees virtual-pair storage and remaining scratch,
+  // retaining mixed integrals.
   void release_virtual_storage();
+  // Returns the bytes owned by the mixed values and their row offsets.
+  std::size_t mixed_storage_bytes() const;
 
  private:
+  // Maps a pair of active indices to its OO, OV, or VV slot.
   std::size_t pair_index(std::size_t p, std::size_t q) const {
     if (p > q) std::swap(p, q);
     if (q < occupied_) return q * (q + 1) / 2 + p;
@@ -65,18 +120,31 @@ class CcsdIntegrals {
   std::unique_ptr<ScratchVolumes> virtual_files_;
 };
 
+// Plans integral and solver storage for occupied-first active orbitals.
+// Throws when the working set or a required scratch row cannot fit.
+CcsdIntegralStorage plan_ccsd_integrals(const AoIntegrals& integrals, std::size_t active,
+                                       std::size_t occupied, std::size_t memory,
+                                       std::size_t iteration_workspace, std::size_t triples_workspace,
+                                       CcsdStorageLimits limits, bool estimate_memory);
+
+// Transforms occupied-first active coefficients using their matching plan.
+// Spills eligible blocks to scratch as planned and throws for I/O failures.
 CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& coefficients,
                                   std::size_t occupied, const CcsdOptions& options,
-                                  std::size_t iteration_workspace, std::size_t triples_workspace,
-                                  CcsdStorageLimits limits, const ProgressCallback& progress);
+                                  CcsdIntegralStorage storage, const ProgressCallback& progress);
 
+// Runs the CCSD driver with explicit block and volume limits.
 CcsdResult run_ccsd_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
                                  const CcsdOptions& options, const ProgressCallback& progress,
                                  CcsdStorageLimits limits);
+// Runs the CCSD(T) driver with explicit block and volume limits.
 CcsdTResult run_ccsd_t_with_storage(const AoIntegrals& integrals, const RhfResult& reference,
                                     const CcsdOptions& options, const ProgressCallback& progress,
                                     CcsdStorageLimits limits);
 
+// Overwrites the trial singles and doubles with one CCSD fixed-point update.
+// The Fock matrix, integrals, and current amplitudes share the active MO order.
+// The update can read virtual integral blocks from disk.
 void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& t2,
                             CcsdIntegrals& integrals, Matrix& next_t1, Matrix& next_t2);
 

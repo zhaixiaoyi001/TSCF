@@ -1,3 +1,6 @@
+// Resolves element symbols and prepares validated molecular data
+// for AO calculations.
+
 #include "basis_data.hpp"
 
 #include <algorithm>
@@ -38,6 +41,8 @@ MolecularSystem prepare_molecule(Molecule molecule, const BasisOptions& options)
   }
 
   auto basis = load_molecular_basis(options, atoms);
+  // The same ECP-adjusted charges determine the explicit electron count,
+  // electron-nuclear attraction, and nuclear repulsion.
   auto charges = libint2::make_point_charges(atoms);
   auto electrons = -static_cast<std::int64_t>(molecule.charge);
   for (size_t i = 0; i < atoms.size(); ++i) {

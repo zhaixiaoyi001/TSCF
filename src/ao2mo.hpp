@@ -1,3 +1,5 @@
+// Shell-pair integral generation and AO-to-MO contractions shared by
+// MP2 and CCSD.
 #pragma once
 
 #include "integral_kernels.hpp"
@@ -7,11 +9,13 @@
 
 namespace tscf::detail {
 
+// A pair of basis function indices.
 struct AoPair {
   std::size_t first;
   std::size_t second;
 };
 
+// A shell pair, its span in the AO-pair list, and its Schwarz bound.
 struct AoShellPair {
   std::size_t first;
   std::size_t second;
@@ -20,16 +24,32 @@ struct AoShellPair {
   double bound;
 };
 
-// Generates symmetric AO matrices for the ket, with one matrix per
-// unique AO function pair in a bra shell pair.
+// Dimensions of the pair lists and the largest single-shell-pair AO block.
+struct AoPairCounts {
+  std::size_t shell_pairs;
+  std::size_t ao_pairs;
+  std::size_t max_shell_pairs;
+};
+
+// Computes pair counts from the basis without allocating any pair lists.
+AoPairCounts ao_pair_counts(const BasisSet& basis);
+
+// Generates the lower triangle of a symmetric ket matrix for each unique
+// AO pair in the bra shell pair. Borrows the caller's prepared AO basis.
 class AoPairSource {
  public:
+  // Builds pair lists and borrows the basis. `integrals` must
+  // outlive this source.
   explicit AoPairSource(const AoIntegrals& integrals);
 
+  // Returns the bra shell pairs in AO-pair storage order.
   const auto& shell_pairs() const { return shell_pairs_; }
+  // Returns the unique bra AO pairs, grouped by shell pair.
   const auto& ao_pairs() const { return ao_pairs_; }
-  std::size_t max_shell_pairs() const { return max_shell_pairs_; }
+  // Creates a Coulomb engine for one worker's shell-quartet evaluations.
   libint2::Engine make_engine() const;
+  // Builds the ket matrices for `bra` with a worker-local engine. Returns
+  // an empty vector if every shell quartet is screened out by its bound.
   std::vector<Matrix> ket_matrices(const AoShellPair& bra, libint2::Engine& engine) const;
 
  private:
@@ -38,9 +58,10 @@ class AoPairSource {
   std::vector<AoShellPair> shell_pairs_;
   std::vector<AoShellPair> ket_pairs_;
   std::vector<AoPair> ao_pairs_;
-  std::size_t max_shell_pairs_ = 0;
 };
 
+// Contracts the lower triangle of a symmetric AO integral matrix with two
+// coefficient matrices. Returns left MO rows and right MO columns.
 Matrix transform_ao_pair(const Matrix& integrals, const Matrix& left_coefficients,
                          const Eigen::Ref<const Matrix>& right_coefficients);
 

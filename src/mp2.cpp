@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Computes restricted MP2 energy and optional unrelaxed density
+// in virtual batches.
+
 #include "tscf/mp2.hpp"
 
-#include "array_size.hpp"
+#include "ao2mo.hpp"
 #include "correlation_space.hpp"
 #include "execution.hpp"
+#include "memory_estimate.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -20,6 +24,8 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Seconds = std::chrono::duration<double>;
 
+// Adds one virtual batch's occupied and virtual density corrections in place,
+// overwriting the two caller-provided amplitude work matrices.
 void accumulate_mp2_density(const std::vector<double>& mo_ints,
                             const Eigen::VectorXd& eps, size_t first_b,
                             size_t width, Matrix& amplitudes,
@@ -51,13 +57,21 @@ void accumulate_mp2_density(const std::vector<double>& mo_ints,
     }
 }
 
-size_t mp2_batch_width(size_t n_ao, size_t n_occ, size_t n_virt,
-                        const Mp2Options& options) {
+// Selected batch width and the arrays used to choose it.
+struct Mp2Batch {
+  std::size_t width;
+  std::size_t fixed_bytes;
+  std::size_t per_virtual_bytes;
+};
+
+// Returns the largest affordable last-virtual batch and its storage sizes.
+// Requires a nonempty active space and room for at least one virtual column.
+Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, const Mp2Options& options) {
   using detail::checked_product;
   using detail::checked_sum;
   const size_t n_active = checked_sum(n_occ, n_virt);
   const size_t ov = checked_product(n_occ, n_virt);
-  const size_t n_ao_pairs = checked_product(n_ao, checked_sum(n_ao, 1)) / 2;
+  const size_t n_ao_pairs = detail::triangular_size(n_ao);
   // Coefficients and energies are held throughout the calculation. The
   // half-transformed and final integrals scale with the number of b orbitals.
   size_t fixed = checked_sum(checked_product(n_ao, n_active), n_active);
@@ -70,9 +84,41 @@ size_t mp2_batch_width(size_t n_ao, size_t n_occ, size_t n_virt,
       checked_product(n_occ, checked_sum(n_ao_pairs, ov)), sizeof(double));
   if (fixed > options.memory_bytes || per_virtual > options.memory_bytes - fixed)
     throw std::runtime_error("MP2 memory budget is too small for one virtual orbital batch");
-  return std::min(n_virt, (options.memory_bytes - fixed) / per_virtual);
+  return {std::min(n_virt, (options.memory_bytes - fixed) / per_virtual), fixed, per_virtual};
 }
 
+// Estimates the larger of the ket and bra transform working sets for the
+// selected batch. Only the bra pass holds the final MO integrals.
+std::size_t mp2_workspace_bytes(const AoIntegrals& integrals, std::size_t occupied,
+                                std::size_t virtuals, const Mp2Batch& batch) {
+  using detail::array_bytes;
+  using detail::checked_product;
+  using detail::checked_sum;
+  using detail::matrix_bytes;
+  const auto& basis = integrals.basis();
+  const auto pairs = detail::ao_pair_counts(basis);
+  const std::size_t ao = basis.nbf();
+  const std::size_t threads = integrals.threads();
+  const auto ao_square = matrix_bytes(ao, ao);
+  const auto batch_pairs = checked_product(occupied, batch.width);
+  const auto metadata = checked_sum(array_bytes<detail::AoPair>(pairs.ao_pairs), checked_sum(
+      array_bytes<detail::AoShellPair>(checked_product(2, pairs.shell_pairs)),
+      array_bytes<std::size_t>(basis.size())));
+  const auto half = matrix_bytes(pairs.ao_pairs, batch_pairs);
+  const auto ket_worker = checked_sum(checked_product(pairs.max_shell_pairs, ao_square),
+      checked_sum(matrix_bytes(ao, std::min(occupied, batch.width)),
+                  array_bytes<double>(batch_pairs)));
+  const auto ket = checked_sum(half,
+      checked_product(std::min(threads, pairs.shell_pairs), ket_worker));
+  const auto bra_worker = checked_sum(ao_square,
+      checked_sum(matrix_bytes(ao, std::min(occupied, virtuals)), matrix_bytes(occupied, virtuals)));
+  const auto bra = checked_sum(checked_product(batch.per_virtual_bytes, batch.width),
+      checked_product(std::min(threads, batch_pairs), bra_worker));
+  return checked_sum(checked_sum(batch.fixed_bytes, metadata), std::max(ket, bra));
+}
+
+// Validates the reference, selects active orbitals, and computes batch sums.
+// Accumulates transformation, energy, and optional density timings in `timing`.
 Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
                       const Mp2Options& options, const ProgressCallback& progress,
                       Mp2Timing& timing) {
@@ -93,12 +139,11 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
   result.occupied = reference.occupied - result.frozen;
   result.virtuals = n_mo - reference.occupied;
-  if (result.occupied == 0) {
-    result.skip_reason = Mp2SkipReason::no_active_occupied;
-    return result;
-  }
-  if (result.virtuals == 0) {
-    result.skip_reason = Mp2SkipReason::no_virtual;
+  const auto retained = progress ? detail::rhf_reference_bytes(integrals, reference) : 0;
+  if (result.occupied == 0 || result.virtuals == 0) {
+    result.skip_reason = result.occupied == 0 ? Mp2SkipReason::no_active_occupied
+                                              : Mp2SkipReason::no_virtual;
+    if (progress) progress(MemoryEstimate{MemoryStage::mp2, retained, 0});
     return result;
   }
   if (reference.orbital_energies.head(reference.occupied).maxCoeff() >=
@@ -109,7 +154,10 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   const detail::ScopedThreads scope(threads);
   const size_t n_occ = result.occupied;
   const size_t n_virt = result.virtuals;
-  const size_t batch_width = mp2_batch_width(n_ao, n_occ, n_virt, options);
+  const auto batch = plan_mp2_batch(n_ao, n_occ, n_virt, options);
+  const auto batch_width = batch.width;
+  if (progress) progress(MemoryEstimate{MemoryStage::mp2, retained,
+      mp2_workspace_bytes(integrals, n_occ, n_virt, batch)});
   const Matrix C_occ = reference.coefficients.middleCols(result.frozen, result.occupied);
   const Matrix C_virt = reference.coefficients.rightCols(result.virtuals);
   const Eigen::VectorXd eps = reference.orbital_energies.tail(n_occ + n_virt);
@@ -121,6 +169,7 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     spin_adapted.resize(n_occ, n_virt);
   }
   if (progress) progress(Mp2BatchPlan{batch_width, n_virt});
+  // Samples the clock only when timing will be reported.
   const auto now = [&progress] { return progress ? Clock::now() : Clock::time_point{}; };
 
   for (size_t first_b = 0; first_b < n_virt; first_b += batch_width) {

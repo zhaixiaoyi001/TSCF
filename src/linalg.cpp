@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Builds overlap square-root transforms and drops near-dependent AO directions.
+
 #include "linalg.hpp"
 
 #include <Eigen/Eigenvalues>
@@ -12,18 +14,9 @@
 
 namespace tscf::detail {
 
-// returns {X,X^{-1},rank,A_condition_number,result_A_condition_number}, where
-// X is the generalized square-root-inverse such that X.transpose() * A * X = I
-//
-// if symmetric is true, produce "symmetric" sqrtinv: X = U . A_evals_sqrtinv .
-// U.transpose()),
-// else produce "canonical" sqrtinv: X = U . A_evals_sqrtinv
-// where U are eigenvectors of A
-// rows and cols of symmetric X are equivalent; for canonical X the rows are
-// original basis (AO),
-// cols are transformed basis ("orthogonal" AO)
-//
-// A is conditioned to max_condition_number
+// Retain only eigenvalues at least as large as the largest eigenvalue divided
+// by the target condition number. Scale the retained eigenvectors so that
+// X.transpose() * S * X is the identity in the canonical basis.
 std::tuple<Matrix, Matrix, size_t, double, double> gensqrtinv(
     const Matrix& S, bool symmetric,
     double max_condition_number) {

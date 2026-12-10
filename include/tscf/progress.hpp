@@ -1,3 +1,4 @@
+// Typed events and the optional callback shared by preparation and solvers.
 #pragma once
 
 #include <cstddef>
@@ -6,6 +7,17 @@
 #include <variant>
 
 namespace tscf {
+
+// Identifies a calculation module or export that reports its estimated peak.
+enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden };
+
+// Estimated peak storage in bytes, split into retained inputs and this stage's
+// working set. The sum excludes process overhead and disk scratch files.
+struct MemoryEstimate {
+  MemoryStage stage;
+  std::size_t retained_bytes;
+  std::size_t workspace_bytes;
+};
 
 struct ShellPairsStarted { std::size_t basis_functions = 0; };
 struct ShellPairsCompleted {
@@ -46,7 +58,7 @@ struct ScfIteration {
   int iteration;
   double energy;  // Includes nuclear repulsion, in hartree.
   double relative_energy_change;
-  double normalized_commutator;
+  double normalized_commutator;  // Frobenius norm divided by AO matrix size.
   double elapsed_seconds;
 };
 
@@ -55,6 +67,8 @@ struct Mp2BatchPlan {
   std::size_t virtual_orbitals;
 };
 
+// Planned scratch volumes and block sizes. A zero volume count
+// denotes RAM storage.
 struct CcsdIntegralPlan {
   std::size_t half_transform_volumes;
   std::size_t virtual_volumes;
@@ -105,10 +119,10 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
                                    CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
-                                   CcsdIterationsTiming, CcsdTiming>;
+                                   CcsdIterationsTiming, CcsdTiming, MemoryEstimate>;
 
-// Events are delivered synchronously on the calling thread. An empty callback
-// disables reporting.
+// Solvers deliver each event synchronously on the calling thread. The event
+// reference is valid for the call. An empty callback disables reporting.
 using ProgressCallback = std::function<void(const ProgressEvent&)>;
 
 }  // namespace tscf

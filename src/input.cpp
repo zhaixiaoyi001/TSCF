@@ -1,3 +1,5 @@
+// Parses the single-point .inp format and applies %mem while building a Job.
+
 #include "input.hpp"
 
 #include "memory_limit.hpp"
@@ -20,20 +22,27 @@
 namespace tscf::cli {
 namespace {
 
+// Folds directive and keyword text for case-insensitive matching.
 std::string lowercase(std::string text) {
   for (auto& ch : text) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   return text;
 }
 
+// Tests for whitespace with the unsigned character range
+// required by std::isspace.
 bool whitespace(char ch) { return std::isspace(static_cast<unsigned char>(ch)) != 0; }
 
+// Tracks the current record and line number while keeping raw text
+// for the report.
 class Input {
  public:
+  // Opens the input in binary mode to preserve its original line endings.
   explicit Input(const std::filesystem::path& filename)
       : filename_(filename), stream_(filename, std::ios::binary) {
     if (!stream_) throw std::runtime_error("Could not open input file " + filename_.string());
   }
 
+  // Advances to the next line and trims its parsing copy. Returns false at EOF.
   bool next() {
     if (!read_line()) return false;
     const auto start = line.find_first_not_of(" \t\r");
@@ -46,15 +55,19 @@ class Input {
     return true;
   }
 
+  // Reads a required line or raises a diagnostic using
+  // the expected description.
   void require(std::string_view description) {
     if (!next()) fail("expected " + std::string(description));
   }
 
+  // Drains the input and transfers ownership of the accumulated original text.
   std::string take_text() {
     while (read_line()) {}
     return std::move(text_);
   }
 
+  // Throws a parse error with the current filename and line number.
   [[noreturn]] void fail(const std::string& message) const {
     throw std::invalid_argument(filename_.string() + ":" + std::to_string(line_number_) +
                                 ": " + message);
@@ -63,6 +76,8 @@ class Input {
   std::string line;
 
  private:
+  // Reads one raw record, retaining whether its newline was present. Throws
+  // on I/O failure.
   bool read_line() {
     ++line_number_;
     if (!std::getline(stream_, line)) {
@@ -80,6 +95,7 @@ class Input {
   size_t line_number_ = 0;
 };
 
+// Splits a record into whitespace-delimited tokens.
 std::vector<std::string> words(const std::string& line) {
   std::istringstream input(line);
   std::vector<std::string> tokens;
@@ -88,6 +104,8 @@ std::vector<std::string> words(const std::string& line) {
   return tokens;
 }
 
+// Parses an entire decimal token as the requested integer type, including an
+// optional leading plus. Reports syntax and range errors at the input line.
 template <typename Integer>
 Integer parse_integer(const Input& input, std::string_view text, const char* description) {
   if (!text.empty() && text.front() == '+') {
@@ -102,6 +120,7 @@ Integer parse_integer(const Input& input, std::string_view text, const char* des
   return value;
 }
 
+// Resolves a supported method keyword, including the HF alias for RHF.
 std::optional<Method> parse_method(const std::string& token) {
   const auto method = lowercase(token);
   if (method == "hf" || method == "rhf") return Method::rhf;
@@ -111,6 +130,7 @@ std::optional<Method> parse_method(const std::string& token) {
   return std::nullopt;
 }
 
+// Consumes the ! record and sets the method and optional global basis in `job`.
 void read_method_and_basis(Input& input, Job& job) {
   input.require("a method line starting with !");
   if (input.line.empty() || input.line.front() != '!')
@@ -131,6 +151,7 @@ void read_method_and_basis(Input& input, Job& job) {
   job.basis.name = first ? tokens[1] : tokens[0];
 }
 
+// Consumes %np and returns its validated thread count.
 int read_threads(Input& input) {
   input.require("%np N");
   const auto tokens = words(input.line);
@@ -141,6 +162,8 @@ int read_threads(Input& input) {
   return threads;
 }
 
+// Consumes %mem and converts positive MB or GB input to bytes using
+// powers of 1024.
 std::size_t read_memory(Input& input) {
   input.require("%mem with a positive integer followed by MB or GB");
   const auto tokens = words(input.line);
@@ -158,6 +181,7 @@ std::size_t read_memory(Input& input) {
   return value * scale;
 }
 
+// Consumes the charge and positive multiplicity record into `molecule`.
 void read_charge_and_multiplicity(Input& input, Molecule& molecule) {
   input.require("charge and multiplicity");
   const auto tokens = words(input.line);
@@ -167,6 +191,8 @@ void read_charge_and_multiplicity(Input& input, Molecule& molecule) {
   if (molecule.multiplicity < 1) input.fail("expected positive multiplicity");
 }
 
+// Splits an ECP record while preserving spaces inside quoted paths and
+// decoding escaped quotes and backslashes within them.
 std::vector<std::string> ecp_tokens(const Input& input, std::string_view text) {
   std::vector<std::string> tokens;
   size_t i = 0;
@@ -194,6 +220,7 @@ std::vector<std::string> ecp_tokens(const Input& input, std::string_view text) {
   return tokens;
 }
 
+// Consumes %mp2 contents through %end and applies core and density options.
 void read_mp2_options(Input& input, Mp2Options& options) {
   bool seen_core_mode = false;
   bool seen_option = false;
@@ -222,6 +249,7 @@ void read_mp2_options(Input& input, Mp2Options& options) {
   input.fail("expected %end for %mp2 block");
 }
 
+// Consumes %ccsd contents through %end and applies exactly one core mode.
 void read_ccsd_options(Input& input, CcsdOptions& options) {
   bool seen_core_mode = false;
   while (input.next()) {
@@ -243,6 +271,7 @@ void read_ccsd_options(Input& input, CcsdOptions& options) {
   input.fail("expected %end for %ccsd block");
 }
 
+// Borrows a field with surrounding spaces, tabs, and carriage returns removed.
 std::string_view trim_field(std::string_view field) {
   constexpr auto blanks = " \t\r";
   const auto first = field.find_first_not_of(blanks);
@@ -250,6 +279,8 @@ std::string_view trim_field(std::string_view field) {
   return field.substr(first, field.find_last_not_of(blanks) - first + 1);
 }
 
+// Appends %basis assignments through %end, expanding comma-separated element
+// groups and rejecting duplicate atomic numbers.
 void read_basis_options(Input& input, std::vector<ElementBasis>& assignments) {
   std::unordered_set<int> elements;
   while (input.next()) {
@@ -283,6 +314,8 @@ void read_basis_options(Input& input, std::vector<ElementBasis>& assignments) {
   input.fail("expected %end for %basis block");
 }
 
+// Appends %ecp overrides through %end and resolves relative paths against
+// the input file's directory.
 void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::path& directory) {
   std::unordered_set<int> elements;
   const auto start = input.line.find_first_of(" \t\r");
@@ -312,6 +345,8 @@ void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::
   input.fail("expected %end for %ecp block");
 }
 
+// Appends atom records through the closing %xyz, converting angstrom to bohr.
+// Requires at least one atom followed only by blank lines or EOF.
 void read_geometry(Input& input, Molecule& molecule) {
   constexpr double angstrom_to_bohr = 1.0 / libint2::constants::codata_2018::bohr_to_angstrom;
   while (input.next()) {

@@ -1,10 +1,12 @@
+// Solves the closed-shell CCSD amplitude equations and drives optional triples.
+
 #include "tscf/ccsd.hpp"
 
-#include "array_size.hpp"
 #include "ccsd_integrals.hpp"
 #include "ccsd_triples.hpp"
 #include "correlation_space.hpp"
 #include "execution.hpp"
+#include "memory_estimate.hpp"
 
 #include <libint2/diis.h>
 
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace tscf::detail {
 namespace {
@@ -22,12 +25,14 @@ using Clock = std::chrono::steady_clock;
 
 constexpr unsigned diis_history = 6;
 
+// Dressed Fock blocks in active occupied, virtual, and occupied-virtual order.
 struct FockIntermediates {
   Matrix occupied;
   Matrix virtuals;
   Matrix mixed;
 };
 
+// Forms tau by adding the outer product of flattened singles to the doubles.
 Matrix make_tau(const Matrix& t1, const Matrix& t2) {
   const Eigen::Map<const Eigen::VectorXd> singles(t1.data(), t1.size());
   Matrix tau = t2;
@@ -35,8 +40,9 @@ Matrix make_tau(const Matrix& t1, const Matrix& t2) {
   return tau;
 }
 
-// F, L and W intermediates follow the spatial-orbital equations of
-// Hirata et al., J. Chem. Phys. 120, 2581 (2004), Eqs. 35–45.
+// Builds the occupied, virtual, and mixed F intermediates. The F, L, and W
+// intermediates follow Hirata et al., J. Chem. Phys. 120, 2581
+// (2004), Eqs. 35–45.
 FockIntermediates build_fock_intermediates(const Matrix& fock, const Matrix& t1,
                                            const Matrix& tau, const CcsdIntegrals& g) {
   const Index o = t1.rows(), v = t1.cols();
@@ -62,6 +68,7 @@ FockIntermediates build_fock_intermediates(const Matrix& fock, const Matrix& t1,
   return f;
 }
 
+// Overwrites `next` with the singles numerator before dividing by orbital gaps.
 void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
                     const Matrix& tau, const FockIntermediates& f, const CcsdIntegrals& g,
                     Matrix& next) {
@@ -92,6 +99,8 @@ void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
   }
 }
 
+// Initializes `sym` with the L-intermediate and singles contributions to one
+// ordering of the doubles numerator. The caller adds the exchanged ordering.
 void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
                                 const FockIntermediates& f, const CcsdIntegrals& g,
                                 Matrix& sym) {
@@ -144,6 +153,8 @@ void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const M
   }
 }
 
+// Accumulates direct and exchange particle-hole contractions into `sym` in
+// occupied-virtual pair order.
 void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdIntegrals& g,
                              Matrix& sym) {
   const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
@@ -191,9 +202,12 @@ void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdInteg
       sym.block(i * v, j * v, v, v) -= crossed.block(i * v, j * v, v, v).transpose();
 }
 
+// Adds hole-hole and particle-particle ladder terms to the doubles numerator.
+// Reads virtual integrals one packed block at a time.
 void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
                       Matrix& next) {
   const Index o = t1.rows(), v = t1.cols();
+  // Group occupied and virtual indices separately for the ladder contractions.
   Matrix tau_ij(o * o, v * v);
   for (Index i = 0; i < o; ++i)
     for (Index j = 0; j < o; ++j)
@@ -275,6 +289,8 @@ void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
               particles(i * o + j, a * v + b) + particles(j * o + i, b * v + a);
 }
 
+// Contracts the current amplitudes with the active Fock and MO integrals to
+// obtain the closed-shell correlation energy in hartree.
 double correlation_energy(const Matrix& fock, const Matrix& t1, const Matrix& t2,
                            const CcsdIntegrals& g) {
   const Index o = t1.rows(), v = t1.cols();
@@ -288,6 +304,7 @@ double correlation_energy(const Matrix& fock, const Matrix& t1, const Matrix& t2
   return energy;
 }
 
+// Returns each occupied minus virtual Fock diagonal element in (i,a) order.
 Matrix denominators(const Matrix& fock, Index occupied, Index virtuals) {
   Matrix result(occupied, virtuals);
   for (Index i = 0; i < occupied; ++i)
@@ -296,6 +313,8 @@ Matrix denominators(const Matrix& fock, Index occupied, Index virtuals) {
   return result;
 }
 
+// Initializes the result amplitudes from the OV Fock block and first-order
+// doubles using the active orbital denominators.
 void initialize_amplitudes(const Matrix& fock, const CcsdIntegrals& g, CcsdResult& result) {
   const auto o = result.occupied, v = result.virtuals;
   const Matrix gaps = denominators(fock, o, v);
@@ -309,6 +328,7 @@ void initialize_amplitudes(const Matrix& fock, const CcsdIntegrals& g, CcsdResul
                                                (gaps(i, a) + gaps(j, b));
 }
 
+// Flattens singles followed by the lower triangle of doubles for DIIS.
 Eigen::VectorXd pack_amplitudes(const Matrix& t1, const Matrix& t2) {
   const auto ov = t1.size();
   Eigen::VectorXd packed(ov + triangular_size(ov));
@@ -321,6 +341,8 @@ Eigen::VectorXd pack_amplitudes(const Matrix& t1, const Matrix& t2) {
   return packed;
 }
 
+// Overwrites the pre-sized amplitude matrices and restores
+// doubles pair symmetry.
 void unpack_amplitudes(const Eigen::VectorXd& packed, Matrix& t1, Matrix& t2) {
   const auto ov = t1.size();
   Eigen::Map<Eigen::VectorXd>(t1.data(), ov) = packed.head(ov);
@@ -332,6 +354,7 @@ void unpack_amplitudes(const Eigen::VectorXd& packed, Matrix& t1, Matrix& t2) {
   }
 }
 
+// Estimates the iteration workspace in bytes, including the DIIS history.
 std::size_t iteration_bytes(std::size_t o, std::size_t v) {
   const auto ov = checked_product(o, v);
   const auto ov_square = checked_product(ov, ov);
@@ -385,6 +408,8 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
 
 namespace {
 
+// Initializes and iterates the amplitudes in `result`, recording the current
+// energy and convergence status before extrapolating the next trial.
 void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
                    const CcsdOptions& options, const ProgressCallback& progress) {
   initialize_amplitudes(fock, g, result);
@@ -420,6 +445,8 @@ void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
     } catch (const std::domain_error&) {
       trial.setConstant(std::numeric_limits<double>::quiet_NaN());
     }
+    // If extrapolation fails, discard the history and advance with
+    // the raw update.
     if (!trial.allFinite()) {
       diis.emplace(1, diis_history);
       trial = pack_amplitudes(next_t1, next_t2);
@@ -434,6 +461,8 @@ struct CoupledClusterResult {
   std::optional<double> triples_energy;
 };
 
+// Validates the reference, prepares the active Fock and integral blocks, and
+// runs CCSD and any requested triples correction with the given storage limits.
 CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const RhfResult& reference,
                                          const CcsdOptions& options, const ProgressCallback& progress,
                                          CcsdStorageLimits limits, bool with_triples) {
@@ -460,7 +489,9 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
     throw std::invalid_argument("Frozen core count exceeds the number of occupied orbitals");
   result.occupied = reference.occupied - result.frozen;
   result.virtuals = n_mo - reference.occupied;
+  const auto retained = progress ? rhf_reference_bytes(integrals, reference) : 0;
   if (result.occupied == 0 || result.virtuals == 0) {
+    if (progress) progress(MemoryEstimate{MemoryStage::ccsd, retained, 0});
     result.converged = true;
     if (with_triples) job.triples_energy = 0.0;
     return job;
@@ -480,12 +511,17 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
       checked_sum(active_coefficients, checked_product(ao_square, integrals.threads() + 3)),
       checked_sum(checked_sum(checked_product(2, ao_square), checked_product(2, active_coefficients)),
                   checked_product(n_active, n_active))));
-  auto minimum_workspace = std::max({iteration_workspace, triples_workspace, fock_workspace});
-  if (triples_threads)
-    minimum_workspace = std::max(minimum_workspace, semicanonical_workspace_bytes(n_ao, n_active));
+  const auto orbital_workspace = triples_threads
+      ? std::max(fock_workspace, semicanonical_workspace_bytes(n_ao, n_active)) : fock_workspace;
+  const auto minimum_workspace = std::max({iteration_workspace, triples_workspace, orbital_workspace});
   if (minimum_workspace > options.memory_bytes)
     throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
                              std::to_string(minimum_workspace) + " bytes)");
+  auto storage = plan_ccsd_integrals(integrals, n_active, result.occupied, options.memory_bytes,
+                                    iteration_workspace, triples_workspace, limits, bool(progress));
+  if (progress) progress(MemoryEstimate{MemoryStage::ccsd, retained, std::max(
+      checked_sum(orbital_workspace, storage.metadata_bytes()), storage.peak_workspace_bytes)});
+
   Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
   Matrix fock;
   {
@@ -496,13 +532,15 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
     const Matrix transformed = fock_ao * coefficients;
     fock.noalias() = coefficients.transpose() * transformed;
   }
+  // Rotate the active coefficients before transforming integrals so the
+  // converged amplitudes and (T) denominators use the same orbital basis.
   if (triples_threads && fock.allFinite()) semicanonicalize(coefficients, fock, result.occupied);
   if (!fock.allFinite() || fock.diagonal().tail(result.virtuals).minCoeff() -
                            fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
     throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");
 
   auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options,
-                               iteration_workspace, triples_workspace, limits, progress);
+                               std::move(storage), progress);
   const auto iteration_start = progress ? Clock::now() : Clock::time_point{};
   iterate_ccsd(fock, g, result, options, progress);
   if (progress) progress(CcsdIterationsTiming{
@@ -512,7 +550,7 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
     if (triples_threads) {
       g.release_virtual_storage();
       job.triples_energy = ccsd_triples_energy(fock, result.t1, result.t2, g, triples_threads,
-                                              progress);
+          progress, progress ? checked_sum(retained, array_bytes<double>(coefficients.size())) : 0);
     }
   }
   return job;

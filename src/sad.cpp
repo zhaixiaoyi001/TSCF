@@ -1,6 +1,9 @@
+// Builds an RHF starting density by superposing spherical atomic SCF densities.
+
 #include "basis_data.hpp"
 #include "integral_kernels.hpp"
 #include "linalg.hpp"
+#include "memory_estimate.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <libint2/diis.h>
@@ -9,11 +12,13 @@
 #include <algorithm>
 #include <array>
 #include <tuple>
+#include <unordered_set>
 
 namespace tscf::detail {
 namespace {
 
 using Configuration = std::array<int, 4>;
+constexpr unsigned diis_history = 5;
 
 // Neutral spherical RHF ground states, expressed as electron totals for s, p,
 // d, and f. See Lehtola, Phys. Rev. A 101, 012516 (2020), Table IV.
@@ -63,13 +68,15 @@ constexpr CoreConfiguration core_configurations[] = {
     {68, {10, 24, 20, 14}}, {78, {10, 24, 30, 14}}, {92, {10, 24, 30, 28}},
 };
 
+// Holds radial basis offsets, the overlap transform, and per-spin occupations
+// for one angular momentum.
 struct AngularBlock {
   std::vector<Eigen::Index> offsets;
   Matrix orthogonalizer;
   Eigen::VectorXd occupations;
 };
 
-// Trace over the angular components of each pair of radial functions.
+// Returns the radial matrix by averaging each pair's angular diagonal.
 Matrix radial_matrix(const Matrix& ao, const AngularBlock& block, int degen) {
   Matrix radial(block.offsets.size(), block.offsets.size());
   for (size_t i = 0; i < block.offsets.size(); ++i)
@@ -79,6 +86,8 @@ Matrix radial_matrix(const Matrix& ao, const AngularBlock& block, int degen) {
   return radial;
 }
 
+// Diagonalizes one radial Fock block in its orthogonalized basis.
+// Throws if the eigensolver fails.
 Eigen::SelfAdjointEigenSolver<Matrix> radial_eigensystem(const Matrix& fock,
                                                         const AngularBlock& block,
                                                         int degen) {
@@ -90,6 +99,9 @@ Eigen::SelfAdjointEigenSolver<Matrix> radial_eigensystem(const Matrix& fock,
   return solver;
 }
 
+// Fills per-spin radial occupations for a neutral atom with its ECP core
+// removed. Distributes partial occupations across
+// degenerate angular components.
 void set_occupations(std::vector<AngularBlock>& blocks, const Matrix& H,
                      int z, int ncore) {
   const auto core = std::find_if(std::begin(core_configurations),
@@ -140,6 +152,8 @@ void set_occupations(std::vector<AngularBlock>& blocks, const Matrix& H,
                               std::to_string(z));
 }
 
+// Constructs the per-spin density by repeating each radial density over its
+// equivalent angular components in the spherical basis.
 Matrix atomic_density(const Matrix& fock, const std::vector<AngularBlock>& blocks) {
   Matrix D = Matrix::Zero(fock.rows(), fock.cols());
   for (int l = 0; l < static_cast<int>(blocks.size()); ++l) {
@@ -157,6 +171,8 @@ Matrix atomic_density(const Matrix& fock, const std::vector<AngularBlock>& block
   return D;
 }
 
+// Solves spherical SCF for an origin-centered atom, with a nullable ECP.
+// Returns the lowest-energy iterate if the atomic iteration limit is reached.
 Matrix solve_atom(const BasisSet& basis, int z, int ncore,
                   const libecpint::ECP* potential, int threads,
                   const ProgressCallback& progress) {
@@ -188,7 +204,7 @@ Matrix solve_atom(const BasisSet& basis, int z, int ncore,
   if (nelectron == 1) return D;
 
   const Matrix K = compute_schwarz(basis, threads);
-  libint2::DIIS<Matrix> diis(2);
+  libint2::DIIS<Matrix> diis(2, diis_history);
   Matrix best_density = D;
   double best_energy = std::numeric_limits<double>::infinity();
   constexpr int max_iterations = 64;
@@ -210,7 +226,8 @@ Matrix solve_atom(const BasisSet& basis, int z, int ncore,
   return best_density;
 }
 
-// Expand pure atomic orbitals in the original molecular AO convention.
+// Returns the spherical density transformed to the
+// original shell representations.
 Matrix expand_cartesian(const Matrix& D, const BasisSet& spherical,
                         const std::vector<Shell>& original) {
   Eigen::Index nbf = 0;
@@ -239,6 +256,36 @@ Matrix expand_cartesian(const Matrix& D, const BasisSet& spherical,
 }
 
 }  // namespace
+
+std::size_t sad_workspace_bytes(const std::vector<Atom>& atoms, const BasisSet& basis, int threads) {
+  const auto atom_shells = basis.atom2shell(atoms);
+  std::unordered_set<int> counted_elements;
+  std::size_t saved_densities = 0;
+  std::size_t atom_peak = 0;
+  for (std::size_t atom = 0; atom < atoms.size(); ++atom) {
+    if (!counted_elements.insert(atoms[atom].atomic_number).second) continue;
+    const auto& shells = atom_shells[atom];
+    std::size_t functions = 0;
+    std::size_t primitives = 0;
+    std::size_t primitive_pairs = 0;
+    for (const auto index : shells) {
+      const auto& shell = basis[index];
+      functions = checked_sum(functions, shell.size());
+      primitives = checked_sum(primitives, shell.nprim());
+      primitive_pairs = checked_sum(primitive_pairs, checked_product(primitives, shell.nprim()));
+    }
+    const auto square = matrix_bytes(functions, functions);
+    // The original AO count also bounds the spherical atomic SCF dimension.
+    const auto atomic_scf =
+        checked_product(6 + 2 * diis_history + std::max(threads + 1, 4), square);
+    const auto screening = shell_screening_bytes(shells.size(), primitive_pairs);
+    const auto expansion = checked_product(4, square);
+    const auto atom_workspace = std::max(checked_sum(atomic_scf, screening), expansion);
+    atom_peak = std::max(atom_peak, checked_sum(saved_densities, atom_workspace));
+    saved_densities = checked_sum(saved_densities, square);
+  }
+  return checked_sum(matrix_bytes(basis.nbf(), basis.nbf()), std::max(atom_peak, saved_densities));
+}
 
 Matrix compute_sad_guess(const std::vector<Atom>& atoms, const BasisSet& obs,
                          const MolecularEcp& ecp, int threads, const ProgressCallback& progress) {

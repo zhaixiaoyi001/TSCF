@@ -1,19 +1,33 @@
+# Exercises the TSCF CLI against generated single-point inputs. The cases check
+# report ordering, reference energies, Molden exports, and
+# invalid input diagnostics.
+
 file(READ "${INPUT}" water)
 set(suite "${CMAKE_CURRENT_BINARY_DIR}/ccsd-cli-test")
 file(MAKE_DIRECTORY "${suite}/jobs" "${suite}/work")
 set(seconds "[0-9]+[.][0-9][0-9][0-9][0-9][0-9]")
 set(job_timing "Total job wall time = (${seconds}) s")
-string(CONCAT resource_summary "^Requested threads = [0-9]+\n"
-    "Process address-space limit = [0-9]+([.][0-9]+)? GB\n"
+set(memory_number "[0-9]+([.][0-9]+)?(e[-+][0-9]+)?")
+set(memory_size " = ${memory_number} GB [(]retained ${memory_number} GB, workspace ${memory_number} GB[)]\n")
+set(ao_memory "Estimated peak memory [(]AO integrals[)]${memory_size}")
+set(rhf_memory "Estimated peak memory [(]RHF[)]${memory_size}")
+set(mp2_memory "Estimated peak memory [(]MP2[)]${memory_size}")
+set(ccsd_memory "Estimated peak memory [(]CCSD[)]${memory_size}")
+set(triples_memory "Estimated peak memory [(][(]T[)][)]${memory_size}")
+set(export_memory "Estimated peak memory [(]HF Molden export[)]${memory_size}")
+string(CONCAT resource_summary "Process address-space limit = [0-9]+([.][0-9]+)? GB\n"
+    "${ao_memory}"
     "Number of basis functions = [1-9][0-9]*\nComputing non-negligible shell pairs")
 string(CONCAT rhf_heading "\n=== RHF SCF ===\n"
     "Relative energy change convergence threshold = 1[.]000000e-09\n"
     "Normalized commutator convergence threshold = 1[.]000000e-09\n"
-    "overlap condition number = ")
+    "${rhf_memory}overlap condition number = ")
 set(rhf_end "\n[*][*] Hartree-Fock energy = [^\n]+\n\n[^\n]")
 string(CONCAT ccsd_limits "CCSD energy change convergence threshold = 1[.]000000e-09 hartree\n"
     "CCSD amplitude residual convergence threshold = 1[.]000000e-07\n")
 
+# Runs a successful job and checks common report sections and extra
+# patterns in ARGN.
 function(run_case name input)
     file(WRITE "${suite}/jobs/${name}.inp" "${input}")
     execute_process(COMMAND "${TSCF}" "../jobs/${name}.inp"
@@ -22,11 +36,30 @@ function(run_case name input)
     if(NOT status EQUAL 0)
         message(FATAL_ERROR "${name} failed (${status})\n${output}${error}")
     endif()
-    foreach(pattern IN ITEMS "${resource_summary}" "${rhf_heading}" "${rhf_end}" ${ARGN})
+    string(REGEX MATCH "\n%np ([0-9]+)\n" thread_directive "${input}")
+    set(threads "${CMAKE_MATCH_1}")
+    foreach(pattern IN ITEMS "^Requested CPU threads = ${threads}\n${resource_summary}"
+            "${rhf_heading}" "${rhf_end}" "\n${export_memory}wrote HF orbitals" ${ARGN})
         if(NOT output MATCHES "${pattern}")
             message(FATAL_ERROR "${name} is missing pattern '${pattern}'\n${output}${error}")
         endif()
     endforeach()
+    if(output MATCHES "wrote MP2 natural orbitals")
+        if(NOT output MATCHES
+           "wrote HF orbitals to hf[.]molden\nwrote MP2 natural orbitals to mp2-no[.]molden\n")
+            message(FATAL_ERROR "${name} added output to MP2 natural orbital export\n${output}")
+        endif()
+        if(NOT output MATCHES "Estimated peak memory [(]MP2[)] = [^ ]+ GB [(]retained ([^ ]+) GB")
+            message(FATAL_ERROR "${name} is missing the MP2 retained memory estimate\n${output}")
+        endif()
+        set(mp2_retained "${CMAKE_MATCH_1}")
+        if(NOT output MATCHES "Estimated peak memory [(]HF Molden export[)] = [^ ]+ GB [(]retained ([^ ]+) GB"
+           OR NOT CMAKE_MATCH_1 GREATER mp2_retained)
+            message(FATAL_ERROR "${name} HF export must include the retained MP2 density\n${output}")
+        endif()
+    endif()
+    # The input echo must preserve the original text and appear
+    # before RHF starts.
     set(input_section "\n=== INPUT ===\n${input}")
     if(NOT input MATCHES "\n$")
         string(APPEND input_section "\n")
@@ -53,6 +86,7 @@ function(run_case name input)
     endif()
 endfunction()
 
+# Requires failure, the expected stderr diagnostic, and one final job timing.
 function(reject_case name input pattern)
     file(WRITE "${suite}/jobs/${name}.inp" "${input}")
     execute_process(COMMAND "${TSCF}" "../jobs/${name}.inp"
@@ -76,9 +110,10 @@ if(NOT help_status EQUAL 0 OR NOT help_output MATCHES "^Usage:" OR
     message(FATAL_ERROR "Expected usage without job timing\n${help_output}${help_error}")
 endif()
 
+# Compare frozen-core and full coupled cluster runs on the same water geometry.
 string(REPLACE "! MP2" "! CCSD" ccsd "${water}")
 run_case(ccsd-frozen "${ccsd}" "Total energy = -76[.]242896[56]"
-    "\n=== CCSD ===\n${ccsd_limits}CCSD AO-to-MO half transform"
+    "\n=== CCSD ===\n${ccsd_limits}${ccsd_memory}CCSD AO-to-MO half transform"
     "CCSD AO-to-MO transformation completed" "CCSD amplitude iteration time = ${seconds} s"
     "CCSD total wall time = ${seconds} s")
 string(REPLACE "0 1\n" "0 1\n%ccsd\nfull\n%end\n" ccsd_full "${ccsd}")
@@ -86,10 +121,10 @@ run_case(ccsd-full "${ccsd_full}" "Total energy = -76[.]244954[12]")
 
 string(REPLACE "! MP2" "! CCSD(T)" ccsd_t "${water}")
 run_case(ccsd-t-frozen "${ccsd_t}" "CCSD[(]T[)] mode = Frozen core"
-    "\n=== CCSD[(]T[)] ===\n${ccsd_limits}CCSD AO-to-MO half transform"
+    "\n=== CCSD[(]T[)] ===\n${ccsd_limits}${ccsd_memory}CCSD AO-to-MO half transform"
     "CCSD correlation energy = -0[.]239542" "[(]T[)] correction energy = -0[.]0064244"
     "Total energy = -76[.]24932" "CCSD amplitude iteration time = ${seconds} s"
-    "\n=== [(]T[)] triples correction ===\nTriples threads = 1\nCCSD[(]T[)] triples correction completed"
+    "\n=== [(]T[)] triples correction ===\nTriples threads = 1\n${triples_memory}CCSD[(]T[)] triples correction completed"
     "CCSD[(]T[)] total wall time = ${seconds} s")
 string(REPLACE "! CCSD aug-cc-pVDZ" "! aug-cc-pVDZ cCsD(t)" ccsd_t_full "${ccsd_full}")
 run_case(ccsd-t-full "${ccsd_t_full}" "CCSD[(]T[)] mode = Full"
@@ -102,10 +137,13 @@ string(REPLACE "! RHF aug-cc-pVDZ" "! RHF" method_only "${rhf}")
 set(group "%BaSiS\n  C, n, o,h AuG-Cc-pVDZ\n  Au unused-basis-name\n%EnD\n")
 string(REPLACE "0 1\n" "0 1\n${group}" grouped "${method_only}")
 string(REGEX REPLACE "%mem [0-9]+GB" "%mem 1536MB" grouped_mb "${grouped}")
+string(REPLACE "%np 1" "%np 2" grouped_mb "${grouped_mb}")
 string(REGEX REPLACE "\n$" "" grouped_mb "${grouped_mb}")
-run_case(rhf-by-element "${grouped_mb}" "Process address-space limit = 1[.]5 GB\nNumber of basis functions = 41"
+run_case(rhf-by-element "${grouped_mb}"
+    "Process address-space limit = 1[.]5 GB\n${ao_memory}Number of basis functions = 41"
     "Hartree-Fock energy = -76[.]0033540")
 
+# Check that each element's basis supplies its own ECP and frozen-core count.
 set(hi [=[! CCSD(T)
 %np 1
 %mem 2GB
@@ -120,13 +158,13 @@ I 0 0 1.61
 %xyz
 ]=])
 run_case(hi-mixed "${hi}" "# of electrons = 26"
-    "Process address-space limit = 2 GB\nNumber of basis functions = 28"
+    "Process address-space limit = 2 GB\n${ao_memory}Number of basis functions = 28"
     "ECP on atom 2 replaces 28 core electrons" "Frozen occupied orbitals = 4"
     "[(]T[)] correction energy = -0[.]00238165" "Total energy = -295[.]37583")
 
 string(REPLACE "0 1\n" "0 1\n%mp2\nnatural-orbitals\n%end\n" mp2 "${water}")
 run_case(mp2 "${mp2}" "Total energy = -76[.]235819[45]"
-    "\n=== MP2 ===\nStarting MP2 AO-to-MO transformation"
+    "\n=== MP2 ===\n${mp2_memory}Starting MP2 AO-to-MO transformation"
     "MP2 AO-to-MO transformation time = ${seconds} s" "MP2 correlation energy time = ${seconds} s"
     "MP2 density matrix time = ${seconds} s" "MP2 total wall time = ${seconds} s")
 foreach(orbitals IN ITEMS hf.molden mp2-no.molden)
@@ -152,6 +190,8 @@ C 0 0 0
 O 0 0 1.128
 %xyz
 ]=])
+# Mixed Cartesian and spherical d shells require one
+# consistent Molden representation.
 run_case(co-mixed "${co}\n\t\n" "Number of basis functions = 29" "Hartree-Fock energy = -112[.]7468596"
     "wrote HF orbitals to hf[.]molden" "wrote MP2 natural orbitals to mp2-no[.]molden")
 foreach(orbitals IN ITEMS hf.molden mp2-no.molden)
@@ -167,6 +207,8 @@ reject_case(no-basis "${method_only}" "expected a basis in the ! line or a %basi
 string(REPLACE "! RHF\n" "! RHF aug-cc-pVDZ\n" conflicting_basis "${grouped}")
 reject_case(basis-conflict "${conflicting_basis}" "%basis requires a method-only ! line")
 
+# Inserts a basis block into the method-only RHF fixture and
+# checks its rejection.
 function(reject_basis name block pattern)
     string(REPLACE "0 1\n" "0 1\n${block}" invalid "${method_only}")
     reject_case("${name}" "${invalid}" "${pattern}")

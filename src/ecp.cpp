@@ -1,3 +1,6 @@
+// Evaluates scalar ECP integrals in libecpint and converts them to the
+// prepared AO basis.
+
 #include "basis_data.hpp"
 
 #include <libecpint/ecpint.hpp>
@@ -46,6 +49,8 @@ Matrix compute_ecp_integrals(const BasisSet& obs,
             cartesian(row_index[a], col_index[b]) += integrals(a, b);
       }
 
+      // Match each shell's molecular AO representation before
+      // placing the block.
       Matrix block(row.size(), col.size());
       if (row.pure && col.pure)
         libint2::solidharmonics::tform(row.l, col.l, cartesian.data(), block.data());

@@ -1,3 +1,5 @@
+// Renders typed progress and method results as CLI or stream-based reports.
+
 #include "report.hpp"
 
 #include <iomanip>
@@ -7,6 +9,23 @@
 namespace tscf {
 namespace {
 
+constexpr double bytes_per_gb = 1024.0 * 1024 * 1024;
+
+// Returns the terminal label for a stage that reports memory.
+std::string_view memory_stage_name(MemoryStage stage) {
+  switch (stage) {
+    case MemoryStage::ao_integrals: return "AO integrals";
+    case MemoryStage::rhf: return "RHF";
+    case MemoryStage::mp2: return "MP2";
+    case MemoryStage::ccsd: return "CCSD";
+    case MemoryStage::triples: return "(T)";
+    case MemoryStage::hf_molden: return "HF Molden export";
+  }
+  return {};
+}
+
+// Returns the display text for an MP2 skip reason, or an empty
+// view for success.
 std::string_view skip_message(Mp2SkipReason reason) {
   switch (reason) {
     case Mp2SkipReason::no_active_occupied: return "no active occupied orbitals";
@@ -16,6 +35,7 @@ std::string_view skip_message(Mp2SkipReason reason) {
   return {};
 }
 
+// Writes a timing in seconds and restores the stream's numeric formatting.
 void write_timing(std::ostream& output, std::string_view label, double seconds) {
   const auto flags = output.flags();
   const auto digits = output.precision();
@@ -24,6 +44,8 @@ void write_timing(std::ostream& output, std::string_view label, double seconds) 
   output.precision(digits);
 }
 
+// Writes a labeled threshold with an optional unit and
+// restores stream formatting.
 void write_threshold(std::ostream& output, std::string_view label, double value,
                      std::string_view unit = {}) {
   const auto flags = output.flags();
@@ -34,25 +56,46 @@ void write_threshold(std::ostream& output, std::string_view label, double value,
   output.precision(digits);
 }
 
+// Maps each typed progress event to the CLI format on a borrowed stream.
 struct FormatProgress {
   std::ostream& output;
 
+  // Reports estimated peak and its components in the units used by %mem.
+  void operator()(const MemoryEstimate& event) const {
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    const double retained = event.retained_bytes / bytes_per_gb;
+    const double workspace = event.workspace_bytes / bytes_per_gb;
+    output << "Estimated peak memory (" << memory_stage_name(event.stage) << ") = "
+           << std::defaultfloat << std::setprecision(6) << retained + workspace << " GB"
+           << " (retained " << retained << " GB, workspace " << workspace << " GB)\n"
+           << std::flush;
+    output.flags(flags);
+    output.precision(digits);
+  }
+
+  // Opens and flushes the shell-pair screening status line.
   void operator()(const ShellPairsStarted&) const {
     output << "Computing non-negligible shell pairs ... " << std::flush;
   }
 
+  // Completes the shell-pair status line with counts and elapsed time.
   void operator()(const ShellPairsCompleted& event) const {
     output << event.retained << " of " << event.total << " (" << event.elapsed_seconds << " s)\n";
   }
 
+  // Opens a status line identifying the operator kernel used
+  // for Schwarz bounds.
   void operator()(const SchwarzBoundsStarted& event) const {
     output << "computing Schwarz bound prerequisites (kernel=" << event.kernel << ") ... ";
   }
 
+  // Completes the Schwarz bounds status line with elapsed time.
   void operator()(const SchwarzBoundsCompleted& event) const {
     output << "done (" << event.elapsed_seconds << " s)" << std::endl;
   }
 
+  // Reports overlap conditioning and any AO directions removed.
   void operator()(const OverlapConditioning& event) const {
     output << "overlap condition number = " << event.condition_number;
     if (event.dropped > 0)
@@ -62,6 +105,7 @@ struct FormatProgress {
     output << '\n';
   }
 
+  // Reports SAD and incremental Fock milestones and opens the SCF table.
   void operator()(ScfStage stage) const {
     switch (stage) {
       case ScfStage::sad_started:
@@ -80,14 +124,18 @@ struct FormatProgress {
     }
   }
 
+  // Reports which atomic SAD solve fell back to its lowest-energy density.
   void operator()(const SadAtomicNonconvergence& event) const {
     output << "Atomic RHF for SAD did not converge for Z=" << event.atomic_number
            << " after " << event.iterations << " iterations. Using the lowest-energy density.\n";
   }
 
+  // Suppresses the per-build screening threshold in the terminal report.
   void operator()(const FockPrecision&) const {}
+  // Suppresses the per-build integral count in the terminal report.
   void operator()(const FockIntegralCount&) const {}
 
+  // Writes one SCF iteration row and restores numeric formatting.
   void operator()(const ScfIteration& event) const {
     const auto flags = output.flags();
     const auto digits = output.precision();
@@ -100,11 +148,13 @@ struct FormatProgress {
     output.precision(digits);
   }
 
+  // Reports the size of the MP2 virtual batch relative to the full space.
   void operator()(const Mp2BatchPlan& event) const {
     output << "Starting MP2 AO-to-MO transformation (virtual batch width "
            << event.width << " of " << event.virtual_orbitals << ")\n";
   }
 
+  // Reports the storage mode, volume count, peak disk use, and I/O block sizes.
   void operator()(const CcsdIntegralPlan& event) const {
     output << "CCSD AO-to-MO half transform "
            << (event.half_transform_volumes ? "on disk" : "in memory")
@@ -117,6 +167,7 @@ struct FormatProgress {
            << std::flush;
   }
 
+  // Reports transform timing and I/O totals and opens the CCSD iteration table.
   void operator()(const CcsdIntegralProgress& event) const {
     output << "CCSD AO-to-MO transformation completed in " << event.elapsed_seconds << " s"
            << " (read " << event.bytes_read << ", wrote " << event.bytes_written
@@ -125,6 +176,7 @@ struct FormatProgress {
            << "    Time(s)\n";
   }
 
+  // Writes one CCSD iteration row with residuals and any scratch reads.
   void operator()(const CcsdIteration& event) const {
     const auto flags = output.flags();
     const auto digits = output.precision();
@@ -139,15 +191,18 @@ struct FormatProgress {
     output.precision(digits);
   }
 
+  // Opens the triples section and reports the requested worker count.
   void operator()(const CcsdTriplesStarted& event) const {
     output << "=== (T) triples correction ===\n"
            << "Triples threads = " << event.threads << '\n' << std::flush;
   }
 
+  // Reports elapsed time for the triples correction.
   void operator()(const CcsdTriplesCompleted& event) const {
     output << "CCSD(T) triples correction completed in " << event.elapsed_seconds << " s\n";
   }
 
+  // Reports MP2 stage times and the method total.
   void operator()(const Mp2Timing& event) const {
     write_timing(output, "MP2 AO-to-MO transformation time", event.ao_to_mo_seconds);
     write_timing(output, "MP2 correlation energy time", event.energy_seconds);
@@ -156,16 +211,20 @@ struct FormatProgress {
     write_timing(output, "MP2 total wall time", event.elapsed_seconds);
   }
 
+  // Reports the time spent initializing and iterating the amplitudes.
   void operator()(const CcsdIterationsTiming& event) const {
     write_timing(output, "CCSD amplitude iteration time", event.elapsed_seconds);
   }
 
+  // Reports total coupled cluster wall time under the requested method name.
   void operator()(const CcsdTiming& event) const {
     write_timing(output, event.with_triples ? "CCSD(T) total wall time" : "CCSD total wall time",
                  event.elapsed_seconds);
   }
 };
 
+// Binds the CLI formatter to a stream that must outlive the callback.
+// Returns an empty callback for a null stream.
 ProgressCallback stream_progress(std::ostream* output) {
   if (!output) return {};
   return [output](const ProgressEvent& event) { std::visit(FormatProgress{*output}, event); };
@@ -192,16 +251,18 @@ void Report::usage(std::string_view program) const {
           << "accepts full or frozen-core (default). Use %ecp for ELEMENT=FILE entries.\n";
 }
 
-void Report::resources(int threads, std::size_t memory_limit, std::size_t basis_functions) const {
-  constexpr double bytes_per_gb = 1024.0 * 1024 * 1024;
+void Report::resources(int threads, std::size_t memory_limit) const {
   const auto flags = output_.flags();
   const auto digits = output_.precision();
-  output_ << "Requested threads = " << threads << '\n'
+  output_ << "Requested CPU threads = " << threads << '\n'
           << "Process address-space limit = " << std::defaultfloat << std::setprecision(12)
-          << memory_limit / bytes_per_gb << " GB\n"
-          << "Number of basis functions = " << basis_functions << '\n';
+          << memory_limit / bytes_per_gb << " GB\n" << std::flush;
   output_.flags(flags);
   output_.precision(digits);
+}
+
+void Report::basis_functions(std::size_t count) const {
+  output_ << "Number of basis functions = " << count << '\n';
 }
 
 void Report::molecule(const AoIntegrals& integrals) const {

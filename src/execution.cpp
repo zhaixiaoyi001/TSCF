@@ -1,3 +1,5 @@
+// Initializes Libint process-wide and validates requested OpenMP team sizes.
+
 #include "execution.hpp"
 
 #include <libint2/initialize.h>

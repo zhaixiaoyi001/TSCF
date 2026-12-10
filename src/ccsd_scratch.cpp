@@ -1,3 +1,5 @@
+// Implements CCSD volume layout and positional I/O with job-scoped cleanup.
+
 #include "ccsd_scratch.hpp"
 
 #include "array_size.hpp"
@@ -21,11 +23,14 @@ constexpr std::size_t max_open_volumes = 8;
 static_assert(std::numeric_limits<off_t>::max() >= ccsd_volume_bytes,
               "CCSD scratch files require 64-bit offsets");
 
+// Throws a system error with the scratch operation and path.
 [[noreturn]] void io_error(const char* action, const std::filesystem::path& file, int error) {
   throw std::system_error(error, std::generic_category(), "CCSD " + std::string(action) +
                                                          " scratch path " + file.string());
 }
 
+// Completes a positional transfer despite interruptions or partial I/O.
+// Advances the buffer and file offset after each successful system call.
 template <typename Buffer, typename Transfer>
 void transfer_all(Buffer data, std::size_t bytes, off_t offset, Transfer transfer,
                   const char* action, const std::filesystem::path& file) {
@@ -94,6 +99,8 @@ std::filesystem::path ScratchVolumes::path(std::size_t volume) const {
 }
 
 int ScratchVolumes::open(std::size_t volume, bool writing) {
+  // Keep recently used descriptors open across blocks and evict the oldest
+  // entry when opening another volume would exceed the descriptor budget.
   const auto found = std::find_if(open_volumes_.begin(), open_volumes_.end(),
                                   [volume](const OpenVolume& entry) {
                                     return entry.index == volume;

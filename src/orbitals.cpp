@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
+// Writes canonical RHF and natural MP2 orbitals in Molden's AO conventions.
+
 #include "tscf/orbitals.hpp"
 
 #include "execution.hpp"
+#include "memory_estimate.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <libint2/engine.h>
@@ -24,6 +27,48 @@
 namespace tscf {
 namespace {
 
+constexpr int cartesian = 1, spherical = 2, mixed = cartesian | spherical;
+using Representations = std::array<int, 5>;
+
+// Finds the angular momenta for which Molden needs mixed shells converted.
+Representations molden_representations(const libint2::BasisSet& basis) {
+  Representations representations{};
+  for (const auto& shell : basis) {
+    const auto& contraction = shell.contr.front();
+    if (contraction.l >= 2 && contraction.l <= 4)
+      representations[contraction.l] |= contraction.pure ? spherical : cartesian;
+  }
+  return representations;
+}
+
+// Estimates coefficient copies, occupations, energies, and the AO maps owned
+// during HF export, including expanded coefficients for mixed representations.
+std::size_t hf_molden_workspace_bytes(const AoIntegrals& integrals, std::size_t orbitals,
+                                       const Representations& representations) {
+  using detail::array_bytes;
+  using detail::checked_product;
+  using detail::checked_sum;
+  const auto& basis = integrals.basis();
+  const bool expand = std::find(representations.begin(), representations.end(), mixed) !=
+                      representations.end();
+  std::size_t rows = basis.nbf();
+  if (expand) {
+    for (const auto& shell : basis) {
+      const auto& contraction = shell.contr.front();
+      if (contraction.l <= 4 && representations[contraction.l] == mixed)
+        rows = checked_sum(rows, contraction.cartesian_size() - contraction.size());
+    }
+  }
+  const auto coefficients = detail::matrix_bytes(rows, orbitals);
+  const auto vectors = array_bytes<double>(checked_product(3, orbitals));
+  const auto indices = array_bytes<long>(checked_sum(rows, checked_product(2, basis.size())));
+  const auto atom_map = array_bytes<std::vector<long>>(integrals.molecule().atoms.size());
+  auto bytes = checked_sum(checked_sum(coefficients, vectors), checked_sum(indices, atom_map));
+  if (expand) bytes = checked_sum(bytes, checked_sum(coefficients, detail::orbital_shell_bytes(basis)));
+  return bytes;
+}
+
+// Writes the geometry, basis, optional ECP core counts, and molecular orbitals.
 void write_molden_orbitals(std::ostream& output,
                            const libint2::molden::Export& exporter,
                            const std::vector<int>& core_electrons) {
@@ -41,6 +86,8 @@ void write_molden_orbitals(std::ostream& output,
   exporter.write_lcao(output);
 }
 
+// Writes and closes a temporary file beside the destination before renaming it
+// into place. Removes the temporary file if any step fails.
 void write_atomic_molden(const std::string& filename,
                          const libint2::molden::Export& exporter,
                          const std::vector<int>& core_electrons) {
@@ -70,18 +117,16 @@ void write_atomic_molden(const std::string& filename,
   }
 }
 
+// Exports coefficients in the prepared AO order with one occupation per column.
+// An empty energy vector leaves orbital energies at the Molden export default.
 void write_molden(const std::string& filename, const AoIntegrals& integrals,
                   const Matrix& coefficients, const Eigen::VectorXd& occupations,
-                  const Eigen::VectorXd& energies = {}) {
+                  const Eigen::VectorXd& energies = {}, const ProgressCallback& progress = {},
+                  std::size_t retained_bytes = 0) {
   const auto& basis = integrals.basis();
-  constexpr int cartesian = 1, spherical = 2;
-  std::array<int, 5> representations{};
-  for (const auto& shell : basis) {
-    const auto& contraction = shell.contr.front();
-    if (contraction.l >= 2 && contraction.l <= 4)
-      representations[contraction.l] |= contraction.pure ? spherical : cartesian;
-  }
-  const auto mixed = cartesian | spherical;
+  const auto representations = molden_representations(basis);
+  if (progress) progress(MemoryEstimate{MemoryStage::hf_molden, retained_bytes,
+      hf_molden_workspace_bytes(integrals, coefficients.cols(), representations)});
   if (std::find(representations.begin(), representations.end(), mixed) == representations.end()) {
     const libint2::molden::Export exporter(integrals.molecule().atoms, basis, coefficients,
                                             occupations, energies);
@@ -89,6 +134,9 @@ void write_molden(const std::string& filename, const AoIntegrals& integrals,
     return;
   }
 
+  // Molden uses one angular representation per angular momentum. Expand pure
+  // shells to Cartesian form only for angular momenta
+  // with mixed representations.
   auto shells = basis.shells();
   for (auto& shell : shells) {
     auto& contraction = shell.contr.front();
@@ -131,6 +179,12 @@ void write_molden(const std::string& filename, const AoIntegrals& integrals,
 
 void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
                      const RhfResult& reference) {
+  write_hf_molden(filename, integrals, reference, ProgressCallback{});
+}
+
+void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
+                     const RhfResult& reference, const ProgressCallback& progress,
+                     std::size_t extra_retained_bytes) {
   const auto n_mo = reference.coefficients.cols();
   if (!reference.converged || reference.coefficients.rows() != integrals.overlap().rows() ||
       reference.orbital_energies.size() != n_mo || reference.occupied < 1 ||
@@ -138,7 +192,10 @@ void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
     throw std::invalid_argument("HF Molden export requires a matching RHF reference");
   Eigen::VectorXd occupations = Eigen::VectorXd::Zero(n_mo);
   occupations.head(reference.occupied).setConstant(2.0);
-  write_molden(filename, integrals, reference.coefficients, occupations, reference.orbital_energies);
+  const auto retained = progress ? detail::checked_sum(extra_retained_bytes,
+      detail::rhf_reference_bytes(integrals, reference)) : 0;
+  write_molden(filename, integrals, reference.coefficients, occupations, reference.orbital_energies,
+               progress, retained);
 }
 
 void write_mp2_natural_molden(const std::string& filename,
@@ -171,6 +228,7 @@ void write_mp2_natural_molden(const std::string& filename,
   occupations.head(n_frozen).setConstant(2.0);
   occupations.tail(n_active) = solver.eigenvalues();
 
+  // Sort occupations and coefficient columns together, preserving ties.
   std::vector<Eigen::Index> order(C.cols());
   std::iota(order.begin(), order.end(), Eigen::Index{0});
   std::stable_sort(order.begin(), order.end(), [&](Eigen::Index a, Eigen::Index b) {
