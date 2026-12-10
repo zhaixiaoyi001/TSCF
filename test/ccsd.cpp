@@ -345,11 +345,29 @@ void mixed_basis(const fs::path& test_directory) {
           overridden.electron_count() == 8, "explicit ECP overrides the selected basis ECP");
 }
 
-// Compares in-memory and disk-backed water CCSD and checks private scratch
-// ownership, block I/O accounting, and cleanup on success and failure.
+// Checks the last iterate of capped water RHF, then compares in-memory and
+// disk-backed CCSD and checks scratch ownership, I/O accounting, and cleanup.
 void water_storage(const fs::path& test_directory) {
   const tscf::AoIntegrals water({{atom(8, 0, -.07579, 0), atom(1, .86681, .60144, 0),
                                   atom(1, -.86681, .60144, 0)}}, {"aug-cc-pvdz"});
+  {
+    tscf::RhfOptions one_iteration;
+    one_iteration.max_iterations = 1;
+    const auto capped = tscf::run_rhf(water, one_iteration);
+    require(!capped.converged && capped.iterations == 1 && capped.occupied == 5,
+            "capped RHF returns the first iterate");
+    const Matrix& coefficients = capped.coefficients;
+    const Matrix& overlap = water.overlap();
+    require(coefficients.rows() == overlap.rows() && coefficients.cols() == 41 &&
+            capped.orbital_energies.size() == coefficients.cols() &&
+            capped.orbital_energies.allFinite(), "capped RHF returns all orbitals and energies");
+    const Matrix identity = Matrix::Identity(coefficients.cols(), coefficients.cols());
+    near((coefficients.transpose() * overlap * coefficients - identity).norm(),
+         0.0, 1e-10, "capped RHF orbitals are orthonormal");
+    const auto occupied = coefficients.leftCols(capped.occupied);
+    near((capped.density - occupied * occupied.transpose()).norm(),
+         0.0, 1e-12, "capped RHF density matches its occupied orbitals");
+  }
   const auto rhf = tscf::run_rhf(water);
   tscf::CcsdOptions options;
   options.scratch_directory = test_directory / "water-scratch";

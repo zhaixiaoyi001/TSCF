@@ -1,0 +1,61 @@
+// Checks the installed Libint2 task limits and links its C++ Engine API.
+#include <libint2/libint2_params.h>
+
+#define TSCF_LIBINT2_MAX_AM @tscf_libint2_max_am@
+#define TSCF_LIBINT2_DERIVATIVE_ORDER @tscf_libint2_derivative_order@
+
+#if LIBINT2_DERIV_ONEBODY_ORDER < TSCF_LIBINT2_DERIVATIVE_ORDER || \
+    LIBINT2_DERIV_ERI_ORDER < TSCF_LIBINT2_DERIVATIVE_ORDER || \
+    LIBINT2_DERIV_ERI2_ORDER < TSCF_LIBINT2_DERIVATIVE_ORDER || \
+    LIBINT2_DERIV_ERI3_ORDER < TSCF_LIBINT2_DERIVATIVE_ORDER
+#error "TSCF requires derivatives through order @tscf_libint2_derivative_order@ for one-body and 2-, 3-, and 4-center Coulomb integrals"
+#elif !LIBINT2_SUPPORT_ONEBODY || !LIBINT2_SUPPORT_ERI || \
+    !LIBINT2_SUPPORT_ERI2 || !LIBINT2_SUPPORT_ERI3
+#error "TSCF requires one-body and 2-, 3-, and 4-center Coulomb integrals"
+#else
+
+#if TSCF_LIBINT2_DERIVATIVE_ORDER == 2
+#define TSCF_CHECK_SECOND_DERIVATIVE(kernel) (LIBINT2_MAX_AM_##kernel##2 >= TSCF_LIBINT2_MAX_AM)
+#else
+#define TSCF_CHECK_SECOND_DERIVATIVE(kernel) true
+#endif
+
+#define TSCF_CHECK_KERNEL(kernel)                                                        \
+  static_assert(LIBINT2_MAX_AM_##kernel >= TSCF_LIBINT2_MAX_AM &&                          \
+                    LIBINT2_MAX_AM_##kernel##1 >= TSCF_LIBINT2_MAX_AM &&                   \
+                    TSCF_CHECK_SECOND_DERIVATIVE(kernel),                                \
+                #kernel " must support @tscf_libint2_shell@ shells through derivative "  \
+                        "order @tscf_libint2_derivative_order@")
+TSCF_CHECK_KERNEL(overlap);
+TSCF_CHECK_KERNEL(kinetic);
+TSCF_CHECK_KERNEL(elecpot);
+TSCF_CHECK_KERNEL(2eri);
+TSCF_CHECK_KERNEL(3eri);
+TSCF_CHECK_KERNEL(eri);
+#undef TSCF_CHECK_KERNEL
+#undef TSCF_CHECK_SECOND_DERIVATIVE
+
+// With different center limits, the three-center task limit applies to the
+// fitting shell, and the default task limit applies to the two paired shells.
+#if (defined(LIBINT2_CENTER_DEPENDENT_MAX_AM_3eri) && LIBINT2_MAX_AM_default < TSCF_LIBINT2_MAX_AM) || \
+    (defined(LIBINT2_CENTER_DEPENDENT_MAX_AM_3eri1) && LIBINT2_MAX_AM_default1 < TSCF_LIBINT2_MAX_AM) || \
+    (TSCF_LIBINT2_DERIVATIVE_ORDER == 2 && defined(LIBINT2_CENTER_DEPENDENT_MAX_AM_3eri2) && \
+     LIBINT2_MAX_AM_default2 < TSCF_LIBINT2_MAX_AM)
+#error "TSCF requires @tscf_libint2_shell@ shells on both paired centers of three-center Coulomb integrals"
+#endif
+
+#include <libint2.hpp>
+
+#if !LIBINT2_CONSTEXPR_STATICS
+#include <libint2/statics_definition.h>
+#endif
+
+// References the C and C++ library symbols used by TSCF without running them.
+int main() {
+  libint2::initialize();
+  libint2::Engine engine(libint2::Operator::coulomb, 1, TSCF_LIBINT2_MAX_AM,
+                         TSCF_LIBINT2_DERIVATIVE_ORDER);
+  return engine.results().empty();
+}
+
+#endif

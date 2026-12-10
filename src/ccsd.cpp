@@ -8,6 +8,7 @@
 #include "execution.hpp"
 #include "memory_estimate.hpp"
 
+#include <cassert>  // Required by libint2/diis.h.
 #include <libint2/diis.h>
 
 #include <algorithm>

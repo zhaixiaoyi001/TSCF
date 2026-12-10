@@ -12,6 +12,7 @@
 #include "memory_estimate.hpp"
 
 #include <Eigen/Eigenvalues>
+#include <cassert>  // Required by libint2/diis.h.
 #include <libint2/diis.h>
 
 #include <algorithm>
@@ -37,8 +38,8 @@ std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& 
   const auto sad = checked_sum(checked_product(2, square), detail::sad_workspace_bytes(
       integrals.molecule().atoms, integrals.basis(), integrals.threads()));
 
-  // The overlap transforms, densities, Fock and coefficients persist across
-  // iterations, along with pairs of Fock and residual matrices held by DIIS.
+  // Allow for the overlap transforms, densities, Fock, and final coefficients,
+  // along with pairs of Fock and residual matrices held by DIIS.
   const auto history = std::min<unsigned>(diis_history, options.max_iterations);
   const auto persistent = checked_product(6 + 2 * history, square);
   const auto shells = integrals.basis().size();
@@ -118,7 +119,12 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     ehf = D.cwiseProduct(H + F).sum();
     const double energy_change = ehf == 0.0 ? std::abs(last_energy)
                                              : std::abs((ehf - last_energy) / ehf);
-    Matrix commutator = F * D * S - S * D * F;
+    Matrix commutator;
+    {
+      // F, D, and S are symmetric, so S * D * F is the transpose of F * D * S.
+      const Matrix FDS = F * D * S;
+      commutator = FDS - FDS.transpose();
+    }
     rms_error = commutator.norm() / n2;
     if (!std::isfinite(ehf) || !std::isfinite(energy_change) || !std::isfinite(rms_error))
       throw std::runtime_error("RHF produced a non-finite energy or convergence residual");
@@ -132,9 +138,13 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     Eigen::SelfAdjointEigenSolver<Matrix> solver(X.transpose() * extrapolated * X);
     if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
       throw std::runtime_error("Could not diagonalize the RHF Fock matrix");
-    result.orbital_energies = solver.eigenvalues();
-    result.coefficients = X * solver.eigenvectors();
-    const auto occupied = result.coefficients.leftCols(result.occupied);
+    const bool converged = energy_change <= options.convergence && rms_error <= options.convergence;
+    const bool final_iteration = converged || iter == options.max_iterations;
+    // Density construction needs only occupied orbitals. Return the complete
+    // retained space from the last diagonalization, including at the iteration cap.
+    const Eigen::Index columns = final_iteration ? X.cols() : result.occupied;
+    Matrix coefficients = X * solver.eigenvectors().leftCols(columns);
+    const auto occupied = coefficients.leftCols(result.occupied);
     Matrix density = occupied * occupied.transpose();
     D_diff = density - D;
     D.swap(density);
@@ -144,8 +154,10 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
       const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
       progress(ScfIteration{iter, result.energy, energy_change, rms_error, elapsed.count()});
     }
-    if (energy_change <= options.convergence && rms_error <= options.convergence) {
-      result.converged = true;
+    if (final_iteration) {
+      result.orbital_energies = solver.eigenvalues();
+      result.coefficients = std::move(coefficients);
+      result.converged = converged;
       break;
     }
   }

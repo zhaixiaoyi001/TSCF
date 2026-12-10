@@ -10,26 +10,26 @@ Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed 
 
 ## Installation
 
-On Linux, install a C++17 compiler with OpenMP support, the OpenMP runtime, CMake 3.18 or later, the Libint2 C++ library, Libecpint 1.1 or later, and Eigen3.
+On Linux, install CMake 3.18 or later, a C++17 compiler with OpenMP support, and the OpenMP runtime. CMake looks for Libint2, Libecpint 1.1 or later, and Eigen. By default it checks that Libint2 provides its C++ API and supports g shells through second derivatives for overlap, kinetic, nuclear attraction, and two-, three-, and four-center Coulomb integrals. For a smaller development build, pass `-DTSCF_LIBINT2_F_SHELLS=ON` to build or check Libint2 through f shells and first derivatives. The Libint2 test uses the same limits.
 
-If Libint2 and Libecpint are installed in custom locations, set their installation prefixes before configuring TSCF. Replace the example paths with your actual installation directories.
+CMake checks explicitly supplied paths first, then completed installations under the project's `deps/install/`, then system installations. If no installation passes the checks, CMake builds the dependency during configuration. Source builds use the pinned stable releases Eigen 5.0.1, Libecpint 1.1.0, and Libint2 2.14.1. CMake reuses sources and verified archives in `deps/src/` and downloads release archives when needed. Both downloading and building from these archives work without Git.
+
+A first Libint2 build can take substantial time and disk space. Building it from source requires CMake 3.19 or later, a C compiler, Boost headers, and GMP with its C++ interface. Building Libecpint from source requires a Python interpreter and its standard library. Compatible build directories share the source and installation caches, which can also be used offline.
+
+Point CMake to custom dependency installations using `Libint2_ROOT`, `ecpint_ROOT`, `Eigen_ROOT`, the corresponding `*_DIR` options for package config directories, or `CMAKE_PREFIX_PATH`. Eigen 5 uses the CMake package name `Eigen3`, which makes `Eigen3_DIR` its package config directory option. For example, set the Libint2 and Libecpint installation prefixes before configuring TSCF.
 
 ```sh
 export Libint2_ROOT="$HOME/opt/libint2"
 export ecpint_ROOT="$HOME/opt/libecpint"
 ```
 
-You can also pass dependency installation prefixes to CMake through `CMAKE_PREFIX_PATH`.
-
 Configure the installation prefix, then build and install from the repository root.
 
 ```sh
 cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build build
+cmake --build build --parallel
 cmake --install build
 ```
-
-CMake prints the compiler and dependency versions during configuration. The installation contains the command-line program in `bin/`, the basis and ECP data with their license in `share/tscf/basis/`, and the program license in `share/doc/TSCF/` by default.
 
 ## Example
 
@@ -78,4 +78,4 @@ Both methods default to frozen core. To correlate all explicitly treated electro
 
 CCSD uses the job's `%mem` budget to select storage for the half-transformed integrals and the four-virtual MO integrals. When either spills to disk, TSCF creates a private scratch directory under `tmp/` next to the input file. Scratch files are split into volumes of up to 4 GiB, and I/O blocks target 32 MiB within the available memory. The report shows estimated disk use and actual I/O. Each job cleans up its own scratch directory when it exits normally or reports a calculation error. Amplitudes, DIIS history, and integral blocks containing occupied orbitals need to fit in memory.
 
-CCSD(T) shares the CCSD integral transformation. After CCSD converges, the triples correction uses the converged amplitudes and in-memory integral blocks. The CLI reports the CCSD correlation energy, the triples correction, and the total energy. For C++ callers within the project, `tscf::run_ccsd_t` in `tscf/ccsd.hpp` accepts the same options as `tscf::run_ccsd`. Its `triples_energy` is empty if CCSD reaches the iteration limit without converging.
+CCSD(T) shares the CCSD integral transformation. After CCSD converges, the triples correction uses the converged amplitudes and in-memory integral blocks. The CLI reports the CCSD correlation energy, the triples correction, and the total energy.

@@ -6,6 +6,7 @@
 #include "memory_estimate.hpp"
 
 #include <Eigen/Eigenvalues>
+#include <cassert>  // Required by libint2/diis.h.
 #include <libint2/diis.h>
 #include <libint2/solidharmonics.h>
 

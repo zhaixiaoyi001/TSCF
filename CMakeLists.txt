@@ -6,19 +6,10 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR
     set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
 endif()
 
-find_package(Libint2 CONFIG REQUIRED)
-if(TARGET Libint2::int-cxx-static)
-    set(LIBINT2_CXX_TARGET Libint2::int-cxx-static)
-elseif(TARGET Libint2::cxx)
-    set(LIBINT2_CXX_TARGET Libint2::cxx)
-else()
-    message(FATAL_ERROR "Libint2 must provide a C++ API target (Libint2::int-cxx-static or Libint2::cxx).")
-endif()
-find_package(ecpint 1.1 CONFIG REQUIRED)
-find_package(Eigen3 CONFIG REQUIRED)
 find_package(OpenMP REQUIRED COMPONENTS CXX)
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
+include(cmake/Dependencies.cmake)
 
 function(tscf_report_version name version)
     if("${version}" STREQUAL "")
@@ -77,8 +68,8 @@ target_compile_definitions(tscf_objects PRIVATE
     MP2_BASIS_DIR="${MP2_BASIS_DIR}"
     TSCF_INSTALL_BASIS_DIR="${CMAKE_INSTALL_FULL_DATADIR}/tscf/basis")
 target_link_libraries(tscf_objects
-    PUBLIC ${LIBINT2_CXX_TARGET} Eigen3::Eigen OpenMP::OpenMP_CXX
-    PRIVATE ECPINT::ecpint Threads::Threads)
+    PUBLIC ${LIBINT2_CXX_TARGET} ${Eigen3_TARGET} OpenMP::OpenMP_CXX
+    PRIVATE ${ecpint_TARGET} Threads::Threads)
 
 add_executable(TSCF main.cpp src/input.cpp src/memory_limit.cpp)
 target_include_directories(TSCF PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -92,6 +83,14 @@ install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(tscf_libint2_test test/libint2.cpp)
+    target_compile_features(tscf_libint2_test PRIVATE cxx_std_17)
+    target_compile_definitions(tscf_libint2_test PRIVATE
+        TSCF_LIBINT2_MAX_AM=${tscf_libint2_max_am}
+        TSCF_LIBINT2_DERIVATIVE_ORDER=${tscf_libint2_derivative_order})
+    target_link_libraries(tscf_libint2_test PRIVATE ${LIBINT2_CXX_TARGET})
+    add_test(NAME libint2_${tscf_libint2_shell}_derivatives COMMAND tscf_libint2_test)
+
     add_executable(tscf_ccsd_test test/ccsd.cpp)
     target_include_directories(tscf_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_ccsd_test PRIVATE tscf_objects)
