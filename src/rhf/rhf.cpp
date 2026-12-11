@@ -6,13 +6,15 @@
 
 #include "tscf/rhf.hpp"
 
-#include "basis_data.hpp"
-#include "execution.hpp"
-#include "linalg.hpp"
-#include "memory_estimate.hpp"
+#include "common/array_size.hpp"
+#include "common/linalg.hpp"
+#include "common/progress_report.hpp"
+#include "integrals/integral_memory.hpp"
+#include "runtime/execution.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <cassert>  // Required by libint2/diis.h.
+#include <libint2/basis.h>
 #include <libint2/diis.h>
 
 #include <algorithm>
@@ -35,8 +37,7 @@ std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& 
   const auto square = detail::matrix_bytes(ao, ao);
   const auto vectors = detail::array_bytes<double>(checked_product(5, ao));
   const auto conditioning = checked_sum(checked_product(6, square), vectors);
-  const auto sad = checked_sum(checked_product(2, square), detail::sad_workspace_bytes(
-      integrals.molecule().atoms, integrals.basis(), integrals.threads()));
+  const auto sad = checked_sum(checked_product(2, square), detail::sad_workspace_bytes(integrals));
 
   // Allow for the overlap transforms, densities, Fock, and final coefficients,
   // along with pairs of Fock and residual matrices held by DIIS.
@@ -164,6 +165,10 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
 
   result.density = std::move(D);
   return result;
+}
+
+RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options, std::ostream* log) {
+  return run_rhf(integrals, options, detail::stream_progress(log));
 }
 
 }  // namespace tscf

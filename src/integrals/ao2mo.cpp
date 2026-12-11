@@ -6,7 +6,14 @@
 
 #include "ao2mo.hpp"
 
-#include "array_size.hpp"
+#include "common/array_size.hpp"
+#include "runtime/execution.hpp"
+
+#include <libint2.hpp>
+
+#if !LIBINT2_CONSTEXPR_STATICS
+#include <libint2/statics_definition.h>
+#endif
 
 #include <algorithm>
 #include <stdexcept>
@@ -18,7 +25,7 @@ constexpr double schwarz_threshold = 1e-12;
 
 }  // namespace
 
-AoPairCounts ao_pair_counts(const BasisSet& basis) {
+AoPairCounts ao_pair_counts(const libint2::BasisSet& basis) {
   std::size_t largest = 0;
   std::size_t second_largest = 0;
   for (const auto& shell : basis) {
@@ -59,7 +66,7 @@ AoPairSource::AoPairSource(const AoIntegrals& integrals)
 }
 
 libint2::Engine AoPairSource::make_engine() const {
-  return libint2::Engine(Operator::coulomb, basis_.max_nprim(), basis_.max_l(), 0);
+  return libint2::Engine(libint2::Operator::coulomb, basis_.max_nprim(), basis_.max_l(), 0);
 }
 
 std::vector<Matrix> AoPairSource::ket_matrices(const AoShellPair& bra,
@@ -85,7 +92,7 @@ std::vector<Matrix> AoPairSource::ket_matrices(const AoShellPair& bra,
     const auto bf3 = shell2bf_[ket->first];
     const auto bf4 = shell2bf_[ket->second];
 
-    engine.compute2<Operator::coulomb, BraKet::xx_xx, 0>(
+    engine.compute2<libint2::Operator::coulomb, libint2::BraKet::xx_xx, 0>(
         basis_[bra.first], basis_[bra.second], basis_[ket->first], basis_[ket->second]);
     const auto* values = buffers[0];
     if (values == nullptr) continue;

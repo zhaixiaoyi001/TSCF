@@ -60,8 +60,4 @@ Matrix compute_sad_guess(const std::vector<libint2::Atom>& atoms,
                          const libint2::BasisSet& basis, const MolecularEcp& ecp,
                          int threads, const ProgressCallback& progress);
 
-// Estimates the matrices, atomic shell screening, and cached densities needed
-// during SAD. The atoms and basis must describe the same prepared molecule.
-std::size_t sad_workspace_bytes(const std::vector<Atom>& atoms, const BasisSet& basis, int threads);
-
 }  // namespace tscf::detail

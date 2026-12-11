@@ -2,7 +2,6 @@
 #pragma once
 
 #include "tscf/integrals.hpp"
-#include "execution.hpp"
 
 #include <libint2.hpp>
 

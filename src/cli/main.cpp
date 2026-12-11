@@ -5,9 +5,10 @@
 // and any requested correlation method, and exports orbitals on success.
 
 #include "input.hpp"
-#include "memory_estimate.hpp"
 #include "memory_limit.hpp"
 #include "report.hpp"
+
+#include "common/array_size.hpp"
 #include "tscf/orbitals.hpp"
 
 #include <chrono>

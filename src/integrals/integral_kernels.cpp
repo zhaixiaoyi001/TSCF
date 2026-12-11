@@ -6,6 +6,8 @@
 
 #include "integral_kernels.hpp"
 
+#include "runtime/execution.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>

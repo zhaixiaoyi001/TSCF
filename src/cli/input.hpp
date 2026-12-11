@@ -1,6 +1,7 @@
 // Parsed single-point job options and the CLI input-file entry point.
 #pragma once
 
+#include "input_file.hpp"
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
 
@@ -8,8 +9,6 @@
 #include <string>
 
 namespace tscf::cli {
-
-enum class Method { rhf, mp2, ccsd, ccsd_t };
 
 // Owns the parsed molecule, settings, and input text used in the job report.
 struct Job {

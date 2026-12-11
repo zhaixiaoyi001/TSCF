@@ -28,4 +28,15 @@ inline std::size_t triangular_size(std::size_t n) {
   return n % 2 == 0 ? checked_product(n / 2, next) : checked_product(n, next / 2);
 }
 
+// Returns the bytes needed for `count` elements, checking for overflow.
+template <typename T>
+std::size_t array_bytes(std::size_t count) {
+  return checked_product(count, sizeof(T));
+}
+
+// Returns the payload bytes for one dense double matrix.
+inline std::size_t matrix_bytes(std::size_t rows, std::size_t cols) {
+  return array_bytes<double>(checked_product(rows, cols));
+}
+
 }  // namespace tscf::detail

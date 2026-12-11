@@ -2,8 +2,10 @@
 
 #include "basis_data.hpp"
 #include "integral_kernels.hpp"
-#include "linalg.hpp"
-#include "memory_estimate.hpp"
+#include "integral_memory.hpp"
+
+#include "common/array_size.hpp"
+#include "common/linalg.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <cassert>  // Required by libint2/diis.h.
@@ -258,7 +260,10 @@ Matrix expand_cartesian(const Matrix& D, const BasisSet& spherical,
 
 }  // namespace
 
-std::size_t sad_workspace_bytes(const std::vector<Atom>& atoms, const BasisSet& basis, int threads) {
+std::size_t sad_workspace_bytes(const AoIntegrals& integrals) {
+  const auto& atoms = integrals.molecule().atoms;
+  const auto& basis = integrals.basis();
+  const auto threads = integrals.threads();
   const auto atom_shells = basis.atom2shell(atoms);
   std::unordered_set<int> counted_elements;
   std::size_t saved_densities = 0;

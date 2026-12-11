@@ -68,6 +68,7 @@ endfunction()
 # The result is the accepted config directory and target, or an empty list.
 function(tscf_probe_dependency output package origin prefix)
     set(TSCF_PACKAGE "${package}")
+    set(TSCF_PACKAGE_DISPLAY_NAME "${recipe_DISPLAY_NAME}")
     set(TSCF_VERSION "${recipe_VERSION}")
     set(TSCF_TARGETS "${recipe_TARGETS}")
     set(TSCF_CHECK_SOURCE "${recipe_CHECK_SOURCE}")
@@ -79,7 +80,7 @@ function(tscf_probe_dependency output package origin prefix)
     set(inputs "${probe}/inputs.cmake")
     tscf_write_dependency_cache("${inputs}" ${tscf_toolchain_variables} ${tscf_search_variables}
         CMAKE_INSTALL_PREFIX CMAKE_STAGING_PREFIX ${dependency_directories}
-        TSCF_PACKAGE TSCF_VERSION TSCF_TARGETS TSCF_CHECK_SOURCE TSCF_ORIGIN TSCF_PREFIX)
+        TSCF_PACKAGE TSCF_PACKAGE_DISPLAY_NAME TSCF_VERSION TSCF_TARGETS TSCF_CHECK_SOURCE TSCF_ORIGIN TSCF_PREFIX)
     execute_process(COMMAND "${CMAKE_COMMAND}" -S "${tscf_probe_source}" -B "${probe}"
         ${tscf_dependency_generator} -C "${inputs}"
         RESULT_VARIABLE result OUTPUT_FILE "${probe}/probe.log" ERROR_FILE "${probe}/probe.log")
@@ -91,10 +92,27 @@ function(tscf_probe_dependency output package origin prefix)
     set(tscf_probe_log "${probe}/probe.log" PARENT_SCOPE)
 endfunction()
 
-# Tries user-supplied config directories and installation prefixes before
-# automatic discovery. Probe paths individually so an unusable package can
-# be followed by another candidate without retaining its imported targets.
+# Checks a required config directory when supplied. Otherwise probes explicit
+# paths individually so rejected packages leave no imported targets behind.
 function(tscf_probe_explicit_dependency output)
+    if(recipe_CONFIG_DIR_VARIABLE)
+        set(config_dir "${${recipe_CONFIG_DIR_VARIABLE}}")
+        if("${config_dir}" STREQUAL "" AND
+           (NOT DEFINED CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH OR CMAKE_FIND_USE_CMAKE_ENVIRONMENT_PATH))
+            set(config_dir "$ENV{${recipe_CONFIG_DIR_VARIABLE}}")
+        endif()
+        if(NOT "${config_dir}" STREQUAL "")
+            get_filename_component(config_dir "${config_dir}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+            tscf_probe_dependency(selected "${package}" explicit-config "${config_dir}")
+            if(NOT selected)
+                message(FATAL_ERROR
+                    "${recipe_CONFIG_DIR_VARIABLE}='${config_dir}' does not contain a usable ${recipe_DISPLAY_NAME} CMake package configuration. See ${tscf_probe_log}")
+            endif()
+            set(${output} "${selected}" PARENT_SCOPE)
+            return()
+        endif()
+    endif()
+
     set(config_paths "${${package}_DIR}")
     set(prefix_paths "")
     if(NOT DEFINED CMAKE_FIND_USE_PACKAGE_ROOT_PATH OR CMAKE_FIND_USE_PACKAGE_ROOT_PATH)
@@ -157,13 +175,13 @@ function(tscf_dependency_source output name)
             file(SHA256 "${archive}" hash)
         endif()
         if(NOT "${hash}" STREQUAL "${recipe_SHA256}")
-            message(STATUS "Downloading ${name} from ${recipe_SOURCE_URL}")
+            message(STATUS "Downloading ${recipe_DISPLAY_NAME} from ${recipe_SOURCE_URL}")
             file(DOWNLOAD "${recipe_SOURCE_URL}" "${archive}.partial"
                 TLS_VERIFY ON INACTIVITY_TIMEOUT 60 STATUS status LOG download_log)
             file(WRITE "${log}" "${download_log}")
             list(GET status 0 code)
             if(NOT code EQUAL 0)
-                message(FATAL_ERROR "Downloading ${name} failed: ${status}. See ${log}")
+                message(FATAL_ERROR "Downloading ${recipe_DISPLAY_NAME} failed: ${status}. See ${log}")
             endif()
             file(SHA256 "${archive}.partial" hash)
             if(NOT hash STREQUAL recipe_SHA256)
@@ -184,7 +202,7 @@ function(tscf_configure_dependency source build prefix)
     set(inputs "${build}/tscf-inputs.cmake")
     tscf_write_dependency_cache("${inputs}" ${tscf_toolchain_variables} ${tscf_search_variables}
         ${dependency_directories})
-    tscf_dependency_step("Configuring ${package}" "${build}/configure.log"
+    tscf_dependency_step("Configuring ${recipe_DISPLAY_NAME}" "${build}/configure.log"
         "${CMAKE_COMMAND}" -S "${source}" -B "${build}" ${tscf_dependency_generator} -C "${inputs}"
         "-DCMAKE_INSTALL_PREFIX=${prefix}" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_BUILD_TYPE=Release
         -DCMAKE_EXPORT_NO_PACKAGE_REGISTRY=ON -DCMAKE_EXPORT_PACKAGE_REGISTRY=OFF
@@ -194,9 +212,9 @@ endfunction()
 # Compiles and installs one CMake-based dependency into its cache prefix.
 function(tscf_build_dependency source build prefix)
     tscf_configure_dependency("${source}" "${build}" "${prefix}" ${ARGN})
-    tscf_dependency_step("Building ${package} with ${jobs} job(s)" "${build}/build.log"
+    tscf_dependency_step("Building ${recipe_DISPLAY_NAME} with ${jobs} job(s)" "${build}/build.log"
         "${CMAKE_COMMAND}" --build "${build}" --config Release --parallel "${jobs}")
-    tscf_dependency_step("Installing ${package}" "${build}/install.log"
+    tscf_dependency_step("Installing ${recipe_DISPLAY_NAME}" "${build}/install.log"
         "${CMAKE_COMMAND}" -E env --unset=DESTDIR "${CMAKE_COMMAND}"
         --install "${build}" --config Release)
 endfunction()
@@ -268,7 +286,7 @@ function(tscf_cached_dependency output key)
     endif()
 
     if(recipe_BUILD_CMAKE_VERSION AND CMAKE_VERSION VERSION_LESS recipe_BUILD_CMAKE_VERSION)
-        message(FATAL_ERROR "Building ${package} from source requires CMake ${recipe_BUILD_CMAKE_VERSION} or later")
+        message(FATAL_ERROR "Building ${recipe_DISPLAY_NAME} from source requires CMake ${recipe_BUILD_CMAKE_VERSION} or later")
     endif()
     set(jobs "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}")
     if(jobs STREQUAL "")
@@ -285,20 +303,25 @@ function(tscf_cached_dependency output key)
     cmake_language(CALL ${recipe_BUILD} "${source}" "${build}" "${prefix}" ${recipe_OPTIONS})
     tscf_probe_dependency(selected "${package}" cache "${prefix}")
     if(NOT selected)
-        message(FATAL_ERROR "Cached ${package} at ${prefix} failed verification. See ${tscf_probe_log}")
+        message(FATAL_ERROR "Cached ${recipe_DISPLAY_NAME} at ${prefix} failed verification. See ${tscf_probe_log}")
     endif()
     file(WRITE "${prefix}/.complete" "${key}\n")
     set(${output} "${selected}" PARENT_SCOPE)
 endfunction()
 
 # Resolves a package from explicit paths, the checkout, system paths, or its
-# build recipe. DEPENDS names packages already resolved by TSCF.
+# build recipe. DISPLAY_NAME labels diagnostics. CONFIG_DIR_VARIABLE selects
+# a required config directory when set. ROOT_VARIABLE adds an installation
+# prefix alias. DEPENDS names packages already resolved by TSCF.
 function(tscf_resolve_dependency package)
     cmake_parse_arguments(PARSE_ARGV 1 recipe ""
-        "VERSION;ROOT_VARIABLE;SOURCE_URL;SHA256;SOURCE_SUBDIR;CHECK_SOURCE;BUILD;BUILD_CMAKE_VERSION"
+        "VERSION;DISPLAY_NAME;CONFIG_DIR_VARIABLE;ROOT_VARIABLE;SOURCE_URL;SHA256;SOURCE_SUBDIR;CHECK_SOURCE;BUILD;BUILD_CMAKE_VERSION"
         "TARGETS;DEPENDS;OPTIONS")
     if(NOT recipe_BUILD)
         set(recipe_BUILD tscf_build_dependency)
+    endif()
+    if(NOT recipe_DISPLAY_NAME)
+        set(recipe_DISPLAY_NAME "${package}")
     endif()
     string(TOLOWER "${package}" name)
     string(TOUPPER "${package}" uppercase_package)
@@ -319,7 +342,7 @@ function(tscf_resolve_dependency package)
         set(origin "system")
     endif()
     if(NOT selected)
-        message(STATUS "No usable installed ${package} (system probe: ${tscf_probe_log})")
+        message(STATUS "No usable installed ${recipe_DISPLAY_NAME} (system probe: ${tscf_probe_log})")
         tscf_cached_dependency(selected "${key}")
         set(origin "deps/")
     endif()
@@ -331,5 +354,5 @@ function(tscf_resolve_dependency package)
     set(${package}_VERSION "${${package}_VERSION}" PARENT_SCOPE)
     set(${package}_EXT_VERSION "${${package}_EXT_VERSION}" PARENT_SCOPE)
     set(${package}_TARGET "${target}" PARENT_SCOPE)
-    message(STATUS "Using ${package} ${${package}_VERSION} from ${origin}: ${${package}_DIR}")
+    message(STATUS "Using ${recipe_DISPLAY_NAME} ${${package}_VERSION} from ${origin}: ${${package}_DIR}")
 endfunction()

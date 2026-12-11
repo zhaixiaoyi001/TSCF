@@ -4,9 +4,11 @@
 
 #include "ccsd_integrals.hpp"
 #include "ccsd_triples.hpp"
-#include "correlation_space.hpp"
-#include "execution.hpp"
-#include "memory_estimate.hpp"
+
+#include "common/array_size.hpp"
+#include "correlation/correlation_space.hpp"
+#include "rhf/rhf_memory.hpp"
+#include "runtime/execution.hpp"
 
 #include <cassert>  // Required by libint2/diis.h.
 #include <libint2/diis.h>
@@ -14,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -69,10 +72,11 @@ FockIntermediates build_fock_intermediates(const Matrix& fock, const Matrix& t1,
   return f;
 }
 
-// Overwrites `next` with the singles numerator before dividing by orbital gaps.
+// Overwrites `next` with the singles numerator, using up to `threads` workers
+// for the independent occupied-virtual sums.
 void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
                     const Matrix& tau, const FockIntermediates& f, const CcsdIntegrals& g,
-                    Matrix& next) {
+                    Matrix& next, int threads) {
   const Index o = t1.rows(), v = t1.cols();
   next = fock_ov;
   next.noalias() += t1 * f.virtuals.transpose();
@@ -80,15 +84,16 @@ void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
   const Matrix dressed_occupied = t1 * (f.mixed - 2 * fock_ov).transpose();
   next.noalias() += dressed_occupied * t1;
 
-  for (Index i = 0; i < o; ++i) {
-    for (Index a = 0; a < v; ++a) {
+  parallel_ranges(t1.size(), threads, [&](Index begin, Index end, int) {
+    for (Index ia = begin; ia < end; ++ia) {
+      const Index i = ia / v, a = ia % v;
       double value = 0.0;
       for (Index k = 0; k < o; ++k) {
         for (Index c = 0; c < v; ++c) {
           value += f.mixed(k, c) * (2 * t2(k * v + c, i * v + a) - t2(i * v + c, k * v + a));
           value += t1(k, c) * (2 * g.mixed(k, o + c, o + a, i) - g.mixed(k, i, o + a, o + c));
           for (Index d = 0; d < v; ++d)
-            value += (2 * g.mixed(k, o + d, o + a, o + c) - g.mixed(k, o + c, o + a, o + d)) *
+            value += (2 * g.ovvv(k, d, a, c) - g.ovvv(k, c, a, d)) *
                       tau(i * v + c, k * v + d);
           for (Index l = 0; l < o; ++l)
             value += (g.mixed(k, o + c, l, i) - 2 * g.mixed(l, o + c, k, i)) *
@@ -97,14 +102,15 @@ void update_singles(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
       }
       next(i, a) += value;
     }
-  }
+  });
 }
 
 // Initializes `sym` with the L-intermediate and singles contributions to one
-// ordering of the doubles numerator. The caller adds the exchanged ordering.
+// ordering of the doubles numerator. Workers own disjoint output blocks or
+// rows. The caller adds the exchanged ordering.
 void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const Matrix& t2,
                                 const FockIntermediates& f, const CcsdIntegrals& g,
-                                Matrix& sym) {
+                                Matrix& sym, int threads) {
   const Index o = t1.rows(), v = t1.cols();
   Matrix l_oo = f.occupied;
   l_oo.noalias() += fock_ov * t1.transpose();
@@ -115,27 +121,30 @@ void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const M
           l_oo(k, i) += (2 * g.mixed(l, o + c, k, i) - g.mixed(k, o + c, l, i)) * t1(l, c);
   Matrix l_vv = f.virtuals;
   l_vv.noalias() -= t1.transpose() * fock_ov;
-  for (Index a = 0; a < v; ++a)
-    for (Index c = 0; c < v; ++c)
-      for (Index k = 0; k < o; ++k)
-        for (Index d = 0; d < v; ++d)
-          l_vv(a, c) += (2 * g.mixed(k, o + d, o + a, o + c) -
-                             g.mixed(k, o + c, o + a, o + d)) * t1(k, d);
+  parallel_ranges(v, threads, [&](Index begin, Index end, int) {
+    for (Index a = begin; a < end; ++a)
+      for (Index c = 0; c < v; ++c)
+        for (Index k = 0; k < o; ++k)
+          for (Index d = 0; d < v; ++d)
+            l_vv(a, c) += (2 * g.ovvv(k, d, a, c) - g.ovvv(k, c, a, d)) * t1(k, d);
+  });
 
-  for (Index i = 0; i < o; ++i) {
-    for (Index j = 0; j < o; ++j) {
+  parallel_ranges(o * o, threads, [&](Index begin, Index end, int) {
+    for (Index ij = begin; ij < end; ++ij) {
+      const Index i = ij / o, j = ij % o;
       auto block = sym.block(i * v, j * v, v, v);
       block.noalias() = l_vv * t2.block(i * v, j * v, v, v);
       for (Index k = 0; k < o; ++k) block -= l_oo(k, i) * t2.block(k * v, j * v, v, v);
     }
-  }
+  });
 
-  Matrix one_occupied(v, v), three_occupied(o, o), singles(o, v);
-  for (Index i = 0; i < o; ++i) {
-    for (Index a = 0; a < v; ++a) {
+  parallel_ranges(t1.size(), threads, [&](Index begin, Index end, int) {
+    Matrix one_occupied(v, v), three_occupied(o, o), singles(o, v);
+    for (Index ia = begin; ia < end; ++ia) {
+      const Index i = ia / v, a = ia % v;
       for (Index b = 0; b < v; ++b) {
         for (Index c = 0; c < v; ++c) {
-          double value = g.mixed(i, o + a, o + b, o + c);
+          double value = g.ovvv(i, a, b, c);
           for (Index k = 0; k < o; ++k) value -= g.mixed(k, i, o + b, o + c) * t1(k, a);
           one_occupied(b, c) = value;
         }
@@ -149,30 +158,31 @@ void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const M
       }
       singles.noalias() = t1 * one_occupied.transpose();
       singles.noalias() -= three_occupied * t1;
-      sym.row(i * v + a) += Eigen::Map<const Eigen::RowVectorXd>(singles.data(), t1.size());
+      sym.row(ia) += Eigen::Map<const Eigen::RowVectorXd>(singles.data(), t1.size());
     }
-  }
+  });
 }
 
 // Accumulates direct and exchange particle-hole contractions into `sym` in
-// occupied-virtual pair order.
+// occupied-virtual pair order. Fills intermediate rows in parallel before
+// multiplying the complete matrices.
 void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdIntegrals& g,
-                             Matrix& sym) {
+                             Matrix& sym, int threads) {
   const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
   Matrix voov(ov, ov), vovo(ov, ov), exchanged_t2(ov, ov);
   {
     Matrix direct(ov, ov), exchange(ov, ov), exchange_dressed(ov, ov);
-    for (Index i = 0; i < o; ++i) {
-      for (Index a = 0; a < v; ++a) {
-        const auto ia = i * v + a;
+    parallel_ranges(ov, threads, [&](Index begin, Index end, int) {
+      for (Index ia = begin; ia < end; ++ia) {
+        const Index i = ia / v, a = ia % v;
         for (Index k = 0; k < o; ++k) {
           for (Index c = 0; c < v; ++c) {
             const auto kc = k * v + c;
             double wvoov = g.mixed(k, o + c, o + a, i);
             double wvovo = g.mixed(k, i, o + a, o + c);
             for (Index d = 0; d < v; ++d) {
-              wvoov += g.mixed(k, o + c, o + a, o + d) * t1(i, d);
-              wvovo += g.mixed(k, o + d, o + a, o + c) * t1(i, d);
+              wvoov += g.ovvv(k, c, a, d) * t1(i, d);
+              wvovo += g.ovvv(k, d, a, c) * t1(i, d);
             }
             for (Index l = 0; l < o; ++l) {
               wvoov -= g.mixed(k, o + c, l, i) * t1(l, a);
@@ -187,7 +197,7 @@ void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdInteg
           }
         }
       }
-    }
+    });
     Matrix coupled = t2 - exchange_dressed;
     voov.noalias() += coupled * direct.transpose();
     voov.noalias() -= .5 * t2 * exchange.transpose();
@@ -203,10 +213,71 @@ void add_particle_hole_terms(const Matrix& t1, const Matrix& t2, const CcsdInteg
       sym.block(i * v, j * v, v, v) -= crossed.block(i * v, j * v, v, v).transpose();
 }
 
+// Adds the packed virtual-integral contraction to `particles`. Each worker
+// owns whole virtual column groups. The caller reads one block at a time and
+// keeps it valid until all workers have finished using it.
+void add_virtual_ladder(const Matrix& tau_ij, Index v, CcsdIntegrals& g,
+                        Matrix& particles, int threads) {
+  const auto workers = static_cast<int>(std::min<Index>(threads, v));
+  std::vector<Matrix> virtual_rows(workers);
+  std::vector<double> buffer(g.virtual_read_buffer_size());
+  Index first_a = 0;
+  for (const auto& block : g.virtual_blocks()) {
+    const double* packed = g.read_virtual_block(block, buffer.data());
+    while (triangular_size(first_a + 1) <= block.begin) ++first_a;
+    const Index first_c = block.begin - triangular_size(first_a);
+
+    auto contract = [&](int id, int team) {
+      auto& virtual_row = virtual_rows[id];
+      virtual_row.resize(v, v);
+      const double* values = packed;
+      Index a = first_a, c = first_c;
+      for (auto p = block.begin; p < block.end; ++p) {
+        const bool own_a = team == 1 || a % team == id;
+        const bool own_c = a != c && (team == 1 || c % team == id);
+        // A pair can update two column groups. Decode it on both owners if
+        // needed so that every output group keeps the original summation order.
+        if (own_a || own_c) {
+          auto square = virtual_row.topLeftCorner(a + 1, a + 1);
+          square.setZero();
+          // Use the lower triangle of the unordered-pair matrix. The missing
+          // pair exchange is restored by the coupled (i,a) <-> (j,b) permutation.
+          const double* input = values;
+          for (Index b = 0; b <= a; ++b) {
+            const Index last = b == a ? c : b;
+            for (Index d = 0; d <= last; ++d) {
+              const double value = *input++;
+              square(b, d) = square(d, b) = b == a && d == c ? .5 * value : value;
+            }
+          }
+          if (own_a)
+            particles.middleCols(a * v, a + 1).noalias() +=
+                tau_ij.middleCols(c * v, a + 1) * square;
+          if (own_c)
+            particles.middleCols(c * v, a + 1).noalias() +=
+                tau_ij.middleCols(a * v, a + 1) * square;
+        }
+        values += p + 1;
+        if (++c > a) {
+          ++a;
+          c = 0;
+        }
+      }
+    };
+    // Small blocks can use Eigen's top-level matrix products without paying
+    // for a separate OpenMP team on every read.
+    if (workers > 1 && block.end - block.begin >= 2 * static_cast<std::size_t>(workers)) {
+      parallel_do(workers, contract);
+    } else {
+      contract(0, 1);
+    }
+  }
+}
+
 // Adds hole-hole and particle-particle ladder terms to the doubles numerator.
 // Reads virtual integrals one packed block at a time.
 void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
-                      Matrix& next) {
+                      Matrix& next, int threads) {
   const Index o = t1.rows(), v = t1.cols();
   // Group occupied and virtual indices separately for the ladder contractions.
   Matrix tau_ij(o * o, v * v);
@@ -241,36 +312,7 @@ void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
   }
 
   Matrix particles = Matrix::Zero(o * o, v * v);
-  {
-    Matrix virtual_row(v, v);
-    std::vector<double> buffer(g.virtual_read_buffer_size());
-    Index a = 0, c = 0;
-    for (const auto& block : g.virtual_blocks()) {
-      const double* values = g.read_virtual_block(block, buffer.data());
-      for (auto p = block.begin; p < block.end; ++p) {
-        auto square = virtual_row.topLeftCorner(a + 1, a + 1);
-        square.setZero();
-        // Use the lower triangle of the unordered-pair matrix. The missing
-        // pair exchange is restored by the coupled (i,a) <-> (j,b) permutation.
-        for (Index b = 0; b <= a; ++b) {
-          const Index last = b == a ? c : b;
-          for (Index d = 0; d <= last; ++d) {
-            const double value = *values++;
-            square(b, d) = square(d, b) = b == a && d == c ? .5 * value : value;
-          }
-        }
-        particles.middleCols(a * v, a + 1).noalias() +=
-            tau_ij.middleCols(c * v, a + 1) * square;
-        if (a != c)
-          particles.middleCols(c * v, a + 1).noalias() +=
-              tau_ij.middleCols(a * v, a + 1) * square;
-        if (++c > a) {
-          ++a;
-          c = 0;
-        }
-      }
-    }
-  }
+  add_virtual_ladder(tau_ij, v, g, particles, threads);
 
   // The two T1 corrections to the particle ladder are a coupled permutation.
   Matrix ovvv(v * v, o), contracted(o * o, o);
@@ -278,7 +320,7 @@ void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
     for (Index c = 0; c < v; ++c)
       for (Index d = 0; d < v; ++d)
         for (Index k = 0; k < o; ++k)
-          ovvv(c * v + d, k) = g.mixed(k, o + d, o + a, o + c);
+          ovvv(c * v + d, k) = g.ovvv(k, d, a, c);
     contracted.noalias() = tau_ij * ovvv;
     particles.middleCols(a * v, v).noalias() -= contracted * t1;
   }
@@ -355,8 +397,9 @@ void unpack_amplitudes(const Eigen::VectorXd& packed, Matrix& t1, Matrix& t2) {
   }
 }
 
-// Estimates the iteration workspace in bytes, including the DIIS history.
-std::size_t iteration_bytes(std::size_t o, std::size_t v) {
+// Estimates the serial iteration workspace (including DIIS) and the extra
+// scratch needed by each worker. Small active spaces use the serial loops.
+CcsdIterationWorkspace iteration_workspace(std::size_t o, std::size_t v, int threads) {
   const auto ov = checked_product(o, v);
   const auto ov_square = checked_product(ov, ov);
   const auto oo = checked_product(o, o);
@@ -368,19 +411,27 @@ std::size_t iteration_bytes(std::size_t o, std::size_t v) {
       checked_sum(checked_product(ov, checked_sum(o, v)),
                   checked_product(8, checked_sum(oo, checked_sum(ov, vv)))));
   const auto diis_vectors = checked_product(2 * diis_history + 3, packed);
-  return checked_product(checked_sum(checked_sum(doubles, intermediates), diis_vectors),
-                         sizeof(double));
+  const auto serial = array_bytes<double>(checked_sum(checked_sum(doubles, intermediates),
+                                                       diis_vectors));
+  const auto workers = ov >= 128 ? static_cast<int>(std::min<std::size_t>(ov, threads)) : 1;
+  // The singles intermediates use three private matrices. Reserve room for
+  // packing both operands of a worker's largest matrix product as well.
+  const auto matrices = checked_sum(vv, checked_sum(oo, ov));
+  const auto worker = checked_sum(array_bytes<double>(checked_product(3, matrices)),
+                                  sizeof(Matrix) + sizeof(std::exception_ptr));
+  return {serial, worker, workers};
 }
 
 }  // namespace
 
 void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& t2,
-                            CcsdIntegrals& g, Matrix& next_t1, Matrix& next_t2) {
+                            CcsdIntegrals& g, Matrix& next_t1, Matrix& next_t2,
+                            int threads) {
   const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
   const Matrix tau = make_tau(t1, t2);
   const auto f = build_fock_intermediates(fock, t1, tau, g);
   const Matrix fock_ov = fock.topRightCorner(o, v);
-  update_singles(fock_ov, t1, t2, tau, f, g, next_t1);
+  update_singles(fock_ov, t1, t2, tau, f, g, next_t1, threads);
 
   next_t2.resize(ov, ov);
   for (Index i = 0; i < o; ++i)
@@ -390,11 +441,11 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
           next_t2(i * v + a, j * v + b) = g.mixed(i, o + a, j, o + b);
   {
     Matrix sym(ov, ov);
-    add_fock_and_singles_terms(fock_ov, t1, t2, f, g, sym);
-    add_particle_hole_terms(t1, t2, g, sym);
+    add_fock_and_singles_terms(fock_ov, t1, t2, f, g, sym, threads);
+    add_particle_hole_terms(t1, t2, g, sym, threads);
     next_t2 += sym + sym.transpose();
   }
-  add_pair_ladders(t1, tau, g, next_t2);
+  add_pair_ladders(t1, tau, g, next_t2, threads);
 
   const Matrix gaps = denominators(fock, o, v);
   next_t1.array() /= gaps.array();
@@ -410,9 +461,10 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
 namespace {
 
 // Initializes and iterates the amplitudes in `result`, recording the current
-// energy and convergence status before extrapolating the next trial.
+// energy and convergence status before extrapolating the next trial. Uses
+// the worker limit selected by the integral storage plan.
 void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
-                   const CcsdOptions& options, const ProgressCallback& progress) {
+                   const CcsdOptions& options, const ProgressCallback& progress, int threads) {
   initialize_amplitudes(fock, g, result);
   std::optional<libint2::DIIS<Eigen::VectorXd>> diis(std::in_place, 1, diis_history);
   auto packed = pack_amplitudes(result.t1, result.t2);
@@ -422,7 +474,7 @@ void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
     const auto start = Clock::now();
     const auto io_before = g.virtual_io();
     ++result.iterations;
-    ccsd_update_amplitudes(fock, result.t1, result.t2, g, next_t1, next_t2);
+    ccsd_update_amplitudes(fock, result.t1, result.t2, g, next_t1, next_t2, threads);
     result.energy = correlation_energy(fock, result.t1, result.t2, g);
     const double energy_change = std::abs(result.energy - previous_energy);
     auto trial = pack_amplitudes(next_t1, next_t2);
@@ -501,7 +553,7 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
   const ScopedThreads scope(integrals.threads());
   const int triples_threads = with_triples && result.occupied >= 2 && result.virtuals >= 2
       ? std::min<Index>(integrals.threads(), result.virtuals - 1) : 0;
-  const auto iteration_workspace = iteration_bytes(result.occupied, result.virtuals);
+  const auto iteration = iteration_workspace(result.occupied, result.virtuals, omp_get_max_threads());
   const auto triples_workspace = triples_threads
       ? triples_workspace_bytes(result.occupied, result.virtuals, triples_threads) : 0;
   const std::size_t n_ao = integrals.overlap().rows();
@@ -514,12 +566,12 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
                   checked_product(n_active, n_active))));
   const auto orbital_workspace = triples_threads
       ? std::max(fock_workspace, semicanonical_workspace_bytes(n_ao, n_active)) : fock_workspace;
-  const auto minimum_workspace = std::max({iteration_workspace, triples_workspace, orbital_workspace});
+  const auto minimum_workspace = std::max({iteration.serial_bytes, triples_workspace, orbital_workspace});
   if (minimum_workspace > options.memory_bytes)
     throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
                              std::to_string(minimum_workspace) + " bytes)");
   auto storage = plan_ccsd_integrals(integrals, n_active, result.occupied, options.memory_bytes,
-                                    iteration_workspace, triples_workspace, limits, bool(progress));
+                                    iteration, triples_workspace, limits, bool(progress));
   if (progress) progress(MemoryEstimate{MemoryStage::ccsd, retained, std::max(
       checked_sum(orbital_workspace, storage.metadata_bytes()), storage.peak_workspace_bytes)});
 
@@ -540,10 +592,11 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
                            fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
     throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");
 
+  const auto iteration_workers = storage.iteration_workers;
   auto g = make_ccsd_integrals(integrals, coefficients, result.occupied, options,
                                std::move(storage), progress);
   const auto iteration_start = progress ? Clock::now() : Clock::time_point{};
-  iterate_ccsd(fock, g, result, options, progress);
+  iterate_ccsd(fock, g, result, options, progress, iteration_workers);
   if (progress) progress(CcsdIterationsTiming{
       std::chrono::duration<double>(Clock::now() - iteration_start).count()});
   if (with_triples && result.converged) {

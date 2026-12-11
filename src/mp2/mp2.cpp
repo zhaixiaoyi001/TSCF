@@ -6,15 +6,20 @@
 
 #include "tscf/mp2.hpp"
 
-#include "ao2mo.hpp"
-#include "correlation_space.hpp"
-#include "execution.hpp"
-#include "memory_estimate.hpp"
+#include "common/array_size.hpp"
+#include "common/progress_report.hpp"
+#include "correlation/correlation_space.hpp"
+#include "integrals/ao2mo.hpp"
+#include "rhf/rhf_memory.hpp"
+#include "runtime/execution.hpp"
+
+#include <libint2/basis.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace tscf {
@@ -62,11 +67,14 @@ struct Mp2Batch {
   std::size_t width;
   std::size_t fixed_bytes;
   std::size_t per_virtual_bytes;
+  int energy_workers;
 };
 
 // Returns the largest affordable last-virtual batch and its storage sizes.
+// Uses spare memory for energy workers after choosing the batch width.
 // Requires a nonempty active space and room for at least one virtual column.
-Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, const Mp2Options& options) {
+Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, int energy_worker_limit,
+                        const Mp2Options& options) {
   using detail::checked_product;
   using detail::checked_sum;
   const size_t n_active = checked_sum(n_occ, n_virt);
@@ -84,7 +92,12 @@ Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, const Mp2Optio
       checked_product(n_occ, checked_sum(n_ao_pairs, ov)), sizeof(double));
   if (fixed > options.memory_bytes || per_virtual > options.memory_bytes - fixed)
     throw std::runtime_error("MP2 memory budget is too small for one virtual orbital batch");
-  return {std::min(n_virt, (options.memory_bytes - fixed) / per_virtual), fixed, per_virtual};
+  const auto available = options.memory_bytes - fixed;
+  const auto width = std::min(n_virt, available / per_virtual);
+  const auto headroom = available - width * per_virtual;
+  const auto workers = std::min<std::size_t>(energy_worker_limit, headroom / sizeof(double));
+  if (workers > 1) fixed = checked_sum(fixed, detail::array_bytes<double>(workers));
+  return {width, fixed, per_virtual, static_cast<int>(std::max<std::size_t>(1, workers))};
 }
 
 // Estimates the larger of the ket and bra transform working sets for the
@@ -154,13 +167,19 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   const detail::ScopedThreads scope(threads);
   const size_t n_occ = result.occupied;
   const size_t n_virt = result.virtuals;
-  const auto batch = plan_mp2_batch(n_ao, n_occ, n_virt, options);
+  const auto occupied_pairs = detail::checked_product(n_occ, n_occ);
+  const auto energy_worker_limit = static_cast<int>(std::min<std::size_t>(omp_get_max_threads(),
+                                                                          occupied_pairs));
+  const auto batch = plan_mp2_batch(n_ao, n_occ, n_virt, energy_worker_limit, options);
   const auto batch_width = batch.width;
   if (progress) progress(MemoryEstimate{MemoryStage::mp2, retained,
       mp2_workspace_bytes(integrals, n_occ, n_virt, batch)});
   const Matrix C_occ = reference.coefficients.middleCols(result.frozen, result.occupied);
   const Matrix C_virt = reference.coefficients.rightCols(result.virtuals);
   const Eigen::VectorXd eps = reference.orbital_energies.tail(n_occ + n_virt);
+  double serial_energy = 0.0;
+  std::vector<double> parallel_energy(batch.energy_workers > 1 ? batch.energy_workers : 0);
+  auto* partial_energy = batch.energy_workers > 1 ? parallel_energy.data() : &serial_energy;
   Matrix amplitudes, spin_adapted;
   if (options.compute_density) {
     timing.density_seconds = 0.0;
@@ -179,21 +198,23 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     const auto mo_ints = transform_ovov(integrals, C_occ, C_virt, first_b, width);
     const auto energy_start = now();
     timing.ao_to_mo_seconds += Seconds(energy_start - transform_start).count();
-    double batch_energy = 0.0;
-#pragma omp parallel for num_threads(threads) reduction(+:batch_energy) collapse(2)
-    for (size_t i = 0; i < n_occ; ++i) {
-      for (size_t j = 0; j < n_occ; ++j) {
+    std::fill_n(partial_energy, batch.energy_workers, 0.0);
+    detail::parallel_ranges(occupied_pairs, batch.energy_workers, [&](size_t begin, size_t end, int id) {
+      double energy = 0.0;
+      for (size_t ij = begin; ij < end; ++ij) {
+        const auto i = ij / n_occ, j = ij % n_occ;
         for (size_t a = 0; a < n_virt; ++a) {
           for (size_t b = 0; b < width; ++b) {
             const double iajb = mo_ints[(i * n_virt + a) * o_batch + j * width + b];
             const double jaib = mo_ints[(j * n_virt + a) * o_batch + i * width + b];
             const double den = eps(i) + eps(j) - eps(n_occ + a) - eps(n_occ + first_b + b);
-            batch_energy += iajb * (2.0 * iajb - jaib) / den;
+            energy += iajb * (2.0 * iajb - jaib) / den;
           }
         }
       }
-    }
-    result.energy += batch_energy;
+      partial_energy[id] = energy;
+    });
+    result.energy += std::accumulate(partial_energy, partial_energy + batch.energy_workers, 0.0);
     const auto energy_end = now();
     timing.energy_seconds += Seconds(energy_end - energy_start).count();
     if (options.compute_density) {
@@ -232,6 +253,11 @@ Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     progress(timing);
   }
   return result;
+}
+
+Mp2Result run_mp2(const AoIntegrals& integrals, const RhfResult& reference,
+                  const Mp2Options& options, std::ostream* log) {
+  return run_mp2(integrals, reference, options, detail::stream_progress(log));
 }
 
 }  // namespace tscf

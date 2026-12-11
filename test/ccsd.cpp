@@ -4,13 +4,17 @@
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
 
-#include "array_size.hpp"
-#include "ccsd_integrals.hpp"
-#include "ccsd_scratch.hpp"
-#include "ccsd_triples.hpp"
-#include "correlation_space.hpp"
+#include "cc/ccsd_integrals.hpp"
+#include "cc/ccsd_scratch.hpp"
+#include "cc/ccsd_triples.hpp"
+#include "common/array_size.hpp"
+#include "correlation/correlation_space.hpp"
+#include "runtime/execution.hpp"
 
 #include <libint2/atom.h>
+#ifdef TSCF_USE_MKL
+#include <mkl_service.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -44,6 +48,63 @@ void near(double actual, double expected, double tolerance, std::string_view lab
     std::cerr << label << ": expected " << expected << ", got " << actual << '\n';
     throw std::runtime_error(std::string(label));
   }
+}
+
+// Checks the requested limit, worker-local settings, and direct execution
+// within an existing team even when OpenMP allows nested teams.
+void thread_limits() {
+  using tscf::detail::parallel_do;
+  using tscf::detail::ScopedThreads;
+  const int caller_threads = omp_get_max_threads();
+  const int caller_levels = omp_get_max_active_levels();
+#ifdef TSCF_USE_MKL
+  const int caller_mkl_threads = mkl_set_num_threads_local(2);
+#endif
+  omp_set_max_active_levels(4);
+  {
+    const ScopedThreads scope(4);
+    require(omp_get_max_threads() == 4, "top-level thread limit");
+#ifdef TSCF_USE_MKL
+    require(mkl_domain_get_max_threads(MKL_DOMAIN_BLAS) == 4, "top-level oneMKL thread limit");
+#endif
+    parallel_do(4, [](int, int team) {
+      const int level = omp_get_level();
+      require(team <= 4 && level == 1, "top-level worker team");
+      require(omp_get_max_threads() == 1, "worker-local thread limit");
+#ifdef TSCF_USE_MKL
+      require(mkl_domain_get_max_threads(MKL_DOMAIN_BLAS) == 1, "worker-local oneMKL thread limit");
+#endif
+      parallel_do(4, [level](int index, int inner_team) {
+        require(index == 0 && inner_team == 1 && omp_get_level() == level,
+                "worker must execute nested work directly");
+      });
+    });
+    require(omp_get_max_threads() == 4, "team restores top-level thread limit");
+#ifdef TSCF_USE_MKL
+    require(mkl_domain_get_max_threads(MKL_DOMAIN_BLAS) == 4, "team restores top-level oneMKL limit");
+#endif
+  }
+#ifdef TSCF_USE_MKL
+  const int restored_mkl_threads = mkl_set_num_threads_local(caller_mkl_threads);
+  require(restored_mkl_threads == 2, "scope restores the caller's oneMKL setting");
+#endif
+  bool serial = false;
+#pragma omp parallel num_threads(2)
+  {
+#pragma omp single
+    {
+      const auto previous = omp_get_max_threads();
+      const auto level = omp_get_level();
+      parallel_do(4, [&](int index, int team) {
+        if (index == 0) serial = team == 1 && omp_get_level() == level &&
+                                 omp_get_max_threads() == 1;
+      });
+      serial = serial && omp_get_max_threads() == previous;
+    }
+  }
+  omp_set_max_active_levels(caller_levels);
+  require(serial && omp_get_max_threads() == caller_threads,
+          "existing OpenMP team runs work directly and restores its limit");
 }
 
 // Checks for an exception whose diagnostic contains the expected substring.
@@ -131,6 +192,13 @@ void amplitude_update() {
       near(next_t2(i, j), doubles[element++], 1e-13, "PySCF doubles update");
       near(next_t2(j, i), next_t2(i, j), 0, "coupled doubles symmetry");
     }
+  }
+  for (int threads : {2, 4}) {
+    Matrix threaded_t1, threaded_t2;
+    tscf::detail::ccsd_update_amplitudes(fock, t1, t2, integrals, threaded_t1, threaded_t2,
+                                        threads);
+    near((threaded_t1 - next_t1).cwiseAbs().maxCoeff(), 0, 1e-13, "threaded PySCF singles");
+    near((threaded_t2 - next_t2).cwiseAbs().maxCoeff(), 0, 1e-13, "threaded PySCF doubles");
   }
 
   // PySCF 2.15.1 ccsd_t_slow.kernel, including the occupied–virtual Fock term.
@@ -426,6 +494,36 @@ void water_storage(const fs::path& test_directory) {
   first.get();
   require(fs::is_empty(options.scratch_directory), "successful jobs must clean their scratch files");
 
+  for (int threads : {2, 4}) {
+    const tscf::AoIntegrals threaded_water(water.molecule(), {"aug-cc-pvdz"}, threads);
+    const auto active = frozen.occupied + frozen.virtuals;
+    const auto roomy = tscf::detail::plan_ccsd_integrals(threaded_water, active, frozen.occupied,
+        options.memory_bytes, {3 * 1024 * 1024, 64 * 1024, threads}, 0, small_volumes, true);
+    const auto tight = tscf::detail::plan_ccsd_integrals(threaded_water, active, frozen.occupied,
+        options.memory_bytes, {3 * 1024 * 1024, options.memory_bytes, threads}, 0, small_volumes, true);
+    require(roomy.iteration_workers == threads && tight.iteration_workers == 1,
+            "CCSD limits amplitude workers to spare memory");
+    require(roomy.disk_virtuals && tight.disk_virtuals &&
+            roomy.max_virtual_block_bytes == tight.max_virtual_block_bytes,
+            "extra amplitude scratch preserves the virtual integral layout");
+    int scans = 0;
+    const auto threaded = tscf::detail::run_ccsd_with_storage(threaded_water, rhf, options,
+        [&](const tscf::ProgressEvent& event) {
+          if (const auto* plan = std::get_if<tscf::CcsdIntegralPlan>(&event))
+            require(plan->half_transform_volumes > 1 && plan->virtual_volumes > 1,
+                    "threaded CCSD uses multi-volume storage");
+          if (const auto* iteration = std::get_if<tscf::CcsdIteration>(&event)) {
+            require(iteration->bytes_read == virtual_bytes, "threaded CCSD scans once per iteration");
+            ++scans;
+          }
+        }, small_volumes);
+    require(threaded.converged && scans == threaded.iterations, "threaded disk CCSD converges");
+    near(threaded.energy, frozen.energy, 1e-9, "threaded disk CCSD energy");
+    near((threaded.t1 - frozen.t1).cwiseAbs().maxCoeff(), 0, 1e-10, "threaded disk CCSD singles");
+    near((threaded.t2 - frozen.t2).cwiseAbs().maxCoeff(), 0, 1e-10, "threaded disk CCSD doubles");
+    require(fs::is_empty(options.scratch_directory), "threaded disk CCSD cleans its scratch files");
+  }
+
   // Truncate the remaining virtual volumes after the transform to force
   // a short read.
   fails_with([&] {
@@ -624,6 +722,7 @@ void scratch_offsets(const fs::path& path) {
 int main() {
   try {
     const tscf::detail::ScratchDirectory suite(fs::temp_directory_path(), 0);
+    thread_limits();
     amplitude_update();
     molecular_cases();
     mixed_basis(suite.path());

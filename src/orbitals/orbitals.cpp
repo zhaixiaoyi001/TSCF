@@ -5,8 +5,10 @@
 
 #include "tscf/orbitals.hpp"
 
-#include "execution.hpp"
-#include "memory_estimate.hpp"
+#include "common/array_size.hpp"
+#include "integrals/integral_memory.hpp"
+#include "rhf/rhf_memory.hpp"
+#include "runtime/execution.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <libint2/engine.h>

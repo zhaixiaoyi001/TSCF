@@ -133,6 +133,10 @@ run_case(ccsd-t-full "${ccsd_t_full}" "CCSD[(]T[)] mode = Full"
 
 string(REPLACE "! MP2" "! RHF" rhf "${water}")
 run_case(rhf "${rhf}" "Number of basis functions = 41" "Hartree-Fock energy = -76[.]0033540")
+string(REPLACE "%mem 4GB" "%mem 1MB" rhf_low_memory "${rhf}")
+reject_case(rhf-low-memory "${rhf_low_memory}" "Memory limit is too small for the current process address space")
+string(REPLACE "%np 1" "%np 0" rhf_invalid_threads "${rhf}")
+reject_case(rhf-invalid-threads "${rhf_invalid_threads}" "expected %np with an integer from 1 to 65536")
 string(REPLACE "! RHF aug-cc-pVDZ" "! RHF" method_only "${rhf}")
 set(group "%BaSiS\n  C, n, o,h AuG-Cc-pVDZ\n  Au unused-basis-name\n%EnD\n")
 string(REPLACE "0 1\n" "0 1\n${group}" grouped "${method_only}")

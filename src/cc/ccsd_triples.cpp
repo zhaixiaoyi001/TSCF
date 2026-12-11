@@ -2,9 +2,10 @@
 
 #include "ccsd_triples.hpp"
 
-#include "memory_estimate.hpp"
 #include "ccsd_integrals.hpp"
-#include "execution.hpp"
+
+#include "common/array_size.hpp"
+#include "runtime/execution.hpp"
 
 #include <Eigen/Eigenvalues>
 
@@ -198,7 +199,6 @@ double ccsd_triples_energy(const Matrix& fock, const Matrix& t1, const Matrix& t
   // Assign the outer virtual index to workers and accumulate in fixed index
   // order afterward. Keep the contractions inside each worker serial.
   parallel_do(threads, [&](int id, int team) {
-    const ScopedThreads serial_contractions(1);
     TriplesWorkspace work(o, v);
     for (Index a = v - 1 - id; a > 0; a -= team) {
       for (Index b = 0; b <= a; ++b) {

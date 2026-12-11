@@ -16,7 +16,7 @@ CMake checks explicitly supplied paths first, then completed installations under
 
 A first Libint2 build can take substantial time and disk space. Building it from source requires CMake 3.19 or later, a C compiler, Boost headers, and GMP with its C++ interface. Building Libecpint from source requires a Python interpreter and its standard library. Compatible build directories share the source and installation caches, which can also be used offline.
 
-Point CMake to custom dependency installations using `Libint2_ROOT`, `ecpint_ROOT`, `Eigen_ROOT`, the corresponding `*_DIR` options for package config directories, or `CMAKE_PREFIX_PATH`. Eigen 5 uses the CMake package name `Eigen3`, which makes `Eigen3_DIR` its package config directory option. For example, set the Libint2 and Libecpint installation prefixes before configuring TSCF.
+Point CMake to custom dependency installations with `Libint2_ROOT`, `ecpint_ROOT`, `Eigen_ROOT`, or `CMAKE_PREFIX_PATH`. Use `Libint2_DIR`, `ecpint_DIR`, or `Eigen_DIR` to select a package configuration directory directly. If you set `Eigen_DIR`, configuration requires a usable Eigen package in that directory. For example, set the Libint2 and Libecpint installation prefixes before configuring TSCF.
 
 ```sh
 export Libint2_ROOT="$HOME/opt/libint2"
@@ -30,6 +30,54 @@ cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build --parallel
 cmake --install build
 ```
+
+### BLAS and LAPACK backends
+
+TSCF uses Eigen's built-in routines by default. Enable one of these
+options to use an installed backend with 32-bit BLAS and LAPACK integers
+(LP64).
+
+| CMake option | Required installation |
+| --- | --- |
+| `-DTSCF_USE_LAPACK=ON` | OpenMP OpenBLAS and LAPACKE. Set `OpenBLAS_DIR` to the directory containing the OpenMP variant's `OpenBLASConfig.cmake` if needed. |
+| `-DTSCF_USE_MKL=ON` | Intel oneAPI C++ compiler (`icpx`), oneMKL LP64 shared libraries, and Intel OpenMP (`libiomp5`). |
+| `-DTSCF_USE_AOCL=ON` | AMD AOCC C++ compiler and multithreaded AMD AOCL LP64. Use OpenMP `libblis-mt` and `libflame` providing LAPACKE, or a unified OpenMP `libaocl` with both interfaces. Use the same OpenMP runtime as TSCF. |
+
+Use CMake 3.20 or later and a fresh build directory for oneMKL. Source
+the Intel oneAPI environment script before configuring, building, testing,
+or running TSCF. The script makes `icpx` available on `PATH`, sets
+`MKLROOT`, and adds oneMKL and Intel OpenMP to `LD_LIBRARY_PATH`.
+Source it again in each new shell where you run TSCF.
+
+```sh
+source "$HOME/intel/oneapi/setvars.sh"
+cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
+cmake --build build-mkl
+./build-mkl/TSCF test/h2o.inp
+```
+
+For AOCL, load the AOCC environment and use a fresh build directory. Point
+`AOCL_ROOT` to the multithreaded AOCC build of AOCL.
+
+```sh
+source /path/to/setenv_AOCC.sh
+cmake -S . -B build-aocl -DTSCF_USE_AOCL=ON -DAOCL_ROOT=/path/to/aocl/aocc/MT
+```
+
+The default `TSCF_AOCL_ARCH=auto` uses `-march=native` for native builds
+on AMD hosts and `-march=znver1` otherwise. Set `-DTSCF_AOCL_ARCH=znver4`,
+for example, to target Zen 4 on the deployment machine.
+
+CMake also accepts `AOCL_ROOT` from the environment. Load the AOCL
+environment if its shared libraries or their dependencies are outside the
+loader's search paths. AOCL uses `EIGEN_USE_BLAS` and
+`EIGEN_USE_LAPACKE` to dispatch to BLIS and FLAME. These macros work with
+the Eigen 5.0.1 release used by TSCF.
+
+With an external backend, the CLI sets `OMP_NUM_THREADS` from `%np`
+before starting the calculation process. Backend work inside a TSCF
+OpenMP team uses one thread per worker. The process applies `%mem` after
+initializing the backend, so the limit includes its startup allocations.
 
 ## Example
 

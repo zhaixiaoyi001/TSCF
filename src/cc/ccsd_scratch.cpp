@@ -2,7 +2,7 @@
 
 #include "ccsd_scratch.hpp"
 
-#include "array_size.hpp"
+#include "common/array_size.hpp"
 
 #include <algorithm>
 #include <cerrno>

@@ -21,7 +21,9 @@ function(tscf_build_libint2 source build prefix)
 endfunction()
 
 tscf_resolve_dependency(Eigen3
+    DISPLAY_NAME Eigen
     TARGETS Eigen3::Eigen
+    CONFIG_DIR_VARIABLE Eigen_DIR
     ROOT_VARIABLE Eigen_ROOT
     SOURCE_URL https://gitlab.com/libeigen/eigen/-/archive/5.0.1/eigen-5.0.1.tar.gz
     SHA256 e9c326dc8c05cd1e044c71f30f1b2e34a6161a3b6ecf445d56b53ff1669e3dec

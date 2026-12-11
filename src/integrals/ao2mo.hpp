@@ -2,10 +2,14 @@
 // MP2 and CCSD.
 #pragma once
 
-#include "integral_kernels.hpp"
+#include "tscf/integrals.hpp"
 
 #include <cstddef>
 #include <vector>
+
+namespace libint2 {
+class Engine;
+}
 
 namespace tscf::detail {
 
@@ -32,7 +36,7 @@ struct AoPairCounts {
 };
 
 // Computes pair counts from the basis without allocating any pair lists.
-AoPairCounts ao_pair_counts(const BasisSet& basis);
+AoPairCounts ao_pair_counts(const libint2::BasisSet& basis);
 
 // Generates the lower triangle of a symmetric ket matrix for each unique
 // AO pair in the bra shell pair. Borrows the caller's prepared AO basis.
@@ -53,7 +57,7 @@ class AoPairSource {
   std::vector<Matrix> ket_matrices(const AoShellPair& bra, libint2::Engine& engine) const;
 
  private:
-  const BasisSet& basis_;
+  const libint2::BasisSet& basis_;
   std::vector<std::size_t> shell2bf_;
   std::vector<AoShellPair> shell_pairs_;
   std::vector<AoShellPair> ket_pairs_;

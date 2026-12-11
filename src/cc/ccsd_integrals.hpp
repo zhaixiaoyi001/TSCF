@@ -33,6 +33,15 @@ struct HalfTransformBlock {
   ScratchBlock location;
 };
 
+// Amplitude iteration memory before integral storage and the requested team
+// limit. The serial estimate already includes one worker's scratch space.
+// With more than one worker the additional per-worker estimate is positive.
+struct CcsdIterationWorkspace {
+  std::size_t serial_bytes;
+  std::size_t extra_worker_bytes;
+  int max_workers;
+};
+
 // Owns buffer dimensions and scratch layouts for both transform passes.
 struct CcsdIntegralStorage {
   bool disk_half;
@@ -47,6 +56,7 @@ struct CcsdIntegralStorage {
   ScratchLayout virtual_layout;
   std::vector<HalfTransformBlock> half_blocks;
   std::vector<VirtualIntegralBlock> virtual_blocks;
+  int iteration_workers = 1;
 
   // Returns the bytes occupied by the plan's block and volume vectors.
   std::size_t metadata_bytes() const;
@@ -71,6 +81,14 @@ class CcsdIntegrals {
     auto first = pair_index(p, q);
     auto second = pair_index(r, s);
     if (first > second) std::swap(first, second);
+    return mixed_values_[mixed_offsets_[first] + second - first];
+  }
+  // Returns (i a|b c) using an occupied index i and zero-based virtual
+  // indices a, b, and c. An OV pair precedes every VV pair in storage.
+  double ovvv(std::size_t i, std::size_t a, std::size_t b, std::size_t c) const {
+    const auto first = occupied_virtual_pair(i, a);
+    if (b > c) std::swap(b, c);
+    const auto second = virtual_pair(b, c);
     return mixed_values_[mixed_offsets_[first] + second - first];
   }
   // Copies the symmetry-unique part of a full MO-pair row into memory.
@@ -105,9 +123,18 @@ class CcsdIntegrals {
   std::size_t pair_index(std::size_t p, std::size_t q) const {
     if (p > q) std::swap(p, q);
     if (q < occupied_) return q * (q + 1) / 2 + p;
-    if (p < occupied_) return occupied_ * (occupied_ + 1) / 2 + p * virtuals_ + q - occupied_;
-    q -= occupied_;
-    return mixed_offsets_.size() - 1 + q * (q + 1) / 2 + p - occupied_;
+    if (p < occupied_) return occupied_virtual_pair(p, q - occupied_);
+    return virtual_pair(p - occupied_, q - occupied_);
+  }
+
+  // Maps an occupied index and a zero-based virtual index to an OV slot.
+  std::size_t occupied_virtual_pair(std::size_t i, std::size_t a) const {
+    return occupied_ * (occupied_ + 1) / 2 + i * virtuals_ + a;
+  }
+
+  // Maps zero-based virtual indices b <= c to their packed VV slot.
+  std::size_t virtual_pair(std::size_t b, std::size_t c) const {
+    return mixed_offsets_.size() - 1 + c * (c + 1) / 2 + b;
   }
 
   std::size_t occupied_;
@@ -121,10 +148,11 @@ class CcsdIntegrals {
 };
 
 // Plans integral and solver storage for occupied-first active orbitals.
+// Caps iteration workers at the spare memory after fixing the integral layout.
 // Throws when the working set or a required scratch row cannot fit.
 CcsdIntegralStorage plan_ccsd_integrals(const AoIntegrals& integrals, std::size_t active,
                                        std::size_t occupied, std::size_t memory,
-                                       std::size_t iteration_workspace, std::size_t triples_workspace,
+                                       CcsdIterationWorkspace iteration, std::size_t triples_workspace,
                                        CcsdStorageLimits limits, bool estimate_memory);
 
 // Transforms occupied-first active coefficients using their matching plan.
@@ -144,8 +172,10 @@ CcsdTResult run_ccsd_t_with_storage(const AoIntegrals& integrals, const RhfResul
 
 // Overwrites the trial singles and doubles with one CCSD fixed-point update.
 // The Fock matrix, integrals, and current amplitudes share the active MO order.
-// The update can read virtual integral blocks from disk.
+// The update can read virtual integral blocks from disk and run independent
+// contractions on up to `threads` workers.
 void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& t2,
-                            CcsdIntegrals& integrals, Matrix& next_t1, Matrix& next_t2);
+                            CcsdIntegrals& integrals, Matrix& next_t1, Matrix& next_t2,
+                            int threads = 1);
 
 }  // namespace tscf::detail

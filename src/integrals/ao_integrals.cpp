@@ -5,7 +5,11 @@
 
 #include "basis_data.hpp"
 #include "integral_kernels.hpp"
-#include "memory_estimate.hpp"
+#include "integral_memory.hpp"
+
+#include "common/array_size.hpp"
+#include "common/progress_report.hpp"
+#include "runtime/execution.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -126,6 +130,9 @@ AoIntegrals::AoIntegrals(Molecule molecule, BasisOptions options, int threads,
   impl_->schwarz = detail::compute_schwarz(basis.orbitals, threads, progress);
 }
 
+AoIntegrals::AoIntegrals(Molecule molecule, BasisOptions basis, int threads, std::ostream* log)
+    : AoIntegrals(std::move(molecule), std::move(basis), threads, detail::stream_progress(log)) {}
+
 AoIntegrals::~AoIntegrals() = default;
 AoIntegrals::AoIntegrals(AoIntegrals&&) noexcept = default;
 AoIntegrals& AoIntegrals::operator=(AoIntegrals&&) noexcept = default;
@@ -178,6 +185,10 @@ Matrix AoIntegrals::sad_guess(const ProgressCallback& progress) const {
                                    threads(), progress);
 }
 
+Matrix AoIntegrals::sad_guess(std::ostream* log) const {
+  return sad_guess(detail::stream_progress(log));
+}
+
 Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precision,
                                           const ProgressCallback& progress) const {
   if (density.rows() != overlap().rows() || density.cols() != overlap().cols() ||
@@ -189,6 +200,11 @@ Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precisio
   return detail::compute_2body_fock(basis(), density, impl_->shellpairs,
                                     impl_->shellpair_data, precision, schwarz_bounds(),
                                     threads(), progress);
+}
+
+Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precision,
+                                          std::ostream* log) const {
+  return rhf_fock_contribution(density, precision, detail::stream_progress(log));
 }
 
 }  // namespace tscf
