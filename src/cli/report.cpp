@@ -10,6 +10,17 @@
 namespace tscf::cli {
 namespace {
 
+// Names the base preset before individual domain and screening overrides.
+std::string_view pno_name(PnoPreset preset) {
+  switch (preset) {
+    case PnoPreset::loose: return "LoosePNO";
+    case PnoPreset::normal: return "NormalPNO";
+    case PnoPreset::tight: return "TightPNO";
+    case PnoPreset::very_tight: return "VeryTightPNO";
+  }
+  return {};
+}
+
 // Returns the display text for an MP2 skip reason, or an empty
 // view for success.
 std::string_view skip_message(Mp2SkipReason reason) {
@@ -44,7 +55,8 @@ void Report::usage(std::string_view program) const {
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
           << "Methods: HF (RHF), MP2, RI-MP2, DLPNO-MP2, RI-DLPNO-MP2, CCSD, CCSD(T),\n"
-          << "         DLPNO-CCSD, RI-DLPNO-CCSD.\n"
+          << "         DLPNO-CCSD, RI-DLPNO-CCSD, DLPNO-CCSD(T0), RI-DLPNO-CCSD(T0),\n"
+          << "         DLPNO-CCSD(T), RI-DLPNO-CCSD(T).\n"
           << "SCF defaults to four-center. Add RI-J with /J or RI-JK with /JK, e.g.\n"
           << "! HF RI-J def2-SVP def2/J or ! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C\n"
           << "RI correlation methods require a separate /C basis. Auxiliary keywords\n"
@@ -53,7 +65,7 @@ void Report::usage(std::string_view program) const {
           << "append KEYWORD NAME end for each atom-specific override.\n"
           << "HF defaults to NormalSCF, post-HF to VeryTightSCF (MaxIter 125).\n"
           << "SCF requires TolE, TolRMSP, TolMaxP, TolErr, TolG and TolX (ConvCheckMode 0).\n"
-          << "Local methods accept %DLPNO with LoosePNO, NormalPNO or TightPNO.\n"
+          << "Local methods accept %DLPNO with LoosePNO, NormalPNO, TightPNO or VeryTightPNO.\n"
           << "Local CC accepts TCutPairs, TCutPairsMP2, MaxIter (MP2), CCMaxIter,\n"
           << "CCEnergyTol, CCR1Tol and CCR2Tol in %DLPNO. TCutMKN requires RI.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
@@ -121,16 +133,20 @@ void Report::ccsd_started(const CcsdOptions& options, bool with_triples) const {
   output_ << std::flush;
 }
 
-void Report::local_cc_started(const DlpnoCcsdOptions& cc) const {
+void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
+  const auto& cc = t.ccsd;
+  const bool iterative = t.mode == DlpnoTriplesMode::iterative;
   const auto& m = cc.mp2;
   const auto flags = output_.flags();
-  output_ << "=== " << (m.integrals.ri ? "RI-" : "") << "DLPNO-CCSD ===\n"
+  output_ << "=== " << (m.integrals.ri ? "RI-" : "") << "DLPNO-CCSD"
+          << (triples ? (iterative ? "(T)" : "(T0)") : "") << " ===\n"
           << "Core mode = " << (m.orbitals.frozen_core ? "Frozen core" : "Full")
           << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
           << std::defaultfloat << "LocTol = " << m.orbitals.loc_tol
           << ", LocTolRel = " << m.orbitals.loc_tol_rel << ", LocMaxIter = " << m.orbitals.loc_max_iter
           << "\nPAONormThresh = " << m.orbitals.pao_norm_thresh
           << ", PAOOverlapThresh = " << m.orbitals.pao_overlap_thresh
+          << "\nPNO base preset = " << pno_name(m.preset)
           << "\nTCutPairs = " << m.t_cut_pairs
           << ", TCutPairsMP2 = " << m.t_cut_pairs_mp2 << ", TCutPNO = " << m.t_cut_pno
           << ", TCutDO = " << m.t_cut_do;
@@ -139,10 +155,29 @@ void Report::local_cc_started(const DlpnoCcsdOptions& cc) const {
           << ", TCutDOPre = " << m.t_cut_do_pre << "\nMaxIter = " << m.max_iterations
           << ", CCMaxIter = " << cc.max_iterations << ", CCEnergyTol = " << cc.energy_convergence
           << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence << '\n';
+  if (triples) {
+    output_ << "TCutTNOPre = " << t.t_cut_tno_pre << ", TCutTNO = " << t.t_cut_tno
+            << ", MinTNOs = " << t.min_tnos << ", TriplesMaxWeakPairs = " << t.max_weak_pairs
+            << "\nTCutDOTriplesPre = " << t.t_cut_do_pre << ", TCutDOTriples = " << t.t_cut_do;
+    if (m.integrals.ri)
+      output_ << ", TCutMKNTriplesPre = " << t.t_cut_mkn_pre << ", TCutMKNTriples = " << t.t_cut_mkn;
+    output_ << "\nTCutTriplesWeak = " << t.t_cut_triples_weak << '\n';
+    if (iterative)
+      output_ << "TCutTNOStrongScale = " << t.t_cut_tno_strong_scale
+              << ", TCutTNOWeakScale = " << t.t_cut_tno_weak_scale
+              << ", FCutT = " << t.f_cut_t << ", TCutIter = " << t.t_cut_iter
+              << "\nIterative TNO cutoffs (strong / weak) = " << t.iterative_tno_cutoff(false)
+              << " / " << t.iterative_tno_cutoff(true)
+              << "\nTriplesMaxIter = " << t.max_iterations
+              << ", TriplesEnergyTol = " << t.energy_convergence
+              << ", TriplesResidualTol = " << t.residual_convergence << '\n';
+  }
   output_.flags(flags);
 }
 
-void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdResult& r) const {
+void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& t, bool triples,
+                             DlpnoTriplesMode mode) const {
+  const auto& r = t.ccsd;
   const auto& d = r.mp2.domains;
   output_ << "** Frozen occupied orbitals = " << r.mp2.frozen << '\n'
           << "** Strong pair energy = " << r.strong_energy << '\n'
@@ -150,8 +185,21 @@ void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdResult& r) cons
           << "** Eliminated pair energy = " << d.eliminated_energy << '\n'
           << "** Dipole correction = " << d.dipole_energy << '\n'
           << "** PNO correction = " << d.pno_correction << '\n'
-          << "** DLPNO-CCSD correlation energy = " << r.corrected_energy.value() << '\n'
-          << "** Total energy = " << hf.energy + r.corrected_energy.value() << '\n';
+          << "** DLPNO-CCSD correlation energy = " << r.corrected_energy.value() << '\n';
+  if (triples) {
+    output_ << "** Screened (T0) = " << t.screened_energy << '\n'
+            << "** Refined (T0) = " << t.refined_energy << '\n';
+    const bool iterative = mode == DlpnoTriplesMode::iterative;
+    if (iterative)
+      output_ << "** Iteration-space (T0) = " << t.iteration_t0_energy << '\n'
+              << "** Iteration-space (T) = " << t.iteration_energy << '\n';
+    const auto* suffix = iterative ? "(T)" : "(T0)";
+    output_ << "** " << suffix << " correction = " << t.triples_energy.value() << '\n'
+            << "** DLPNO-CCSD" << suffix << " correlation energy = "
+            << t.corrected_energy.value() << '\n';
+  }
+  output_ << "** Total energy = " << hf.energy +
+      (triples ? t.corrected_energy.value() : r.corrected_energy.value()) << '\n';
 }
 
 void Report::rhf_result(const RhfResult& result) const {

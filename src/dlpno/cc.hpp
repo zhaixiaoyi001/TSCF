@@ -44,8 +44,10 @@ class LocalStore {
  public:
   // Plans storage, initializes graph overlaps, and builds static blocks.
   // The graph, reference and AO data must remain alive until iteration ends.
+  // Include any orbital data held for a later triples calculation in the peak.
   LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& options,
-             PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress);
+             PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
+             size_t retained_bytes = 0);
   // Returns the retained factor rows or loads them into a worker's buffer.
   const Matrix& factors(const Pair& p, Matrix& buffer) const;
   // Borrows exact mixed-domain J,K terms for a strong target.

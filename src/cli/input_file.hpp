@@ -16,7 +16,8 @@
 namespace tscf::cli {
 
 enum class Method { rhf, mp2, ri_mp2, dlpno_mp2, ri_dlpno_mp2, ccsd, ccsd_t,
-                    dlpno_ccsd, ri_dlpno_ccsd };
+                    dlpno_ccsd, ri_dlpno_ccsd, dlpno_t0, ri_dlpno_t0,
+                    dlpno_t, ri_dlpno_t };
 
 // Folds directive and keyword text for case-insensitive matching.
 inline std::string lowercase(std::string text) {
@@ -124,6 +125,10 @@ inline std::optional<Method> parse_method(const std::string& token) {
   if (method == "ri-dlpno-mp2") return Method::ri_dlpno_mp2;
   if (method == "dlpno-ccsd") return Method::dlpno_ccsd;
   if (method == "ri-dlpno-ccsd") return Method::ri_dlpno_ccsd;
+  if (method == "dlpno-ccsd(t0)") return Method::dlpno_t0;
+  if (method == "ri-dlpno-ccsd(t0)") return Method::ri_dlpno_t0;
+  if (method == "dlpno-ccsd(t)") return Method::dlpno_t;
+  if (method == "ri-dlpno-ccsd(t)") return Method::ri_dlpno_t;
   if (method == "ccsd") return Method::ccsd;
   if (method == "ccsd(t)") return Method::ccsd_t;
   return std::nullopt;
@@ -178,7 +183,7 @@ inline std::string read_method_and_basis(Input& input, Method& method, std::stri
   if (!scf.auxiliary.empty() && scf.keyword.empty())
     input.fail("SCF auxiliary basis requires RI-J or RI-JK");
   if (!auxiliary.empty() && method != Method::ri_mp2 && method != Method::ri_dlpno_mp2 &&
-      method != Method::ri_dlpno_ccsd)
+      method != Method::ri_dlpno_ccsd && method != Method::ri_dlpno_t0 && method != Method::ri_dlpno_t)
     input.fail("Auxiliary basis requires an RI- method");
   return preset;
 }

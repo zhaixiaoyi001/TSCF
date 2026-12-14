@@ -36,9 +36,10 @@ class Report {
   // Writes the requested coupled cluster heading and convergence thresholds.
   void ccsd_started(const CcsdOptions& options, bool with_triples) const;
   // Reports effective pair selection and convergence controls.
-  void local_cc_started(const DlpnoCcsdOptions& options) const;
-  // Prints the five energy terms and total for a converged local CC job.
-  void local_cc_result(const RhfResult& hf, const DlpnoCcsdResult& result) const;
+  void local_cc_started(const DlpnoCcsdTOptions& options, bool triples) const;
+  // Prints CC and optional triples contributions and a single final total.
+  void local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& result, bool triples,
+                       DlpnoTriplesMode mode) const;
   // Reports the RHF total energy in hartree.
   void rhf_result(const RhfResult& result) const;
   // Reports the MP2 correlation and total energies and any skip reason.

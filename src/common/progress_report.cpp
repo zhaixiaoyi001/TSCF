@@ -14,6 +14,7 @@ std::string_view memory_stage_name(MemoryStage stage) {
     case MemoryStage::ao_integrals: return "AO integrals";
     case MemoryStage::rhf: return "RHF";
     case MemoryStage::dlpno_ccsd: return "DLPNO-CCSD";
+    case MemoryStage::dlpno_triples: return "Local triples";
     case MemoryStage::dlpno_mp2: return "PNO-MP2";
     case MemoryStage::mp2: return "MP2";
     case MemoryStage::ccsd: return "CCSD";
@@ -274,6 +275,39 @@ struct FormatProgress {
     write_timing(output, "Local MP2 preparation", e.mp2_seconds);
     write_timing(output, "Local CC integral transformation", e.integral_seconds);
     write_timing(output, "Local CC iterations", e.iteration_seconds);
+  }
+
+  // Prints each actual domain population and its rank range.
+  void operator()(const DlpnoTriplesSpace& e) const {
+    output << "Triples candidates / excluded / screened / strong / weak = "
+           << e.candidates << " / " << e.excluded << " / " << e.screened << " / "
+           << e.strong << " / " << e.weak << '\n';
+    const auto ranks = [&](const char* name, const TnoSpace& s) {
+      output << name << " TNO ranks " << s.min_rank << " to " << s.max_rank
+             << ", sum " << s.total_rank << " for " << s.triples << " triples\n";
+    };
+    ranks("Preliminary", e.pre);
+    ranks("Refined", e.refined);
+    ranks("Iterative", e.iterative);
+  }
+
+  // Reports the synchronous energy and largest triple residual.
+  void operator()(const DlpnoTriplesIteration& e) const {
+    output << "Local (T) " << e.iteration << "  E = " << e.energy << "  dE = "
+           << e.energy_change << "  max RMS = " << e.residual << "  "
+           << e.elapsed_seconds << " s\n";
+  }
+
+  // Reports the peak plan and total I/O over all triples passes.
+  void operator()(const DlpnoTriplesTiming& e) const {
+    output << "Triples workers " << e.workers << ", tile " << e.tile
+           << ", workspace bytes " << e.workspace_bytes << ", scratch volumes " << e.volumes
+           << "\nTriples bytes read / written = " << e.bytes_read << " / "
+           << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
+    write_timing(output, "Preliminary (T0)", e.pre_seconds);
+    write_timing(output, "Refined (T0)", e.refined_seconds);
+    write_timing(output, "Local (T) setup", e.setup_seconds);
+    write_timing(output, "Local (T) iterations", e.iteration_seconds);
   }
 
   // Reports MP2 stage times and the method total.

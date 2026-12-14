@@ -10,7 +10,7 @@
 namespace tscf {
 
 // Identifies a calculation module or export that reports its estimated peak.
-enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2, dlpno_ccsd };
+enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2, dlpno_ccsd, dlpno_triples };
 
 // Estimated peak storage in bytes, split into retained inputs and this stage's
 // working set. The sum excludes process overhead and disk scratch files.
@@ -190,6 +190,31 @@ struct DlpnoCcsdTiming {
   int workers = 0;
 };
 
+// Unique occupied triples and retained TNO ranks for one pass.
+struct TnoSpace {
+  std::size_t triples = 0, min_rank = 0, max_rank = 0, total_rank = 0;
+};
+
+struct DlpnoTriplesSpace {
+  std::size_t candidates = 0, excluded = 0, screened = 0, strong = 0, weak = 0;
+  TnoSpace pre, refined, iterative;
+};
+
+// Evaluated energy in the iteration space and maximum block RMS.
+struct DlpnoTriplesIteration {
+  int iteration;
+  double energy, energy_change, residual, elapsed_seconds;
+};
+
+// Peak estimated workspace across passes and cumulative scratch traffic.
+struct DlpnoTriplesTiming {
+  double pre_seconds = 0, refined_seconds = 0, setup_seconds = 0, iteration_seconds = 0;
+  double io_seconds = 0;
+  std::size_t workspace_bytes = 0, volumes = 0, bytes_read = 0, bytes_written = 0;
+  std::size_t tile = 0;
+  int workers = 0;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfIntegralMode, ScfFitPlan, ScfFockTiming,
@@ -200,6 +225,7 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
                                    DlpnoSpace, DlpnoIteration, DlpnoTiming,
                                    DlpnoCcsdIteration, DlpnoCcsdTiming,
+                                   DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
                                    CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;
 
 // Solvers deliver each event synchronously on the calling thread. The event

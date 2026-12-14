@@ -69,8 +69,19 @@ std::optional<double> distant_energy(const Transition& a, const Transition& b, d
 
 }  // namespace
 
+size_t TriplesPreparation::bytes() const {
+  size_t size = array_bytes<Indices>(locality.atom_paos.capacity());
+  for (const auto& list : locality.atom_paos)
+    size = checked_sum(size, array_bytes<Index>(list.capacity()));
+  size = checked_sum(size, array_bytes<Index>(locality.pao_atom.capacity()));
+  for (const auto* matrix : {&orbitals.occupied, &orbitals.paos, &locality.pao_doi,
+                             &locality.populations})
+    size = checked_sum(size, array_bytes<double>(matrix->size()));
+  return size;
+}
+
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
-                          const DlpnoMp2Options& opts, DlpnoTiming& timing) {
+                          const DlpnoMp2Options& opts, DlpnoTiming& timing, bool triples_doi) {
   Locality data;
   const auto& basis = ao.basis();
   const auto atoms = basis.shell2atom(ao.molecule().atoms);
@@ -85,7 +96,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   const Index n = o.occupied.cols(), p = o.paos.cols(), a = o.occupied.rows();
   data.pao_doi = Matrix::Zero(n, p);
   data.occupied_doi = Matrix::Zero(n, n);
-  if (!opts.t_cut_do && !(opts.t_cut_do_ij && opts.t_cut_pre)) return data;
+  if (!triples_doi && !opts.t_cut_do && !(opts.t_cut_do_ij && opts.t_cut_pre)) return data;
 
   const auto start = omp_get_wtime();
   int workers = ao.threads();

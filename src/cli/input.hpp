@@ -21,7 +21,8 @@ struct Job {
   RhfOptions rhf;
   std::string scf_preset;
   Mp2Options mp2;
-  DlpnoCcsdOptions local;
+  DlpnoCcsdTOptions local;
+  bool local_triples = false;
   CcsdOptions ccsd;
   std::string input_text;
 };

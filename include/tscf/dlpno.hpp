@@ -1,5 +1,5 @@
 // Local occupied orbitals and projected atomic orbital (PAO) domains for
-// closed-shell local MP2 and CCSD. All returned data is caller-owned.
+// closed-shell local MP2, CCSD and triples. All returned data is caller-owned.
 #pragma once
 
 #include "tscf/rhf.hpp"
@@ -62,7 +62,7 @@ std::vector<PaoDomain> semicanonicalize_domains(
     const AoIntegrals& integrals, const RhfResult& reference,
     const DlpnoOrbitals& orbitals, const std::vector<std::vector<Eigen::Index>>& domains);
 
-enum class PnoPreset { loose, normal, tight };
+enum class PnoPreset { loose, normal, tight, very_tight };
 
 struct DlpnoMp2Options {
   DlpnoOptions orbitals;
@@ -83,10 +83,14 @@ struct DlpnoMp2Options {
   bool prepare_cc = false;
   PnoPreset preset = PnoPreset::normal;
   double t_cut_pairs_mp2 = 1e-6, t_cut_pairs = 1e-4;
+
+  // Sets the CC pair threshold and derives the distant and coarse pair
+  // screens from it. Apply any independent screen overrides afterwards.
+  void set_cc_pair_cutoff(double cutoff);
 };
 
-// Applies the selected MP2 or CC preset without changing localization or
-// independent screening controls. Enables physical domain and PNO selection.
+// Enables domain and PNO selection for the configured integral type.
+// With prepare_cc, also sets the CC pair cutoff and its two derived screens.
 void apply_pno_preset(DlpnoMp2Options& options, PnoPreset preset);
 
 // One unique CC input pair, in the retained canonical virtual coordinates.
@@ -162,5 +166,52 @@ struct DlpnoCcsdResult {
 DlpnoCcsdResult run_dlpno_ccsd(const AoIntegrals& integrals, const RhfResult& reference,
                               const DlpnoCcsdOptions& options = {},
                               const ProgressCallback& progress = {});
+
+enum class DlpnoTriplesMode { t0, iterative };
+
+// Zero cutoffs keep complete domains, including zero-occupation directions.
+// The CC budget, scratch policy and denominator safety floor apply throughout.
+struct DlpnoCcsdTOptions {
+  DlpnoCcsdOptions ccsd;
+  DlpnoTriplesMode mode = DlpnoTriplesMode::iterative;
+  double t_cut_tno_pre = 0, t_cut_tno = 0;
+  int min_tnos = 9, max_weak_pairs = 3;
+  double t_cut_do_pre = 0, t_cut_do = 0, t_cut_mkn_pre = 0, t_cut_mkn = 0;
+  double t_cut_triples_weak = 0;
+  double t_cut_tno_strong_scale = 10, t_cut_tno_weak_scale = 100;
+  double f_cut_t = 0, t_cut_iter = 0;
+  int max_iterations = 100;
+  double energy_convergence = 1e-9, residual_convergence = 1e-7;
+
+  // Returns the effective occupation cutoff for an iterative triple.
+  double iterative_tno_cutoff(bool weak) const {
+    return t_cut_tno * (weak ? t_cut_tno_weak_scale : t_cut_tno_strong_scale);
+  }
+};
+
+// Selects CC pair and triples screens for the configured mode and integral
+// type. Preserves localization, iteration limits and convergence tolerances.
+void apply_pno_preset(DlpnoCcsdTOptions& options, PnoPreset preset);
+
+// Owns the underlying CC solution. Energies are in Eh. The two iteration
+// terms share the same domains. Final energies require all stages to converge.
+struct DlpnoCcsdTResult {
+  DlpnoCcsdResult ccsd;
+  double screened_energy = 0, refined_energy = 0;
+  double iteration_t0_energy = 0, iteration_energy = 0;
+  std::optional<double> triples_energy, corrected_energy;
+  bool converged = false;
+  int iterations = 0;
+  double residual = 0;
+  DlpnoTriplesSpace space;
+  DlpnoTriplesTiming timing;
+};
+
+// Borrows matching AO data and a converged RHF solution. Runs local CCSD
+// followed by semicanonical or coupled triples. Exhaustion returns diagnostics
+// without final energies. Invalid inputs, budget, numerical and I/O errors throw.
+DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& reference,
+                                 const DlpnoCcsdTOptions& options = {},
+                                 const ProgressCallback& progress = {});
 
 }  // namespace tscf

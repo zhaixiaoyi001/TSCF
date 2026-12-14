@@ -235,11 +235,15 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
   libint2::Timers<1> timer;
   timer.start(0);
 
+  // A higher angular momentum than in the preceding molecule can grow
+  // Libint's shared Boys table. Complete that initialization on the caller
+  // before workers acquire private engines, as in the RI integral kernels.
+  const libint2::Engine prototype(Operator::coulomb, basis.max_nprim(), basis.max_l(), 0);
   // Screen each shell row independently and generate aligned Libint pair data.
   parallel_do(threads, [&](int thread_id, int team_size) {
     libint2::Engine overlap(Operator::overlap, basis.max_nprim(), basis.max_l(), 0);
     overlap.set_precision(0.0);
-    libint2::Engine coulomb(Operator::coulomb, basis.max_nprim(), basis.max_l(), 0);
+    auto coulomb = prototype;
     coulomb.set_precision(0.0);
     // Returns the Coulomb Schwarz factor for the two selected primitives.
     const auto schwarz_factor = [&](const Shell& s1, size_t p1, const Shell& s2,

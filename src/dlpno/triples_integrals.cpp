@@ -1,0 +1,135 @@
+// Four-center and RI transformations into a single triple's TNOs, followed
+// by the simultaneous occupied/virtual permutations for the T0 numerators.
+#include "triples.hpp"
+
+#include <cmath>
+
+namespace tscf::detail {
+namespace {
+
+// Rows enumerate (i,a) for the three positions and one virtual tile.
+// Each row stores (ia|xy), x in [i,j,k,TNOs], y in [neighbors,TNOs].
+Matrix transform(const Matrix& occ, const Matrix& part, const Matrix& x, const Matrix& y,
+                 const AoPairSource* source, const CorrelationIntegrals& fit, Index tile) {
+  const Index m = x.cols(), n = y.cols();
+  Matrix g(3 * part.cols(), m * n);
+  if (source) {
+    const Matrix half = source->half_transform(occ, part, 1);
+    Matrix ao(x.rows(), x.rows());
+    for (Index u = 0; u < half.cols(); ++u) {
+      for (Index z = 0; z < half.rows(); ++z) {
+        const auto [mu, nu] = source->ao_pairs()[z];
+        ao(mu, nu) = half(z, u);
+      }
+      Eigen::Map<Matrix>(g.row(u).data(), m, n) = transform_ao_pair(ao, x, y);
+    }
+  } else {
+    const Matrix left = fit.factors(occ, part, 1);
+    for (Index first = 0; first < m; first += tile) {
+      const auto width = std::min(m - first, tile);
+      g.middleCols(first * n, width * n).noalias() =
+          left.transpose() * fit.factors(x.middleCols(first, width), y, 1);
+    }
+  }
+  return g;
+}
+
+// Returns projected final doubles in the requested occupied orientation.
+Matrix doubles(const PairGraph& graph, const DlpnoCcsdResult& cc, const Triple& p, Index i,
+               Index j) {
+  const auto& q = graph.get(i, j);
+  return project_pair(p.coefficients, q.coefficients, cc.doubles[q.id], i > j);
+}
+
+// Adds (ia|bd) T(jd,kc) - (ia|jm) T(mb,kc) and the disconnected
+// (ia|jb) T(kc) / 2. The converged RHF occupied-virtual Fock block is zero.
+// Both orientations of ij occur in the permutation sum.
+void add_terms(const Triple& p, const Matrix& g, Index first, Index i, Index j, Index k,
+               const Matrix& tjk, const Matrix& tmk, const Vector& tk, Matrix& w, Matrix& v) {
+  const Index r = tk.size(), n = p.neighbors.size(), width = g.rows() / 3;
+  const TripleKey stride{r * r, r, 1};
+  Matrix connected(r, r);
+  for (Index a = 0; a < width; ++a) {
+    const Eigen::Map<const Matrix> row(g.row(i * width + a).data(), 3 + r, n + r);
+    connected.noalias() = row.bottomRightCorner(r, r) * tjk;
+    Eigen::Map<Eigen::RowVectorXd>(connected.data(), r * r).noalias() -= row.row(j).head(n) * tmk;
+    for (Index b = 0; b < r; ++b)
+      for (Index c = 0; c < r; ++c) {
+        const Index z = (first + a) * stride[i] + b * stride[j] + c * stride[k];
+        w.data()[z] += connected(b, c);
+        v.data()[z] += connected(b, c) + 0.5 * row(j, n + b) * tk[c];
+      }
+  }
+}
+
+}  // namespace
+
+double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
+  const Index r = t.rows();
+  double sum = 0;
+  // Spin traces for identity, cycles and transpositions are 8, 2 and -4.
+  // Grouping the six ordered occupied tuples cancels the 1/6 prefactor,
+  // except for a twofold stabilizer when two occupied indices coincide.
+  for (Index a = 0; a < r; ++a)
+    for (Index b = 0; b < r; ++b)
+      for (Index c = 0; c < r; ++c) {
+        const double spin = 8 * v(a, b * r + c) + 2 * (v(b, c * r + a) + v(c, a * r + b)) -
+                            4 * (v(a, c * r + b) + v(b, a * r + c) + v(c, b * r + a));
+        sum += t(a, b * r + c) * spin;
+      }
+  if (!std::isfinite(sum)) throw std::runtime_error("Nonfinite local triples energy");
+  return (key[0] == key[1] || key[1] == key[2]) ? 0.5 * sum : sum;
+}
+
+void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
+                  const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
+                  const CorrelationIntegrals& fit, Index tile, TripleStore& store,
+                  std::vector<TripleBlock>& blocks, TripleState* state) {
+  const Index r = p.energies.size(), n = p.neighbors.size(), a = occupied.rows();
+  Matrix x(a, 3 + r), y(a, n + r);
+  for (int u = 0; u < 3; ++u) x.col(u) = occupied.col(p.key[u]);
+  for (Index u = 0; u < n; ++u) y.col(u) = occupied.col(p.neighbors[u]);
+  x.rightCols(r).noalias() = virtuals * p.coefficients;
+  y.rightCols(r) = x.rightCols(r);
+  for (Index first = 0; first < r; first += tile) {
+    const auto width = std::min(tile, r - first);
+    store.put(blocks[first / tile],
+              transform(x.leftCols(3), y.middleCols(n + first, width), x, y, source, fit, tile));
+  }
+
+  Matrix w = Matrix::Zero(r, r * r), v = w;
+  for (int k = 0; k < 3; ++k) {
+    const auto l = p.key[k];
+    const Vector tk = p.coefficients.transpose() * graph.get(l, l).coefficients * cc.singles[l];
+    Matrix tmk(n, r * r);
+    for (Index m = 0; m < n; ++m) {
+      const Matrix t = doubles(graph, cc, p, p.neighbors[m], l);
+      tmk.row(m) = Eigen::Map<const Eigen::RowVectorXd>(t.data(), r * r);
+    }
+    for (int j = 0; j < 3; ++j) {
+      if (j == k) continue;
+      const Matrix tjk = doubles(graph, cc, p, p.key[j], l);
+      Matrix buffer;
+      for (Index first = 0; first < r; first += tile) {
+        const auto width = std::min(tile, r - first);
+        const auto& g = store.get(blocks[first / tile], buffer, 3 * width, x.cols() * y.cols());
+        add_terms(p, g, first, 3 - j - k, j, k, tjk, tmk, tk, w, v);
+      }
+    }
+  }
+  blocks.clear();
+  Matrix t(r, r * r);
+  const auto& e = p.energies;
+  for (Index u = 0; u < r; ++u)
+    for (Index b = 0; b < r; ++b)
+      for (Index c = 0; c < r; ++c)
+        t(u, b * r + c) = w(u, b * r + c) / (p.occupied_sum - e[u] - e[b] - e[c]);
+  p.energy = triple_energy(p.key, t, v);
+  if (state) {
+    store.put(state->w, std::move(w));
+    store.put(state->v, std::move(v));
+    store.put(state->amplitudes[0], std::move(t));
+  }
+}
+
+}  // namespace tscf::detail

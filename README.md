@@ -2,8 +2,8 @@
 
 TSCF is a Linux command-line program for **closed-shell molecular single-point energies**.
 It uses Gaussian basis sets and a restricted Hartree–Fock (RHF) reference for MP2,
-CCSD and CCSD(T). It also supports density fitting, local MP2 and CCSD, effective
-core potentials (ECPs) and Molden orbital export.
+CCSD and CCSD(T). It also supports density fitting, local MP2, local CCSD with
+optional triples, effective core potentials (ECPs) and Molden orbital export.
 
 [Quick start](#quick-start) · [Methods](#methods) · [Input format](#input-format) ·
 [Basis sets](#basis-sets-and-density-fitting) · [Convergence](#convergence) ·
@@ -53,12 +53,14 @@ the RHF reference and freezes core orbitals by default.
 | Coupled cluster with singles and doubles | `CCSD` | — |
 | Local CCSD | [`DLPNO-CCSD`](test/h2o-dlpno-ccsd.inp) | [`RI-DLPNO-CCSD`](test/h2o-ri-dlpno-ccsd.inp) |
 | CCSD with perturbative triples | `CCSD(T)` | — |
+| Local CCSD with semicanonical triples | [`DLPNO-CCSD(T0)`](test/h2o-dlpno-ccsd-t0.inp) | [`RI-DLPNO-CCSD(T0)`](test/h2o-ri-dlpno-ccsd-t0.inp) |
+| Local CCSD with iterative triples | [`DLPNO-CCSD(T)`](test/h2o-dlpno-ccsd-t.inp) | [`RI-DLPNO-CCSD(T)`](test/h2o-ri-dlpno-ccsd-t.inp) |
 
 **RI** (resolution of the identity) can be selected independently for the
 [self-consistent field (SCF) step](#scf-integrals) and for correlation.
 **DLPNO** (domain-based local pair natural orbital)
-methods restrict the virtual space for each occupied pair. Local triples,
-open-shell references, DFT, geometry optimization and vibrational frequencies
+methods restrict the virtual space for each occupied pair or triple.
+Open-shell references, DFT, geometry optimization and vibrational frequencies
 are outside the current CLI's scope.
 
 ## Input format
@@ -111,7 +113,7 @@ Local MP2 accepts the core setting only.
 %end
 ```
 
-For CCSD, CCSD(T) and both local CCSD variants, use the following block.
+For all CC methods, including local triples, use the following block.
 
 ```text
 %ccsd
@@ -322,7 +324,7 @@ and correlation iterations have independent controls. C++ callers that omit
 
 ### Local correlation
 
-The CLI defaults to `NormalPNO` for local MP2 and CCSD. To test the sensitivity
+The CLI defaults to `NormalPNO` for all local methods. To test the sensitivity
 of an energy to domain and pair truncation, rerun the same input with
 `TightPNO`. Keep the geometry, basis sets, frozen core and SCF settings fixed.
 
@@ -335,19 +337,21 @@ of an energy to domain and pair truncation, rerun the same input with
 <details>
 <summary>DLPNO presets, localization and pair selection</summary>
 
-Use one setting per line. Each preset resets the applicable thresholds in
-its row. Place individual overrides after the preset.
+Use one setting per line. The last preset sets the base values. For local
+CCSD, (T0) and (T), explicit thresholds take precedence in either order.
+For standalone MP2, place individual overrides after the preset.
 
 | Preset | TCutDO | TCutPNO (MP2) | TCutPNO (CCSD) | TCutPairs (CCSD, Eh) | TCutMKN (RI only) |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | LoosePNO | 2e-2 | 1e-7 | 1e-6 | 1e-3 | 1e-3 |
 | NormalPNO | 1e-2 | 1e-8 | 3.33e-7 | 1e-4 | 1e-3 |
 | TightPNO | 5e-3 | 1e-9 | 1e-7 | 1e-5 | 1e-3 |
+| VeryTightPNO | 5e-3 | 1e-10 | 1e-8 | 1e-6 | 1e-4 |
 
 - `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid true` increases the grid from 60 × 18 × 36 to 80 × 28 × 56 points per atom.
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
-- `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
+- `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
 - `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
 
 For a full-domain comparison, set `TCutDO`, `TCutDOij`, `TCutPre` and `TCutPNO`
@@ -374,7 +378,7 @@ limits and CC tolerances.
 %end
 ```
 
-`TCutPairsMP2` (1e-6 Eh) eliminates off-diagonal pairs with small coarse-domain
+`TCutPairsMP2` (1e-6 Eh for NormalPNO) eliminates off-diagonal pairs with small coarse-domain
 energies. `TCutPairs` classifies the retained pairs by the magnitude of their
 fine-domain energies, counting both orientations. Diagonal pairs remain strong.
 
@@ -392,6 +396,72 @@ enables two-pass pair preparation. `run_dlpno_ccsd` defaults to full domains
 and all strong pairs. Shared options live in `DlpnoCcsdOptions::mp2`. The result
 retains projected MP2 doubles and final CC amplitudes. Only a converged job
 has a final `corrected_energy`.
+
+</details>
+
+<details>
+<summary>Local triples, screening and iteration controls</summary>
+
+`(T0)` uses diagonal occupied Fock elements. `(T)` starts from the same
+semicanonical approximation in a separate iteration space and restores the
+off-diagonal couplings. Both methods require converged local CCSD. Use
+`%ccsd` with `full` for all-electron correlation. RI methods require a
+correlation fitting basis such as `cc-pVDZ/C`.
+
+Following the [Psi4 1.11 pair presets](https://github.com/psi4/psi4/blob/v1.11/psi4/src/psi4/dlpno/dlpno.cc#L131-L189),
+local CC methods derive `TCutPre = min(1e-6, 0.01 × TCutPairs)` and
+`TCutPairsMP2 = min(1e-6, 0.1 × TCutPairs)` in Eh. An explicit value,
+including zero, overrides that screen alone.
+
+| Preset | TCutPre (Eh) | TCutPairsMP2 (Eh) |
+| --- | ---: | ---: |
+| LoosePNO | 1e-6 | 1e-6 |
+| NormalPNO | 1e-6 | 1e-6 |
+| TightPNO | 1e-7 | 1e-6 |
+| VeryTightPNO | 1e-8 | 1e-7 |
+
+Each candidate requires all three pairs. By default only one of those
+pairs may be weak. Changing the preset can therefore change which triples
+enter (T0) and (T), as well as the CC amplitudes used to construct triple
+natural orbitals (TNOs). All four levels share the
+[Psi4 triples cutoffs](https://github.com/psi4/psi4/blob/v1.11/psi4/src/read_options.cc#L2721-L2748).
+The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
+1e-8 and 1e-7. The CLI prints both after applying any `%DLPNO` overrides.
+
+| Setting | Default | Effect |
+| --- | ---: | --- |
+| `TCutTNOPre`, `TCutTNO` | 1e-7, 1e-9 | Preliminary and refined TNO occupation cutoffs |
+| `MinTNOs` | 9 | Minimum positive rank, capped by the PAO rank |
+| `TriplesMaxWeakPairs` | 1 | Maximum weak edges among ij, ik, jk (0–3), counting repetitions |
+| `TCutDOTriplesPre`, `TCutDOTriples` | 2e-2, 1e-2 | PAO differential overlap cutoffs |
+| `TCutMKNTriplesPre`, `TCutMKNTriples` | 1e-1, 1e-2 | RI-only fitting population cutoffs |
+| `TCutTriplesWeak` | 1e-8 Eh | Keep only the preliminary contribution below this magnitude. Zero skips the preliminary pass. |
+| `TCutTNOStrongScale`, `TCutTNOWeakScale` | 10, 100 | Positive multipliers on `TCutTNO` for iterative strong and weak spaces |
+| `FCutT` | 1e-3 Eh | Minimum absolute off-diagonal occupied Fock coupling |
+| `TCutIter` | 1e-5 | Pause individual updates below this residual RMS and recheck before convergence |
+| `TriplesMaxIter` | 100 | Maximum residual evaluations |
+| `TriplesEnergyTol`, `TriplesResidualTol` | 1e-9 Eh, 1e-7 | Absolute energy change and maximum triple residual RMS |
+
+Only `(T)` accepts the last five rows. Strong triples are the leading
+contributors through the first cumulative absolute contribution exceeding
+90% of the total. The iterative correction replaces the matching iteration-space
+(T0) contribution, preserving the screened and refined (T0) estimates.
+Iteration exhaustion stops the job without a final energy.
+
+For a full-domain calculation, use the full pair settings above and zero
+`TCutTNO`, `TCutDOTriples` and `TCutTriplesWeak`. Also zero `TCutMKNTriples`
+for RI and `FCutT` and `TCutIter` for (T). Use `Localize false` to compare (T0)
+against conventional triples in canonical occupied orbitals.
+
+The C++ entry point `run_dlpno_ccsd_t` defaults to unscreened iterative
+triples. Set `DlpnoCcsdTOptions::mode` to `DlpnoTriplesMode::t0` for (T0).
+The embedded `ccsd` options control the core, integral provider, memory and
+scratch directory. To enable the CLI screening defaults, configure the mode
+and integral provider first, then call `apply_pno_preset(options, PnoPreset::normal)`.
+For a custom pair cutoff, `options.ccsd.mp2.set_cc_pair_cutoff(value)`
+also updates both dependent screens. Apply individual overrides last.
+The result retains the CCSD solution and diagnostics.
+`triples_energy` and `corrected_energy` are present only on convergence.
 
 </details>
 
@@ -417,6 +487,7 @@ the job's scratch directory on normal exit and on handled calculation errors.
 - **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes and worker counts. It releases the cache before measuring the correlation budget.
 - **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
+- **Local triples** plan each pass separately. Smaller tiles and worker teams precede disk storage of integral blocks, numerators and both amplitude generations. Orbital data and one worker’s contraction buffers must fit in memory.
 - **DLPNO-CCSD** reduces transformation tiles and worker count before moving local factors to disk. Amplitudes, DIIS history, overlaps, mixed-domain Coulomb and exchange blocks, and at least one local factor block must fit in memory.
 
 </details>
@@ -558,6 +629,7 @@ before interpreting an energy difference.
 - [Fitted SCF tests](test/scf_ri.cpp) check H₂ and water reference energies to 1e-9 Eh, subject to the compiled auxiliary limit. They also exercise scratch storage and post-HF calculations.
 - [RI-MP2 tests](test/ri.cpp) compare frozen-core and full correlation energies with PySCF to 1e-9 Eh for cc-pVDZ, aug-cc-pVDZ and def2-SVP. They also cover mixed fitting bases and local metric solves.
 - [Local orbital tests](test/dlpno.cpp) and [DLPNO-CCSD tests](test/dlpno_ccsd.cpp) check the domain construction and full-domain limits.
+- [Local triples tests](test/dlpno_triples.cpp) compare four-center and fitted corrections to PySCF within 1e-8 Eh for canonical, Boys and rotated occupied orbitals. They exercise repeated indices, cross-domain projections, screening and scratch I/O.
 
 To regenerate comparison values, run the following scripts in a Python
 environment with NumPy and PySCF 2.15.1. PySCF is optional for the CLI and CTest.
@@ -584,6 +656,7 @@ benchmark use a build with auxiliary limit ≥ 4, such as the standard build.
 python3 test/benchmark_scf_ri.py build-standard/TSCF
 python3 test/benchmark_mp2.py build/TSCF
 python3 test/benchmark_dlpno_ccsd.py build/TSCF
+python3 test/benchmark_dlpno_triples.py build/TSCF
 ```
 
 The tables show one-thread medians of seven CLI runs after one warm-up per
@@ -627,6 +700,36 @@ correlation time for this molecule.
 
 See the [DLPNO-CCSD implementation notes and benchmarks](docs/dlpno-ccsd-t.md#4-dlpno-ccsd)
 (in Chinese) for one- to four-thread water monomer and dimer results.
+
+</details>
+
+<details>
+<summary>Local triples screening errors and resource use</summary>
+
+The [triples benchmark](test/benchmark_dlpno_triples.py) compares NormalPNO
+with full domains at fixed integral type and Boys orbitals. Each setting ran
+once using GCC 13.3, Eigen 5.0.1, four threads, 4 GB, frozen core, cc-pVDZ,
+conventional VeryTightSCF and cc-pVDZ/C for RI. The water dimer uses two
+parallel copies of the example geometry separated by 3.0 Å along z.
+
+Signed errors are screened minus full-domain energies in µEh. ΔT0 and ΔT
+measure the corrections. ΔE includes both CCSD and iterative triples.
+Times and memory describe the screened job. Workspace and scratch bytes
+cover the triples passes. RSS covers the entire process.
+
+| System | Integrals | ΔT0 | ΔT | ΔE | Job s | Triples s | Workspace B | RSS KiB | Read/write B |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| water | 4-center | +1.2906 | +1.1703 | +8.7873 | 0.63349 | 0.27044 | 5912872 | 50292 | 0/0 |
+| water | RI | -5.4321 | -5.8029 | +3.4767 | 0.44529 | 0.1507 | 8190136 | 50588 | 0/0 |
+| methane | 4-center | +5.7612 | +5.4093 | +39.6388 | 1.5621 | 0.66044 | 18679912 | 83604 | 0/0 |
+| methane | RI | +0.3520 | -0.1315 | +22.7298 | 0.90779 | 0.46903 | 23121752 | 50176 | 0/0 |
+| dimer | 4-center | +84.9660 | +89.6489 | +250.1464 | 8.16949 | 4.52895 | 17792760 | 205428 | 0/0 |
+| dimer | RI | +70.6896 | +74.8703 | +245.2684 | 1.63404 | 0.66122 | 17608312 | 50644 | 0/0 |
+
+The four-center dimer job took 27.27 s with full domains and 8.17 s with
+screening. Screening added overhead for the isolated water and methane
+jobs. These timings are machine-specific. The CLI examples with explicit
+TightPNO overrides use different settings from this table.
 
 </details>
 

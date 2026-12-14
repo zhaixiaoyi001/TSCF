@@ -37,9 +37,9 @@ void edges(const PairGraph& graph, const Pair& p, Visit visit) {
 // Estimates simultaneously live numerical payloads, including a private
 // factor read buffer on disk. Limit the tile first and then the worker team.
 bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& graph,
-          CorrelationIntegrals& fit, bool disk, DlpnoCcsdTiming& t) {
+          CorrelationIntegrals& fit, bool disk, DlpnoCcsdTiming& t, size_t retained_bytes) {
   const size_t a = ao.overlap().rows(), aa = matrix_bytes(a, a);
-  size_t base = checked_product(12, aa), packed = 0, total = 0, largest = 0;
+  size_t base = checked_sum(retained_bytes, checked_product(12, aa)), packed = 0, total = 0, largest = 0;
   size_t max_m = 0, max_rows = 0, max_fit = 0, metadata = 0;
   const Pair* biggest = nullptr;
   for (const auto& p : graph.pairs) {
@@ -143,12 +143,13 @@ Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
 }  // namespace
 
 LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& o,
-                       PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress)
+                       PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
+                       size_t retained_bytes)
     : blocks_(graph.pairs.size()), coefficients_(graph.pairs.size()) {
   CorrelationIntegrals fit(ao, o.mp2.integrals);
   auto& t = result.timing;
-  if (o.force_disk || !plan(ao, o, graph, fit, false, t)) {
-    if (!plan(ao, o, graph, fit, true, t))
+  if (o.force_disk || !plan(ao, o, graph, fit, false, t, retained_bytes)) {
+    if (!plan(ao, o, graph, fit, true, t, retained_bytes))
       throw std::runtime_error("DLPNO-CCSD requires at least " + std::to_string(t.workspace_bytes) +
                                " workspace bytes");
     directory_ = std::make_unique<ScratchDirectory>(o.scratch_directory, t.integral_bytes);

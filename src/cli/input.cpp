@@ -15,6 +15,7 @@
 #include <cmath>
 #include <limits>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -219,34 +220,65 @@ void read_mp2_options(Input& input, Mp2Options& options) {
   input.fail("expected %end for %mp2 block");
 }
 
-// Applies one directive per line. A preset resets only its own controls.
-void read_local(Input& input, DlpnoCcsdOptions& cc) {
+// Reads one directive per line. Resolve CC overrides after the final preset
+// so both dependent screens use the effective pair cutoff, including zero.
+void read_local(Input& input, Job& job) {
+  auto& triples = job.local;
+  const bool iterative = job.local_triples && triples.mode == DlpnoTriplesMode::iterative;
+  auto& cc = triples.ccsd;
   auto& o = cc.mp2;
   auto& loc = o.orbitals;
+  std::optional<double> pairs, coarse, pre, pno, doi, mkn;
   while (input.next()) {
     const auto t = words(lowercase(input.line));
     if (t.empty()) continue;
     const auto& key = t[0];
     if (t.size() == 1) {
-      if (key == "%end") return;
+      if (key == "%end") {
+        if (pairs) o.set_cc_pair_cutoff(*pairs);
+        if (coarse) o.t_cut_pairs_mp2 = *coarse;
+        if (pre) o.t_cut_pre = *pre;
+        if (pno) {
+          o.t_cut_pno = *pno;
+          o.retain_all_pnos = *pno == 0;
+        }
+        if (doi) o.t_cut_do = *doi;
+        if (mkn) o.t_cut_mkn = *mkn;
+        return;
+      }
+      // The triples defaults are common to all presets. Reapply only the
+      // pair settings here so explicit triples controls survive any order.
       if (key == "loosepno") apply_pno_preset(o, PnoPreset::loose);
       else if (key == "normalpno") apply_pno_preset(o, PnoPreset::normal);
       else if (key == "tightpno") apply_pno_preset(o, PnoPreset::tight);
+      else if (key == "verytightpno") apply_pno_preset(o, PnoPreset::very_tight);
       else input.fail("unknown or incomplete DLPNO setting " + key);
+      // Standalone MP2 retains its input-order preset semantics.
+      if (!o.prepare_cc) pno = doi = mkn = std::nullopt;
       continue;
     }
     if (t.size() != 2) input.fail("expected a DLPNO keyword and value");
     const auto& value = t[1];
-    if (key == "localize" || key == "finegrid") {
+    if (job.local_triples && (key == "mintnos" || key == "triplesmaxweakpairs")) {
+      const int n = parse_integer<int>(input, value, "expected an integer triples setting");
+      if (key == "mintnos") {
+        if (n < 1) input.fail("MinTNOs must be positive");
+        triples.min_tnos = n;
+      } else {
+        if (n < 0 || n > 3) input.fail("TriplesMaxWeakPairs must be between 0 and 3");
+        triples.max_weak_pairs = n;
+      }
+    } else if (key == "localize" || key == "finegrid") {
       if (value != "true" && value != "false") input.fail("expected true or false");
       (key == "localize" ? loc.localize : o.fine_grid) = value == "true";
     } else if (key == "locmet") {
       if (value != "fb") input.fail("only LocMet FB is supported");
     } else if (key == "locmaxiter" || key == "maxiter" ||
-               (o.prepare_cc && key == "ccmaxiter")) {
+               (o.prepare_cc && key == "ccmaxiter") || (iterative && key == "triplesmaxiter")) {
       const int n = parse_integer<int>(input, value, "expected a positive iteration limit");
       if (n < 1) input.fail("expected a positive iteration limit");
-      if (key == "ccmaxiter") cc.max_iterations = n;
+      if (key == "triplesmaxiter") triples.max_iterations = n;
+      else if (key == "ccmaxiter") cc.max_iterations = n;
       else if (key == "locmaxiter") loc.loc_max_iter = n;
       else o.max_iterations = n;
     } else {
@@ -254,21 +286,33 @@ void read_local(Input& input, DlpnoCcsdOptions& cc) {
       std::istringstream field(value);
       if (!(field >> x) || !field.eof() || !std::isfinite(x) || x < 0)
         input.fail("expected a finite nonnegative value for " + key);
-      if (key == "tcutpno") {
-        o.t_cut_pno = x;
-        o.retain_all_pnos = x == 0;
-      } else if (key == "tcutdo") o.t_cut_do = x;
-      else if (o.prepare_cc && key == "tcutpairs") o.t_cut_pairs = x;
-      else if (o.prepare_cc && key == "tcutpairsmp2") o.t_cut_pairs_mp2 = x;
+      if (iterative && key == "tcuttnostrongscale" && x > 0) triples.t_cut_tno_strong_scale = x;
+      else if (iterative && key == "tcuttnoweakscale" && x > 0) triples.t_cut_tno_weak_scale = x;
+      else if (iterative && key == "fcutt") triples.f_cut_t = x;
+      else if (iterative && key == "tcutiter") triples.t_cut_iter = x;
+      else if (iterative && key == "triplesenergytol" && x > 0) triples.energy_convergence = x;
+      else if (iterative && key == "triplesresidualtol" && x > 0) triples.residual_convergence = x;
+      else if (job.local_triples && key == "tcuttno") triples.t_cut_tno = x;
+      else if (job.local_triples && key == "tcuttnopre") triples.t_cut_tno_pre = x;
+      else if (job.local_triples && key == "tcutdotriples") triples.t_cut_do = x;
+      else if (job.local_triples && key == "tcutdotriplespre") triples.t_cut_do_pre = x;
+      else if (job.local_triples && key == "tcuttriplesweak") triples.t_cut_triples_weak = x;
+      else if (job.local_triples && (key == "tcutmkntriples" || key == "tcutmkntriplespre")) {
+        if (!o.integrals.ri) input.fail("TCutMKNTriples requires an RI- method");
+        (key == "tcutmkntriples" ? triples.t_cut_mkn : triples.t_cut_mkn_pre) = x;
+      } else if (key == "tcutpno") pno = x;
+      else if (key == "tcutdo") doi = x;
+      else if (o.prepare_cc && key == "tcutpairs") pairs = x;
+      else if (o.prepare_cc && key == "tcutpairsmp2") coarse = x;
       else if (o.prepare_cc && key == "ccenergytol" && x > 0) cc.energy_convergence = x;
       else if (o.prepare_cc && key == "ccr1tol" && x > 0) cc.r1_convergence = x;
       else if (o.prepare_cc && key == "ccr2tol" && x > 0) cc.r2_convergence = x;
       else if (key == "tcutdoij") o.t_cut_do_ij = x;
-      else if (key == "tcutpre") o.t_cut_pre = x;
+      else if (key == "tcutpre") pre = x;
       else if (key == "tcutdopre") o.t_cut_do_pre = x;
       else if (key == "tcutmkn") {
         if (!o.integrals.ri) input.fail("TCutMKN requires an RI- method");
-        o.t_cut_mkn = x;
+        mkn = x;
       } else if (key == "paonormthresh") loc.pao_norm_thresh = x;
       else if (key == "paooverlapthresh" && x > 0) loc.pao_overlap_thresh = x;
       else if (key == "loctol" && x > 0) loc.loc_tol = x;
@@ -462,18 +506,24 @@ Job read_job(const std::filesystem::path& filename) {
   job.rhf.max_iterations = 125;
   const auto default_scf = job.method == Method::rhf ? "normal" : "verytight";
   set_scf_preset(input, job, preset.empty() ? default_scf : preset);
-  const bool local_cc = job.method == Method::dlpno_ccsd || job.method == Method::ri_dlpno_ccsd;
+  const bool iterative = job.method == Method::dlpno_t || job.method == Method::ri_dlpno_t;
+  job.local_triples = iterative || job.method == Method::dlpno_t0 || job.method == Method::ri_dlpno_t0;
+  const bool local_cc = job.local_triples || job.method == Method::dlpno_ccsd ||
+                        job.method == Method::ri_dlpno_ccsd;
   integrals.ri = job.method == Method::ri_mp2 || job.method == Method::ri_dlpno_mp2 ||
-                 job.method == Method::ri_dlpno_ccsd;
+                 job.method == Method::ri_dlpno_ccsd || job.method == Method::ri_dlpno_t0 ||
+                 job.method == Method::ri_dlpno_t;
   const bool local = local_cc || job.method == Method::dlpno_mp2 || job.method == Method::ri_dlpno_mp2;
-  auto& prep = job.local.mp2;
+  auto& prep = job.local.ccsd.mp2;
   prep.prepare_cc = local_cc;
-  if (local) {
-    prep.t_cut_pairs_mp2 = 1e-6;
-    prep.integrals.ri = integrals.ri;
+  prep.integrals.ri = integrals.ri;
+  if (job.local_triples) {
+    job.local.mode = iterative ? DlpnoTriplesMode::iterative : DlpnoTriplesMode::t0;
+    apply_pno_preset(job.local, PnoPreset::normal);
+  } else if (local) {
     apply_pno_preset(prep, PnoPreset::normal);
     prep.t_cut_do_ij = 1e-5;
-    prep.t_cut_pre = 1e-6;
+    if (!local_cc) prep.t_cut_pre = 1e-6;
   }
   const bool coupled_cluster = local_cc || job.method == Method::ccsd || job.method == Method::ccsd_t;
   job.rhf.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
@@ -513,7 +563,7 @@ Job read_job(const std::filesystem::path& filename) {
       }
       prep.integrals = integrals;
       prep.orbitals.frozen_core = local_cc ? job.ccsd.frozen_core : job.mp2.frozen_core;
-      if (local_cc) job.local.scratch_directory = job.ccsd.scratch_directory;
+      if (local_cc) job.local.ccsd.scratch_directory = job.ccsd.scratch_directory;
       job.input_text = input.take_text();
       return job;
     }
@@ -525,7 +575,7 @@ Job read_job(const std::filesystem::path& filename) {
       if (!local) input.fail("%DLPNO requires a DLPNO method");
       if (seen_local || lowercase(input.line) != marker) input.fail("invalid or duplicate %DLPNO block");
       seen_local = true;
-      read_local(input, job.local);
+      read_local(input, job);
     } else if (marker == "%mp2") {
       if (lowercase(input.line) != "%mp2") input.fail("%mp2 must be on its own line");
       if (seen_mp2) input.fail("duplicate %mp2 block");

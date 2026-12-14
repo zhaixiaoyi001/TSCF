@@ -1,6 +1,7 @@
 // Closed-shell local CCSD driver. MP2 preparation and CC iteration have
 // separate histories, storage lifetimes and convergence tests.
 #include "cc.hpp"
+#include "domains.hpp"
 #include "runtime/execution.hpp"
 
 #include <cassert>
@@ -155,19 +156,26 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
 
 DlpnoCcsdResult run_dlpno_ccsd(const AoIntegrals& ao, const RhfResult& ref,
                               const DlpnoCcsdOptions& options, const ProgressCallback& progress) {
+  return detail::local_ccsd(ao, ref, options, progress, nullptr);
+}
+
+DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
+    const DlpnoCcsdOptions& options, const ProgressCallback& progress,
+    TriplesPreparation* triples) {
   validate_cc(options);
   DlpnoCcsdResult result;
   auto& timing = result.timing;
   auto mp2 = options.mp2;
   mp2.prepare_cc = true;
   const double start = omp_get_wtime();
-  result.mp2 = run_dlpno_mp2(ao, ref, mp2, progress);
+  result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples);
   const double prepared = omp_get_wtime();
   timing.mp2_seconds = prepared - start;
   if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
     const detail::ScopedThreads threads(ao.threads());
     detail::PairGraph graph(result.mp2);
-    detail::LocalStore store(ao, ref, options, graph, result, progress);
+    detail::LocalStore store(ao, ref, options, graph, result, progress,
+                             triples ? triples->bytes() : 0);
     const detail::ScopedThreads team(timing.workers);
     const double built = omp_get_wtime();
     timing.integral_seconds = built - prepared;

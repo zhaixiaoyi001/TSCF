@@ -1,0 +1,61 @@
+# Verifies local triples dispatch, parameter scope and CLI failure behavior.
+set(suite local-triples-cli)
+include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
+file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t0.inp" t0)
+file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t0.inp" ri0)
+file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t.inp" t)
+file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
+job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
+    "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
+    "[(]T0[)] correction = -0[.]0029159" "Total energy = -76[.]24089")
+job(ri0 "${ri0}" 0 "PNO base preset = TightPNO" "TCutPre = 1e-07" "TCutMKNTriplesPre = 0[.]1" "TCutMKNTriples = 0[.]01"
+    "[(]T0[)] correction = -0[.]0029278")
+job(t "${t}" 0 "TriplesMaxIter = 100" "TCutTNOStrongScale = 10" "TCutTNOWeakScale = 100"
+    "FCutT = 0[.]001" "TCutIter = 1e-05" "TriplesEnergyTol = 1e-09" "TriplesResidualTol = 1e-07"
+    "Iteration-space [(]T0[)]" "max RMS" "[(]T[)] correction = -0[.]0030315"
+    "Triples bytes read / written" "Total energy = -76[.]24100")
+job(ri "${ri}" 0 "RI-DLPNO-CCSD[(]T[)]" "[(]T[)] correction = -0[.]0030437")
+string(REPLACE "0 1" "%ccsd\nfull\n%end\n%DLPNO\nTCutTNO 2e-9\nTCutDOTriples 0\nLoosePNO\nTriplesMaxWeakPairs 3\nTriplesMaxIter 120\nTCutIter 0\n%end\n0 1" full "${t}")
+job(full "${full}" 0 "TCutTNO = 2e-09" "Frozen occupied orbitals = 0" "TriplesMaxIter = 120"
+    "TriplesMaxWeakPairs = 3" "TCutDOTriples = 0" "TCutIter = 0")
+
+# Two water molecules 3 angstrom apart distinguish weak edges from pairs
+# removed in the coarse MP2 pass. Check occupied triangles before TNO screening.
+string(REPLACE "cc-pVDZ" "STO-3G" small "${t}")
+string(REPLACE "0 1" "%DLPNO\nNormalPNO\nLEVEL\n%end\n0 1" small "${small}")
+string(REPLACE "0.585891936993 0\n%xyz"
+    "0.585891936993 0\nO 0 0 3\nH 0.756689922073 0.585891936993 3\nH -0.756689922073 0.585891936993 3\n%xyz"
+    dimer "${small}")
+# Runs one preset and checks the common iterative TNO cutoffs as well.
+function(check_preset level pre coarse counts)
+    string(REPLACE "LEVEL" "${level}" input "${dimer}")
+    job("${level}" "${input}" 0 "PNO base preset = ${level}" "TCutPre = ${pre}"
+        "TCutPairsMP2 = ${coarse}" "Iterative TNO cutoffs [(]strong / weak[)] = 1e-08 / 1e-07"
+        "Triples candidates / excluded / screened / strong / weak = ${counts} /")
+endfunction()
+check_preset(LoosePNO 1e-06 1e-06 "84 / 80")
+check_preset(NormalPNO 1e-06 1e-06 "84 / 52")
+check_preset(TightPNO 1e-07 1e-06 "84 / 36")
+check_preset(VeryTightPNO 1e-08 1e-07 "112 / 12")
+
+string(REPLACE "LEVEL" "TCutPairs 2e-6\nTightPNO" linked "${small}")
+job(linked "${linked}" 0 "TCutPairs = 2e-06" "TCutPre = 2e-08" "TCutPairsMP2 = 2e-07")
+string(REPLACE "TightPNO" "TCutPre 0\nTCutTNO 2e-9\nTCutTNOStrongScale 5\nVeryTightPNO\nTCutPairsMP2 0"
+    custom "${ri}")
+job(custom "${custom}" 0 "TCutPre = 0," "TCutPairsMP2 = 0," "TCutMKN = 0[.]0001"
+    "TCutMKNTriples = 0[.]01" "Iterative TNO cutoffs [(]strong / weak[)] = 1e-08 / 2e-07")
+
+# Adds a single directive to a water job and requires a diagnostic.
+function(reject_triples name base directive pattern)
+    string(REPLACE "0 1" "%DLPNO\n${directive}\n%end\n0 1" input "${base}")
+    job("${name}" "${input}" 1 "${pattern}")
+endfunction()
+reject_triples(limit "${t}" "TriplesMaxIter 1" "did not converge after 1")
+reject_triples(weak "${t}" "TriplesMaxWeakPairs 4" "between 0 and 3")
+reject_triples(rank "${t}" "MinTNOs 0" "must be positive")
+reject_triples(tolerance "${t}" "TriplesResidualTol 0" "invalid value")
+reject_triples(scale "${t}" "TCutTNOStrongScale -2" "nonnegative")
+reject_triples(iterative "${t0}" "FCutT 0" "unknown DLPNO")
+reject_triples(mkn "${t}" "TCutMKNTriples 0" "requires an RI-")
+string(REPLACE "(T0)" "" cc "${t0}")
+reject_triples(cc "${cc}" "TCutTNO 0" "unknown DLPNO")

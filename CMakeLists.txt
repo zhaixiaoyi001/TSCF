@@ -158,6 +158,10 @@ add_library(tscf_objects OBJECT
     src/dlpno/cc_integrals.cpp
     src/dlpno/cc_residual.cpp
     src/dlpno/ccsd.cpp
+    src/dlpno/triples.cpp
+    src/dlpno/triples_integrals.cpp
+    src/dlpno/triples_store.cpp
+    src/dlpno/triples_iteration.cpp
     src/integrals/ao2mo.cpp
     src/integrals/correlation_integrals.cpp
     src/integrals/ri_integrals.cpp
@@ -263,6 +267,11 @@ if(BUILD_TESTING)
     target_link_libraries(tscf_dlpno_ccsd_test PRIVATE tscf_objects)
     add_test(NAME dlpno_ccsd COMMAND tscf_dlpno_ccsd_test)
 
+    add_executable(tscf_dlpno_triples_test test/dlpno_triples.cpp)
+    target_include_directories(tscf_dlpno_triples_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_dlpno_triples_test PRIVATE tscf_objects)
+    add_test(NAME dlpno_triples COMMAND tscf_dlpno_triples_test)
+
     add_executable(tscf_ccsd_test test/ccsd.cpp)
     target_include_directories(tscf_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_ccsd_test PRIVATE tscf_objects)
@@ -278,7 +287,10 @@ if(BUILD_TESTING)
     add_test(NAME dlpno_ccsd_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_ccsd_cli.cmake")
-    set_tests_properties(scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
+    add_test(NAME dlpno_triples_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_triples_cli.cmake")
+    set_tests_properties(dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
         ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)

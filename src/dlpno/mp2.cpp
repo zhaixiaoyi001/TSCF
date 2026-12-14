@@ -242,6 +242,12 @@ void prepare_cc_spaces(const std::vector<PnoPair>& pairs, const DlpnoOrbitals& o
 
 DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
                              const DlpnoMp2Options& options, const ProgressCallback& progress) {
+  return detail::local_mp2(ao, ref, options, progress, nullptr);
+}
+
+DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
+    const DlpnoMp2Options& options, const ProgressCallback& progress,
+    TriplesPreparation* triples) {
   validate(options);
   const detail::ScopedThreads threads(ao.threads());
   DlpnoMp2Result result;
@@ -267,14 +273,14 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
   if (base > options.memory_bytes)
     throw std::runtime_error("PNO-MP2 preparation requires at least " + std::to_string(base) +
                              " workspace bytes");
-  const auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals);
+  auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals);
   if (!o.paos.cols()) throw std::runtime_error("Empty PAO space");
   DlpnoTiming timing;
   auto& stats = result.domains;
   std::vector<PnoPair> pairs;
   {
     CorrelationIntegrals provider(ao, options.integrals, progress);
-    const auto data = measure_locality(ao, ref, o, options, timing);
+    auto data = measure_locality(ao, ref, o, options, timing, triples && triples->need_doi);
     auto candidates = prescreen(ao, ref, o, data, options, stats);
     Preparation prep{ao, ref, o, options, progress, provider, timing, stats, base};
     if (options.prepare_cc && options.t_cut_pairs_mp2 > 0) {
@@ -289,11 +295,15 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
       }
     }
     pairs = prep.pass(data, candidates, false);
+    if (triples) {
+      data.occupied_doi.resize(0, 0);
+      triples->locality = std::move(data);
+    }
   }
   for (auto& p : pairs) {
     const double energy = weight(p.i, p.j) * p.before;
     p.weak = options.prepare_cc && p.i != p.j && std::abs(energy) < options.t_cut_pairs;
-    p.fixed = p.weak && options.preset != PnoPreset::tight;
+    p.fixed = p.weak && (options.preset == PnoPreset::loose || options.preset == PnoPreset::normal);
     if (p.weak) ++stats.weak;
     else ++stats.strong;
     record_rank(result.space, p.integrals.rows());
@@ -313,6 +323,11 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
   if (result.converged && options.prepare_cc) {
     const double rebuild = omp_get_wtime();
     prepare_cc_spaces(pairs, o, options, result);
+    if (triples) {
+      triples->orbitals.pao_overlap_thresh = o.pao_overlap_thresh;
+      triples->orbitals.occupied = std::move(o.occupied);
+      triples->orbitals.paos = std::move(o.paos);
+    }
     timing.pno_seconds += omp_get_wtime() - rebuild;
     if (progress) progress(result.space);
   }

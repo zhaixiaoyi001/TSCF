@@ -56,8 +56,8 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
     job.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.mp2_started(job.mp2.integrals.ri, local);
     if (local) {
-      job.local.mp2.memory_bytes = job.mp2.memory_bytes;
-      const auto result = tscf::run_dlpno_mp2(integrals, hf, job.local.mp2, progress);
+      job.local.ccsd.mp2.memory_bytes = job.mp2.memory_bytes;
+      const auto result = tscf::run_dlpno_mp2(integrals, hf, job.local.ccsd.mp2, progress);
       if (!result.converged) {
         errors.error("DLPNO-MP2 did not converge after " + std::to_string(result.iterations) +
                      " iterations");
@@ -70,17 +70,27 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
       mp2 = tscf::run_mp2(integrals, hf, job.mp2, progress);
     }
     report.mp2_result(hf, mp2, job.mp2.frozen_core);
-  } else if (job.local.mp2.prepare_cc) {
-    job.local.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
-    report.local_cc_started(job.local);
-    const auto result = tscf::run_dlpno_ccsd(integrals, hf, job.local, progress);
+  } else if (job.local.ccsd.mp2.prepare_cc) {
+    job.local.ccsd.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
+    report.local_cc_started(job.local, job.local_triples);
+    tscf::DlpnoCcsdTResult local_result;
+    if (job.local_triples)
+      local_result = tscf::run_dlpno_ccsd_t(integrals, hf, job.local, progress);
+    else
+      local_result.ccsd = tscf::run_dlpno_ccsd(integrals, hf, job.local.ccsd, progress);
+    const auto& result = local_result.ccsd;
     if (!result.converged) {
       const bool cc = result.mp2.converged;
       errors.error(std::string(cc ? "DLPNO-CCSD" : "DLPNO-MP2") + " did not converge after " +
                    std::to_string(cc ? result.iterations : result.mp2.iterations) + " iterations");
       return 1;
     }
-    report.local_cc_result(hf, result);
+    if (job.local_triples && !local_result.converged) {
+      errors.error("DLPNO-CCSD(T) did not converge after " +
+                   std::to_string(local_result.iterations) + " iterations");
+      return 1;
+    }
+    report.local_cc_result(hf, local_result, job.local_triples, job.local.mode);
   } else if (job.method == tscf::cli::Method::ccsd) {
     job.ccsd.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.ccsd_started(job.ccsd, false);

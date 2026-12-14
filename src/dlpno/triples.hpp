@@ -1,0 +1,98 @@
+// Shared data for local triples passes. Cubes use row-major a × (b,c)
+// storage. A sorted occupied key fixes the order of the three virtual axes.
+#pragma once
+
+#include "cc.hpp"
+#include "domains.hpp"
+#include "tscf/correlation_integrals.hpp"
+
+#include <array>
+
+namespace tscf::detail {
+
+using TripleKey = std::array<Index, 3>;
+
+struct Triple {
+  TripleKey key;
+  Indices neighbors, fit;
+  Matrix coefficients;  // TNOs in retained RHF virtual coordinates.
+  Vector energies;
+  double occupied_sum = 0, energy = 0;
+  bool weak = false;
+};
+
+struct TripleBlock {
+  Matrix data;
+  std::vector<ScratchBlock> locations;
+};
+
+// Serializes shared volume access. The planning thread reserves all ranges
+// before workers start, and a block has only one writer per pass.
+class TripleStore {
+ public:
+  // Creates a private scratch directory only when disk_bytes is nonzero.
+  TripleStore(const DlpnoCcsdOptions& options, size_t disk_bytes);
+  // Reserves a split disk block or defers RAM allocation to the first write.
+  void reserve(TripleBlock& block, size_t bytes);
+  // Replaces the block contents, consuming a temporary matrix.
+  void put(TripleBlock& block, Matrix data);
+  // Borrows the resident block or loads the specified shape into buffer.
+  const Matrix& get(const TripleBlock& block, Matrix& buffer, Index rows, Index cols);
+  // Adds actual volume and transfer counters to the stage totals.
+  void report(DlpnoTriplesTiming& timing) const;
+
+ private:
+  ScratchLayout layout_;
+  size_t chunk_;
+  std::unique_ptr<ScratchDirectory> directory_;
+  std::unique_ptr<ScratchVolumes> volumes_;
+  std::mutex io_;
+};
+
+// Retained only for the coupled solve. The last two blocks alternate roles.
+struct TripleState {
+  TripleBlock w, v, amplitudes[2];
+};
+
+struct TriplesPlan {
+  int workers;
+  size_t tile, bytes, disk_bytes;
+};
+
+// Returns the packed integral size for a tile of a given triple.
+size_t integral_bytes(size_t rank, size_t neighbors, size_t width);
+
+// Bounds the peak payload using actual TNO ranks. Tries smaller tiles and
+// teams before switching storage. Requires at least one triple.
+TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& options,
+                         const std::vector<Triple>& triples, size_t base, CorrelationIntegrals& fit,
+                         bool coupled);
+
+// Evaluates the closed-shell spin sum over all ordered virtual indices for
+// one sorted occupied triple. V includes the disconnected terms.
+double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v);
+
+// Forms the local connected and full numerators and the T0 energy. When
+// state is supplied, saves both numerators and the starting amplitudes.
+void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
+                  const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
+                  const CorrelationIntegrals& fit, Index tile, TripleStore& store,
+                  std::vector<TripleBlock>& blocks, TripleState* state);
+
+// Marks the leading absolute contributions through 90% as strong. Input
+// must be lexicographic. An all-zero list remains entirely strong.
+void classify_triples(std::vector<Triple>& triples, DlpnoTriplesSpace& space);
+
+// Evaluates one raw Jacobi equation using the matching generation of t and
+// the other blocks in the sorted triple list. Missing neighbors contribute zero.
+Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& triples,
+                       const std::vector<TripleState>& state, TripleStore& store, int current,
+                       const Matrix& t, double cutoff);
+
+// Iterates from generation zero and records diagnostics at the last evaluated
+// amplitudes. Requires nonempty, sorted triples and their matching states.
+void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
+                     TripleStore& store, int workers, const DlpnoCcsdTOptions& options,
+                     DlpnoCcsdTResult& result, const ProgressCallback& progress);
+
+}  // namespace tscf::detail
