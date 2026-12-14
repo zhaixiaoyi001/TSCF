@@ -26,6 +26,8 @@
                     TSCF_CHECK_SECOND_DERIVATIVE(kernel),                                \
                 #kernel " must support @tscf_libint2_shell@ shells through derivative "  \
                         "order @tscf_libint2_derivative_order@")
+static_assert(LIBINT2_MAX_AM_2eri >= @tscf_ri_am@ && LIBINT2_MAX_AM_3eri >= @tscf_ri_am@,
+              "Insufficient zero-order auxiliary angular momentum");
 TSCF_CHECK_KERNEL(overlap);
 TSCF_CHECK_KERNEL(kinetic);
 TSCF_CHECK_KERNEL(elecpot);

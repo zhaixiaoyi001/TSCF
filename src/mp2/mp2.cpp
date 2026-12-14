@@ -5,6 +5,7 @@
 // in virtual batches.
 
 #include "tscf/mp2.hpp"
+#include "tscf/correlation_integrals.hpp"
 
 #include "common/array_size.hpp"
 #include "common/progress_report.hpp"
@@ -12,8 +13,6 @@
 #include "integrals/ao2mo.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "runtime/execution.hpp"
-
-#include <libint2/basis.h>
 
 #include <algorithm>
 #include <chrono>
@@ -68,13 +67,16 @@ struct Mp2Batch {
   std::size_t fixed_bytes;
   std::size_t per_virtual_bytes;
   int energy_workers;
+  int fit_workers;
+  bool cache;
 };
 
 // Returns the largest affordable last-virtual batch and its storage sizes.
 // Uses spare memory for energy workers after choosing the batch width.
 // Requires a nonempty active space and room for at least one virtual column.
 Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, int energy_worker_limit,
-                        const Mp2Options& options) {
+                        const Mp2Options& options, const CorrelationIntegrals& provider,
+                        size_t auxiliary, int threads) {
   using detail::checked_product;
   using detail::checked_sum;
   const size_t n_active = checked_sum(n_occ, n_virt);
@@ -88,46 +90,33 @@ Mp2Batch plan_mp2_batch(size_t n_ao, size_t n_occ, size_t n_virt, int energy_wor
     fixed = checked_sum(fixed, checked_product(2, ov));
   }
   fixed = checked_product(fixed, sizeof(double));
-  const size_t per_virtual = checked_product(
+  size_t per_virtual = checked_product(
       checked_product(n_occ, checked_sum(n_ao_pairs, ov)), sizeof(double));
+  bool cache = false;
+  if (auxiliary) {
+    const auto factor_column = detail::matrix_bytes(auxiliary, n_occ);
+    const auto full = checked_product(2, checked_product(n_virt, factor_column));
+    per_virtual = detail::matrix_bytes(ov, n_occ);
+    const auto minimum = checked_sum(per_virtual,
+        std::min(full, checked_product(3, factor_column)));
+    while (threads > 1 &&
+           checked_sum(checked_sum(fixed, minimum), provider.fit_bytes(threads)) > options.memory_bytes)
+      --threads;
+    fixed = checked_sum(fixed, provider.fit_bytes(threads));
+    cache = checked_sum(checked_sum(fixed, full), per_virtual) <= options.memory_bytes;
+    if (cache) fixed = checked_sum(fixed, full);
+    else per_virtual = checked_sum(per_virtual, checked_product(3, factor_column));
+  }
   if (fixed > options.memory_bytes || per_virtual > options.memory_bytes - fixed)
     throw std::runtime_error("MP2 memory budget is too small for one virtual orbital batch");
   const auto available = options.memory_bytes - fixed;
-  const auto width = std::min(n_virt, available / per_virtual);
+  // Bound RI output tiles even with unlimited memory.
+  const auto limit = auxiliary && n_virt > 1 ? std::min<size_t>(32, (n_virt + 1) / 2) : n_virt;
+  const auto width = std::min(limit, available / per_virtual);
   const auto headroom = available - width * per_virtual;
   const auto workers = std::min<std::size_t>(energy_worker_limit, headroom / sizeof(double));
   if (workers > 1) fixed = checked_sum(fixed, detail::array_bytes<double>(workers));
-  return {width, fixed, per_virtual, static_cast<int>(std::max<std::size_t>(1, workers))};
-}
-
-// Estimates the larger of the ket and bra transform working sets for the
-// selected batch. Only the bra pass holds the final MO integrals.
-std::size_t mp2_workspace_bytes(const AoIntegrals& integrals, std::size_t occupied,
-                                std::size_t virtuals, const Mp2Batch& batch) {
-  using detail::array_bytes;
-  using detail::checked_product;
-  using detail::checked_sum;
-  using detail::matrix_bytes;
-  const auto& basis = integrals.basis();
-  const auto pairs = detail::ao_pair_counts(basis);
-  const std::size_t ao = basis.nbf();
-  const std::size_t threads = integrals.threads();
-  const auto ao_square = matrix_bytes(ao, ao);
-  const auto batch_pairs = checked_product(occupied, batch.width);
-  const auto metadata = checked_sum(array_bytes<detail::AoPair>(pairs.ao_pairs), checked_sum(
-      array_bytes<detail::AoShellPair>(checked_product(2, pairs.shell_pairs)),
-      array_bytes<std::size_t>(basis.size())));
-  const auto half = matrix_bytes(pairs.ao_pairs, batch_pairs);
-  const auto ket_worker = checked_sum(checked_product(pairs.max_shell_pairs, ao_square),
-      checked_sum(matrix_bytes(ao, std::min(occupied, batch.width)),
-                  array_bytes<double>(batch_pairs)));
-  const auto ket = checked_sum(half,
-      checked_product(std::min(threads, pairs.shell_pairs), ket_worker));
-  const auto bra_worker = checked_sum(ao_square,
-      checked_sum(matrix_bytes(ao, std::min(occupied, virtuals)), matrix_bytes(occupied, virtuals)));
-  const auto bra = checked_sum(checked_product(batch.per_virtual_bytes, batch.width),
-      checked_product(std::min(threads, batch_pairs), bra_worker));
-  return checked_sum(checked_sum(batch.fixed_bytes, metadata), std::max(ket, bra));
+  return {width, fixed, per_virtual, static_cast<int>(std::max<std::size_t>(1, workers)), threads, cache};
 }
 
 // Validates the reference, selects active orbitals, and computes batch sums.
@@ -145,6 +134,7 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
       !reference.coefficients.allFinite() || !reference.orbital_energies.allFinite())
     throw std::invalid_argument("MP2 reference does not match the AO basis and electron count");
 
+  CorrelationIntegrals provider(integrals, options.integrals, progress);
   Mp2Result result;
   if (options.frozen_core)
     result.frozen = detail::count_frozen_core_orbitals(integrals);
@@ -170,10 +160,13 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   const auto occupied_pairs = detail::checked_product(n_occ, n_occ);
   const auto energy_worker_limit = static_cast<int>(std::min<std::size_t>(omp_get_max_threads(),
                                                                           occupied_pairs));
-  const auto batch = plan_mp2_batch(n_ao, n_occ, n_virt, energy_worker_limit, options);
+  const auto batch = plan_mp2_batch(n_ao, n_occ, n_virt, energy_worker_limit, options,
+                                     provider, provider.select(), threads);
   const auto batch_width = batch.width;
   if (progress) progress(MemoryEstimate{MemoryStage::mp2, retained,
-      mp2_workspace_bytes(integrals, n_occ, n_virt, batch)});
+      detail::checked_sum(batch.fixed_bytes,
+          options.integrals.ri ? detail::checked_product(batch.width, batch.per_virtual_bytes) :
+          detail::ovov_workspace_bytes(integrals, n_occ, n_virt, batch.width))});
   const Matrix C_occ = reference.coefficients.middleCols(result.frozen, result.occupied);
   const Matrix C_virt = reference.coefficients.rightCols(result.virtuals);
   const Eigen::VectorXd eps = reference.orbital_energies.tail(n_occ + n_virt);
@@ -191,11 +184,20 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   // Samples the clock only when timing will be reported.
   const auto now = [&progress] { return progress ? Clock::now() : Clock::time_point{}; };
 
+  if (progress) progress(CorrelationMode{options.integrals.ri});
+  provider.factor(batch.fit_workers, progress);
+  Matrix factors;
+  if (batch.cache) {
+    const auto start = now();
+    factors = provider.factors(C_occ, C_virt, batch.fit_workers);
+    timing.ao_to_mo_seconds += Seconds(now() - start).count();
+  }
   for (size_t first_b = 0; first_b < n_virt; first_b += batch_width) {
     const size_t width = std::min(batch_width, n_virt - first_b);
     const size_t o_batch = n_occ * width;
     const auto transform_start = now();
-    const auto mo_ints = transform_ovov(integrals, C_occ, C_virt, first_b, width);
+    const auto mo_ints = provider.ovov(C_occ, C_virt, first_b, width, batch.fit_workers,
+                                       batch.cache ? &factors : nullptr);
     const auto energy_start = now();
     timing.ao_to_mo_seconds += Seconds(energy_start - transform_start).count();
     std::fill_n(partial_energy, batch.energy_workers, 0.0);

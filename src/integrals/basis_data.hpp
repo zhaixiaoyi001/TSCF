@@ -16,6 +16,11 @@ using libint2::Atom;
 using libint2::BasisSet;
 using libint2::Shell;
 
+// Loads the registered correlation fitting shells in atom order, checking
+// every selected shell against the configured RI kernel limit.
+BasisSet load_auxiliary(const Molecule& mol, const CorrelationIntegralOptions& options,
+                        const ProgressCallback& progress);
+
 // Owns the potentials and the number of replaced core electrons per atom.
 struct MolecularEcp {
   libecpint::ECPBasis potentials;

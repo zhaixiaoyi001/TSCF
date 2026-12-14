@@ -28,10 +28,10 @@ class Report {
   void molecule(const AoIntegrals& integrals) const;
   // Echoes the original input text as its own report section.
   void input_file(std::string_view text) const;
-  // Writes the RHF section heading and its two convergence thresholds.
-  void rhf_started(const RhfOptions& options) const;
+  // Reports the base preset and effective CLI thresholds after all overrides.
+  void rhf_started(const RhfOptions& options, std::string_view preset) const;
   // Writes and flushes the MP2 section heading.
-  void mp2_started() const;
+  void mp2_started(bool ri, bool local) const;
   // Writes the requested coupled cluster heading and convergence thresholds.
   void ccsd_started(const CcsdOptions& options, bool with_triples) const;
   // Reports the RHF total energy in hartree.

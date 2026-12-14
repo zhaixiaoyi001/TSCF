@@ -28,6 +28,64 @@ namespace {
 
 constexpr unsigned diis_history = 5;
 
+// Rejects invalid controls before allocating the SCF working set.
+void validate_options(const RhfOptions& options) {
+  if (options.max_iterations < 1)
+    throw std::invalid_argument("RHF requires a positive iteration limit");
+  if (!options.criteria) {
+    if (!std::isfinite(options.convergence) || options.convergence <= 0)
+      throw std::invalid_argument("RHF requires a finite positive convergence threshold");
+    return;
+  }
+  const auto& c = *options.criteria;
+  for (double x : {c.tol_e, c.tol_rms_p, c.tol_max_p, c.tol_err, c.tol_g, c.tol_x})
+    if (!(x > 0) || !std::isfinite(x))
+      throw std::invalid_argument("RHF thresholds must be finite and positive");
+}
+
+// Measures the gradient of the current determinant and the proposed DIIS
+// step. Both MO frames are expressed in the retained orthonormal basis X.
+// The initial SAD density has no such frame, so call only from step two.
+void orbital_changes(const Matrix& F, const Matrix& X, const Matrix& current,
+                     const Eigen::MatrixXd& next, Eigen::Index occupied, ScfChanges& changes) {
+  const auto virtuals = current.cols() - occupied;
+  if (!occupied || !virtuals) return;
+  const auto virt = current.rightCols(virtuals);
+  {
+    // For real closed-shell orbital rotations dE/dx_ai = 4 F_ai. Use the
+    // physical Fock operator before DIIS and the orbitals that generated D.
+    const Matrix c_occ = X * current.leftCols(occupied);
+    const Matrix f_occ = X.transpose() * (F * c_occ);
+    const Matrix gradient = virt.transpose() * f_occ;
+    if (!gradient.allFinite()) throw std::runtime_error("Nonfinite RHF orbital gradient");
+    changes.orbital_gradient = 4 * gradient.cwiseAbs().maxCoeff();
+  }
+
+  // The singular values of V_old^T O_new are the sines of the principal
+  // angles. This avoids loss of precision from acos near zero rotation and
+  // ignores sign changes and rotations internal to either orbital space.
+  const Matrix mix = virt.transpose() * next.leftCols(occupied);
+  Matrix gram;
+  if (occupied <= virtuals)
+    gram.noalias() = mix.transpose() * mix;
+  else
+    gram.noalias() = mix * mix.transpose();
+  Eigen::SelfAdjointEigenSolver<Matrix> angles(gram, Eigen::EigenvaluesOnly);
+  if (angles.info() != Eigen::Success || !angles.eigenvalues().allFinite())
+    throw std::runtime_error("Could not determine RHF orbital rotation");
+  const double sin2 = std::clamp(angles.eigenvalues().maxCoeff(), 0.0, 1.0);
+  changes.orbital_rotation = std::asin(std::sqrt(sin2));
+}
+
+// Accepts a step only when every absolute diagnostic passes its own limit.
+bool meets_criteria(const ScfCriteria& c, const ScfChanges& d) {
+  for (double x : {d.energy, d.rms_density, d.max_density, d.diis_error,
+                   d.orbital_gradient, d.orbital_rotation})
+    if (!std::isfinite(x)) throw std::runtime_error("Nonfinite RHF convergence diagnostic");
+  return d.energy < c.tol_e && d.rms_density < c.tol_rms_p && d.max_density < c.tol_max_p &&
+         d.diis_error < c.tol_err && d.orbital_gradient < c.tol_g && d.orbital_rotation < c.tol_x;
+}
+
 // Estimates RHF storage using the full AO dimension as an upper bound on the
 // conditioned rank. The AO matrices and screening data are tracked separately.
 std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& options) {
@@ -46,7 +104,9 @@ std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& 
   const auto shells = integrals.basis().size();
   const auto fock = checked_sum(checked_product(integrals.threads() + 1, square),
                                detail::matrix_bytes(shells, shells));
-  const auto diagonalization = checked_sum(checked_product(5, square), vectors);
+  // The orbital diagnostics also need temporary occupied blocks and a
+  // small Gram eigensolve, bounded by two additional AO matrices.
+  const auto diagonalization = checked_sum(checked_product(options.criteria ? 7 : 5, square), vectors);
   return std::max({conditioning, sad, checked_sum(persistent, std::max(fock, diagonalization))});
 }
 
@@ -56,9 +116,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
                   const ProgressCallback& progress) {
   if (integrals.molecule().multiplicity != 1 || integrals.electron_count() % 2 != 0)
     throw std::invalid_argument("RHF requires a positive even electron count and singlet multiplicity");
-  if (options.max_iterations < 1 || !std::isfinite(options.convergence) ||
-      options.convergence <= 0.0)
-    throw std::invalid_argument("RHF requires positive iteration and convergence limits");
+  validate_options(options);
 
   if (progress) progress(MemoryEstimate{MemoryStage::rhf, integrals.retained_memory_bytes(),
                                         rhf_workspace_bytes(integrals, options)});
@@ -67,7 +125,9 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   const Matrix& H = integrals.core_hamiltonian();
   const double enuc = integrals.nuclear_repulsion();
   constexpr double epsilon = std::numeric_limits<double>::epsilon();
-  const auto [X, Xinv, conditioned_overlap] =
+  // Reuse the unused inverse transform storage for the previous MO frame.
+  // The two matrices have the same dimensions unless overlap directions drop.
+  auto [X, previous_orbitals, conditioned_overlap] =
       detail::conditioning_orthogonalizer(S, 1.0 / epsilon, progress);
   RhfResult result;
   result.occupied = integrals.electron_count() / 2;
@@ -93,6 +153,12 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     const auto start = std::chrono::steady_clock::now();
     const int iter = ++result.iterations;
     const double last_energy = ehf;
+    // Capture the spin-summed ΔP = 2ΔD before a full Fock build resets D_diff.
+    ScfChanges changes;
+    if (options.criteria && iter > 1) {
+      changes.rms_density = 2 * D_diff.norm() / D.rows();
+      changes.max_density = 2 * D_diff.cwiseAbs().maxCoeff();
+    }
     // Near convergence, apply 2J - K to the density change. Periodic full
     // rebuilds limit the accumulation of integral screening errors.
     if (!incremental_started && rms_error < 1e-5) {
@@ -139,7 +205,18 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     Eigen::SelfAdjointEigenSolver<Matrix> solver(X.transpose() * extrapolated * X);
     if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
       throw std::runtime_error("Could not diagonalize the RHF Fock matrix");
-    const bool converged = energy_change <= options.convergence && rms_error <= options.convergence;
+    bool converged;
+    if (options.criteria) {
+      changes.diis_error = 2 * commutator.cwiseAbs().maxCoeff();
+      if (iter > 1) {
+        changes.energy = std::abs(ehf - last_energy);
+        orbital_changes(F, X, previous_orbitals, solver.eigenvectors(), result.occupied, changes);
+      }
+      converged = iter > 1 && meets_criteria(*options.criteria, changes);
+      if (!converged && iter < options.max_iterations) previous_orbitals = solver.eigenvectors();
+    } else {
+      converged = energy_change <= options.convergence && rms_error <= options.convergence;
+    }
     const bool final_iteration = converged || iter == options.max_iterations;
     // Density construction needs only occupied orbitals. Return the complete
     // retained space from the last diagonalization, including at the iteration cap.
@@ -153,7 +230,9 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     result.energy = ehf + enuc;
     if (progress) {
       const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-      progress(ScfIteration{iter, result.energy, energy_change, rms_error, elapsed.count()});
+      ScfIteration step{iter, result.energy, energy_change, rms_error, elapsed.count(), {}};
+      if (options.criteria) step.changes = changes;
+      progress(step);
     }
     if (final_iteration) {
       result.orbital_energies = solver.eigenvalues();

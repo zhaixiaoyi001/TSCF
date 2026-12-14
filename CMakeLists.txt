@@ -149,7 +149,16 @@ add_library(tscf_objects OBJECT
     src/common/linalg.cpp
     src/common/progress_report.cpp
     src/correlation/correlation_space.cpp
+    src/dlpno/orbitals.cpp
+    src/dlpno/options.cpp
+    src/dlpno/domains.cpp
+    src/dlpno/pno.cpp
+    src/dlpno/iterations.cpp
+    src/dlpno/mp2.cpp
     src/integrals/ao2mo.cpp
+    src/integrals/correlation_integrals.cpp
+    src/integrals/fit_metric.cpp
+    src/integrals/grid.cpp
     src/integrals/ao_integrals.cpp
     src/integrals/basis_data.cpp
     src/integrals/ecp.cpp
@@ -166,6 +175,7 @@ target_include_directories(tscf_objects
     PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_compile_features(tscf_objects PUBLIC cxx_std_17)
 target_compile_definitions(tscf_objects PRIVATE
+    TSCF_RI_MAX_AM=${tscf_ri_am}
     MP2_BASIS_DIR="${MP2_BASIS_DIR}"
     TSCF_INSTALL_BASIS_DIR="${CMAKE_INSTALL_FULL_DATADIR}/tscf/basis")
 target_link_libraries(tscf_objects
@@ -218,10 +228,21 @@ if(BUILD_TESTING)
     add_executable(tscf_libint2_test test/libint2.cpp)
     target_compile_features(tscf_libint2_test PRIVATE cxx_std_17)
     target_compile_definitions(tscf_libint2_test PRIVATE
+        TSCF_RI_MAX_AM=${tscf_ri_am}
         TSCF_LIBINT2_MAX_AM=${tscf_libint2_max_am}
         TSCF_LIBINT2_DERIVATIVE_ORDER=${tscf_libint2_derivative_order})
     target_link_libraries(tscf_libint2_test PRIVATE ${LIBINT2_CXX_TARGET})
     add_test(NAME libint2_${tscf_libint2_shell}_derivatives COMMAND tscf_libint2_test)
+
+    add_executable(tscf_ri_test test/ri.cpp)
+    target_include_directories(tscf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_ri_test PRIVATE tscf_objects)
+    add_test(NAME ri_local_mp2 COMMAND tscf_ri_test)
+
+    add_executable(tscf_dlpno_test test/dlpno.cpp)
+    target_include_directories(tscf_dlpno_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_dlpno_test PRIVATE tscf_objects)
+    add_test(NAME dlpno_orbitals COMMAND tscf_dlpno_test)
 
     add_executable(tscf_ccsd_test test/ccsd.cpp)
     target_include_directories(tscf_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -230,7 +251,12 @@ if(BUILD_TESTING)
     add_test(NAME ccsd_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/test/h2o.inp"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test/ccsd_cli.cmake")
-    set_tests_properties(ccsd_core ccsd_cli PROPERTIES
+    add_test(NAME ri_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DRI_LIMIT=${tscf_ri_am}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/ri_cli.cmake")
+    add_test(NAME scf_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/scf_cli.cmake")
+    set_tests_properties(scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
         ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)

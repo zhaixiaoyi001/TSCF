@@ -3,12 +3,26 @@
 
 #include "tscf/integrals.hpp"
 
+#include <optional>
+
 namespace tscf {
 
-// Sets the iteration cap and a shared threshold for both convergence criteria.
+// All six limits must be met. Defaults follow the ORCA NormalSCF thresholds.
+struct ScfCriteria {
+  double tol_e = 1e-6;  // Absolute change in hartree.
+  double tol_rms_p = 1e-6;
+  double tol_max_p = 1e-5;
+  double tol_err = 1e-5;
+  double tol_g = 5e-5;  // Maximum absolute RHF orbital gradient, hartree.
+  double tol_x = 5e-5;  // Largest occupied-space rotation, radians.
+};
+
+// Existing C++ callers can keep the shared relative energy and normalized
+// commutator threshold. Supplying criteria replaces that convergence test.
 struct RhfOptions {
   int max_iterations = 100;
   double convergence = 1e-9;
+  std::optional<ScfCriteria> criteria;
 };
 
 // Owns the last SCF energy, orbitals, and density.

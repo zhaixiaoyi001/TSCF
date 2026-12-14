@@ -1,0 +1,95 @@
+// Builds natural orbitals and semicanonical starting data for one MP2 pair.
+#include "pairs.hpp"
+
+#include <Eigen/Eigenvalues>
+#include <cmath>
+#include <stdexcept>
+
+namespace tscf::detail {
+namespace {
+
+// Forms the signed Jacobi denominators, rejecting closed or inverted gaps.
+Matrix denominators(double sum, const Eigen::VectorXd& e, double threshold) {
+  Matrix d = (sum - e.array()).matrix().replicate(1, e.size());
+  d.rowwise() -= e.transpose();
+  if (!d.allFinite() || d.maxCoeff() >= -threshold)
+    throw std::runtime_error("Unsafe PNO-MP2 denominator");
+  return d;
+}
+
+// Diagonalizes a symmetric pair density or projected virtual Fock block.
+void diagonalize(Eigen::SelfAdjointEigenSolver<Matrix>& solver, const Matrix& a) {
+  if (!a.allFinite()) throw std::runtime_error("Nonfinite PNO matrix");
+  solver.compute(a);
+  if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite() ||
+      !solver.eigenvectors().allFinite())
+    throw std::runtime_error("PNO eigensolve failed");
+}
+
+}  // namespace
+
+double pair_energy(const Matrix& k, const Eigen::Ref<const Matrix>& t) {
+  return (k.array() * (2 * t.array() - t.transpose().array())).sum();
+}
+
+namespace {
+
+// Constructs either the starting MP2 space or the post-iteration CC space
+// from the supplied amplitudes in orthonormal semicanonical coordinates.
+PnoPair truncate_pair(const Matrix& t, Eigen::Index i, Eigen::Index j, const Matrix& k,
+                       const Eigen::VectorXd& energies, double occupied_sum,
+                       const DlpnoMp2Options& options) {
+  PnoPair p;
+  p.i = i;
+  p.j = j;
+  const Matrix b = 2 * t - t.transpose();
+  Eigen::SelfAdjointEigenSolver<Matrix> solver;
+  // Both orientations contribute even for a diagonal occupied pair.
+  diagonalize(solver, b * t.transpose() + b.transpose() * t);
+  p.occupations = solver.eigenvalues().reverse();
+  Eigen::Index rank = energies.size();
+  if (!options.retain_all_pnos) {
+    const auto kept = (p.occupations.array() >= options.t_cut_pno).count();
+    rank = std::min(rank, std::max<Eigen::Index>(options.min_pnos, kept));
+  }
+  const Matrix u = solver.eigenvectors().rightCols(rank).rowwise().reverse();
+  diagonalize(solver, u.transpose() * energies.asDiagonal() * u);
+  p.coefficients = u * solver.eigenvectors();
+  p.denominators = denominators(occupied_sum, solver.eigenvalues(),
+                                options.denominator_threshold);
+  p.integrals = p.coefficients.transpose() * k * p.coefficients;
+  p.initial = p.coefficients.transpose() * t * p.coefficients;
+  p.before = pair_energy(k, t);
+  p.after = pair_energy(p.integrals, p.initial);
+  if (!std::isfinite(p.before) || !std::isfinite(p.after))
+    throw std::runtime_error("Nonfinite PNO pair energy");
+  return p;
+}
+
+}  // namespace
+
+double semicanonical_energy(const Matrix& k, const Eigen::VectorXd& energies,
+                            double occupied_sum, double threshold) {
+  const Matrix t = k.cwiseQuotient(denominators(occupied_sum, energies, threshold));
+  const double energy = pair_energy(k, t);
+  if (!std::isfinite(energy)) throw std::runtime_error("Nonfinite semicanonical energy");
+  return energy;
+}
+
+PnoPair build_pno_pair(Eigen::Index i, Eigen::Index j, const Matrix& k,
+                       const Eigen::VectorXd& energies, double occupied_sum,
+                       const DlpnoMp2Options& options) {
+  const Matrix t = k.cwiseQuotient(denominators(occupied_sum, energies,
+                                                options.denominator_threshold));
+  return truncate_pair(t, i, j, k, energies, occupied_sum, options);
+}
+
+CcPairSpace rebuild_cc(const PnoPair& p, double sum, const DlpnoMp2Options& options) {
+  const Eigen::VectorXd energies = (sum - p.denominators.diagonal().array()) * 0.5;
+  auto q = truncate_pair(p.initial, p.i, p.j, p.integrals, energies, sum, options);
+  return {p.i, p.j, p.weak, p.coefficients * q.coefficients,
+          std::move(q.initial), std::move(q.integrals),
+          (sum - q.denominators.diagonal().array()) * 0.5};
+}
+
+}  // namespace tscf::detail

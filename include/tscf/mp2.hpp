@@ -13,6 +13,7 @@ struct Mp2Options {
   bool frozen_core = true;
   bool compute_density = false;
   std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
+  CorrelationIntegralOptions integrals;
 };
 
 // Identifies an empty orbital space that yields zero correlation energy.

@@ -19,8 +19,14 @@ string(CONCAT resource_summary "Process address-space limit = [0-9]+([.][0-9]+)?
     "${ao_memory}"
     "Number of basis functions = [1-9][0-9]*\nComputing non-negligible shell pairs")
 string(CONCAT rhf_heading "\n=== RHF SCF ===\n"
-    "Relative energy change convergence threshold = 1[.]000000e-09\n"
-    "Normalized commutator convergence threshold = 1[.]000000e-09\n"
+    "SCF base preset = VeryTight\nMaxIter = 125\nConvCheckMode = 0\n"
+    "TolE convergence threshold = 1[.]000000e-09 hartree\n"
+    "TolRMSP convergence threshold = 1[.]000000e-09\n"
+    "TolMaxP convergence threshold = 1[.]000000e-08\n"
+    "TolErr convergence threshold = 1[.]000000e-08\n"
+    "TolG convergence threshold = 2[.]000000e-06 hartree\n"
+    "TolX convergence threshold = 2[.]000000e-06 rad\n"
+    "Required checks = all of TolE, TolRMSP, TolMaxP, TolErr, TolG, TolX\n"
     "${rhf_memory}overlap condition number = ")
 set(rhf_end "\n[*][*] Hartree-Fock energy = [^\n]+\n\n[^\n]")
 string(CONCAT ccsd_limits "CCSD energy change convergence threshold = 1[.]000000e-09 hartree\n"
@@ -151,6 +157,7 @@ run_case(rhf-by-element "${grouped_mb}"
 set(hi [=[! CCSD(T)
 %np 1
 %mem 2GB
+%SCF Convergence VeryTight ConvCheckMode 0 end
 0 1
 %basis
     I cc-pVDZ-PP
@@ -181,6 +188,7 @@ endforeach()
 set(co [=[! MP2
 %np 1
 %mem 2GB
+%SCF Convergence VeryTight ConvCheckMode 0 end
 0 1
 %basis
     C 6-31G*

@@ -276,10 +276,43 @@ void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) 
   near(batched.first, single_batch.first, 1e-12, "timed MP2 energy across batch sizes");
 }
 
+// Checks the gradient by finite differences and the step by the AO overlap
+// angle for HeH+, which has one occupied and one virtual spatial orbital.
+void orbital_diagnostics() {
+  const tscf::AoIntegrals ion({{atom(2, 0, 0, 0), atom(1, 0, 0, .8)}, 1}, {"sto-3g"});
+  tscf::RhfOptions options;
+  options.criteria.emplace();
+  options.max_iterations = 1;
+  const auto first = tscf::run_rhf(ion, options);
+  options.max_iterations = 2;
+  tscf::ScfChanges changes;
+  // The second physical Fock matrix uses the first step's orbitals.
+  const auto second = tscf::run_rhf(ion, options, [&](const tscf::ProgressEvent& event) {
+    if (const auto* step = std::get_if<tscf::ScfIteration>(&event))
+      changes = step->changes.value();
+  });
+  const auto occupied = first.coefficients.col(0);
+  const auto virt = first.coefficients.col(1);
+  // Rotate the occupied orbital by a known angle and rebuild the RHF energy.
+  const auto energy = [&](double x) {
+    const Eigen::VectorXd rotated = std::cos(x) * occupied + std::sin(x) * virt;
+    const Matrix density = rotated * rotated.transpose();
+    const Matrix h_plus_f = 2 * ion.core_hamiltonian() + ion.rhf_fock_contribution(density);
+    return density.cwiseProduct(h_plus_f).sum();
+  };
+  constexpr double step = 1e-5;
+  const double gradient = std::abs(energy(step) - energy(-step)) / (2 * step);
+  const double cosine = std::abs(occupied.dot(ion.overlap() * second.coefficients.col(0)));
+  require(gradient > 1e-4 && cosine < 0.999999, "nontrivial HeH+ orbital step");
+  near(changes.orbital_gradient, gradient, 1e-8, "RHF orbital derivative");
+  near(changes.orbital_rotation, std::acos(cosine), 1e-11, "RHF rotation in radians");
+}
+
 // Compares small molecules with reference energies and
 // exercises iteration limits,
 // empty correlation spaces, and the ECP-adjusted orbital counts.
 void molecular_cases() {
+  orbital_diagnostics();
   const tscf::AoIntegrals hydrogen({{atom(1, 0, 0, 0), atom(1, 0, 0, .74)}}, {"sto-3g"});
   const auto h2_rhf = tscf::run_rhf(hydrogen);
   const auto h2_ccsd = tscf::run_ccsd(hydrogen, h2_rhf);
@@ -341,6 +374,9 @@ void molecular_cases() {
           "one spatial virtual orbital gives zero triples correction");
 
   const tscf::AoIntegrals helium({{atom(2, 0, 0, 0)}}, {"sto-3g"});
+  tscf::RhfOptions no_virtuals;
+  no_virtuals.criteria.emplace();
+  require(tscf::run_rhf(helium, no_virtuals).converged, "no orbital rotation for a full space");
   const auto he_rhf = tscf::run_rhf(helium);
   int empty_estimates = 0;
   // The empty virtual space only reports its retained reference.

@@ -175,6 +175,10 @@ std::size_t AoIntegrals::retained_memory_bytes() const {
   return bytes;
 }
 
+std::array<Matrix, 3> AoIntegrals::position() const {
+  return detail::compute_position(basis(), impl_->shellpairs, threads());
+}
+
 const Matrix& AoIntegrals::overlap() const { return impl_->overlap; }
 const Matrix& AoIntegrals::core_hamiltonian() const { return impl_->hamiltonian; }
 const Matrix& AoIntegrals::schwarz_bounds() const { return impl_->schwarz; }

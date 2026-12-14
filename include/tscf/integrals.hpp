@@ -7,6 +7,7 @@
 
 #include <Eigen/Core>
 
+#include <array>
 #include <iosfwd>
 #include <limits>
 #include <memory>
@@ -19,6 +20,26 @@ namespace tscf {
 
 // Row-major to match Libint's integral buffers.
 using Matrix = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+
+// Nonempty atom entries override element assignments and the global name.
+// Atom indices follow the input geometry, including repeated elements.
+struct AuxiliaryBasisOptions {
+  std::string name;
+  std::vector<ElementBasis> element_bases;
+  std::vector<std::string> atom_bases;
+};
+
+// Controls correlation integrals only. RHF always uses four centers.
+struct CorrelationIntegralOptions {
+  bool ri = false;
+  AuxiliaryBasisOptions auxiliary;
+  double metric_cutoff = 1e-12;
+};
+
+// Resolves and validates registered /C names in atom order. Returns an empty
+// list for conventional integrals and rejects incompatible configuration.
+std::vector<std::string> resolve_auxiliary_basis(const Molecule& molecule,
+                                                 const CorrelationIntegralOptions& options);
 
 // Owns the molecule, basis, and reusable AO integral data for a calculation.
 // Accessor references remain valid while the corresponding data is owned.
@@ -62,6 +83,9 @@ class AoIntegrals {
 
   // Returns the AO overlap matrix.
   const Matrix& overlap() const;
+  // Computes AO position integrals (x, y, z) in bohr about the coordinate
+  // origin, without the electronic charge factor. The caller owns the matrices.
+  std::array<Matrix, 3> position() const;
   // Returns the AO kinetic, nuclear attraction, and ECP contributions
   // as one matrix.
   const Matrix& core_hamiltonian() const;

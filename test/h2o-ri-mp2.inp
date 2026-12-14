@@ -1,0 +1,13 @@
+! RI-MP2 cc-pVDZ cc-pVDZ/C
+%np 1
+%mem 1GB
+%SCF
+    Convergence VeryTight
+    ConvCheckMode 0
+%end
+0 1
+%xyz
+O 0 0 0
+H 0.756689922073 0.585891936993 0
+H -0.756689922073 0.585891936993 0
+%xyz

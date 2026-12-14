@@ -1,0 +1,251 @@
+// Independent water references, numerical quadrature, local spaces and RI.
+#include "tscf/correlation_integrals.hpp"
+#include "tscf/grid.hpp"
+#include "tscf/dlpno.hpp"
+#include "tscf/mp2.hpp"
+#include "dlpno/domains.hpp"
+#include "dlpno/pairs.hpp"
+
+#include <Eigen/Cholesky>
+#include <cmath>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace tscf;
+using Eigen::Index;
+
+// Fails with a short description of the violated invariant.
+void check(bool ok, const char* label) {
+  if (!ok) throw std::runtime_error(label);
+}
+
+// Requires a failed numerical preflight.
+template<class Work>
+void rejects(Work work) {
+  try {
+    work();
+  } catch (const std::exception&) {
+    return;
+  }
+  throw std::runtime_error("Expected rejected RI input");
+}
+
+// Compares integrated AO products with the analytic overlap.
+void grid(const AoIntegrals& ao) {
+  for (bool fine : {false, true}) {
+    Matrix s = Matrix::Zero(ao.overlap().rows(), ao.overlap().cols());
+    visit_grid(ao.molecule(), fine, 1, 512, [&](int, const GridBlock& b) {
+      const Matrix a = evaluate_aos(ao, b.points);
+      s.noalias() += a.transpose() * b.weights.asDiagonal() * a;
+    });
+    const double error = (s - ao.overlap()).cwiseAbs().maxCoeff();
+    std::cout << "Overlap error " << error << '\n';
+    check(error < (fine ? 1e-8 : 1e-6), "grid overlap");
+  }
+}
+
+// Checks rank truncation, indefiniteness, empty rank and nonfinite data.
+void metric_failures() {
+  FitMetric info;
+  Matrix v = Matrix::Identity(2, 2);
+  v(1, 1) = 1e-14;
+  const Matrix w = whiten_metric(v, 1e-12, info);
+  check(info.rank == 1 && (w * v * w.transpose()).isIdentity(), "metric rank");
+  v(1, 1) = -1;
+  rejects([&] { whiten_metric(v, 1e-12, info); });
+  v.setZero();
+  rejects([&] { whiten_metric(v, 1e-12, info); });
+  v(0, 0) = std::numeric_limits<double>::infinity();
+  rejects([&] { whiten_metric(v, 1e-12, info); });
+}
+
+// PySCF parse_gaussian.load of the project files, conventional RHF,
+// int2c2e, aux_e2, direct solve and occupied-major spin-adapted contraction.
+struct Reference {
+  std::string name;
+  size_t functions, shells;
+  double metric_norm, integral_norm, frozen, full;
+};
+
+// Validates the metric, whitened integrals, density and local full limit.
+void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
+  AoIntegrals ao(mol, {ref.name});
+  const auto hf = run_rhf(ao, {100, 1e-11});
+  Mp2Options opts;
+  opts.integrals.ri = true;
+  opts.integrals.auxiliary.name = ref.name + "/C";
+  if (mixed) opts.integrals.auxiliary.atom_bases = {"", "aug-cc-pvdz/C", ""};
+  CorrelationIntegrals ri(ao, opts.integrals);
+  check(ri.select() == ref.functions && ri.shell_count() == ref.shells, "auxiliary dimensions");
+  const Matrix v = ri.metric(1);
+  const auto info = ri.factor(1);
+  check(std::abs(v.norm() - ref.metric_norm) < 1e-8 && info.rank == ref.functions &&
+        info.condition > 1 && ri.factor(1).seconds == 0, "fitting spectrum or reuse");
+  const Matrix occ = hf.coefficients.middleCols(1, 4);
+  const Matrix virt = hf.coefficients.rightCols(hf.coefficients.cols() - 5);
+  const Matrix l = ri.factors(occ, virt, 1);
+  check(std::abs((l.transpose() * l).norm() - ref.integral_norm) < 1e-8, "RI integral norm");
+  opts.compute_density = true;
+  const auto frozen = run_mp2(ao, hf, opts);
+  check(std::abs(frozen.energy - ref.frozen) < 1e-9 &&
+        std::abs(frozen.density.trace() - 8) < 1e-10, "frozen RI energy and density");
+  opts.frozen_core = false;
+  check(std::abs(run_mp2(ao, hf, opts).energy - ref.full) < 1e-9, "full RI energy");
+  DlpnoMp2Options local;
+  local.integrals = opts.integrals;
+  const auto result = run_dlpno_mp2(ao, hf, local);
+  check(result.converged && std::abs(*result.corrected_energy - frozen.energy) < 1e-9,
+        "full-domain RI recovery");
+  if (mixed || ref.name != "cc-pvdz") return;
+
+  // Force recomputation of narrow three-center blocks under a small budget.
+  opts.frozen_core = true;
+  opts.memory_bytes = ri.fit_bytes(1) + 36000;
+  size_t width = 0;
+  const auto tiled = run_mp2(ao, hf, opts, [&](const ProgressEvent& e) {
+    if (auto b = std::get_if<Mp2BatchPlan>(&e)) width = b->width;
+  });
+  check(width && width < 5 && tiled.density.isApprox(frozen.density, 1e-11) &&
+        std::abs(tiled.energy - frozen.energy) < 1e-12, "streamed RI density");
+  opts.memory_bytes = 1;
+  rejects([&] { run_mp2(ao, hf, opts); });
+
+  // O and the second H form a noncontiguous principal submatrix.
+  const Matrix raw = ri.three_center(occ, virt, 1);
+  Matrix sub(70, 70), b(70, raw.cols());
+  for (int i = 0; i < 70; ++i) {
+    const int u = i < 56 ? i : i + 14;
+    b.row(i) = raw.row(u);
+    for (int j = 0; j < 70; ++j) sub(i, j) = v(u, j < 56 ? j : j + 14);
+  }
+  check(ri.select({0, 2}) == 70 && ri.metric(1).isApprox(sub), "metric subblock");
+  ri.factor(1);
+  const auto blocks = ri.pair_blocks(occ, virt, {{0, 3}}, 1, 7);
+  const Matrix direct = b.leftCols(19).transpose() * sub.ldlt().solve(b.rightCols(19));
+  check(blocks.front().isApprox(direct, 1e-10), "local direct solve");
+
+  CorrelationIntegrals exact(ao, {});
+  const auto conventional = transform_ovov(ao, occ, virt);
+  const Eigen::Map<const Matrix> k(conventional.data(), 76, 76);
+  const auto pair = exact.pair_blocks(occ, virt, {{1, 3}, {0, 3}}, 1, 8);
+  check(pair[0].isApprox(k.block(19, 57, 19, 19), 1e-11) &&
+        pair[1].isApprox(k.block(0, 57, 19, 19), 1e-11), "tiled four-center pairs");
+  grid(ao);
+  const auto o = prepare_dlpno_orbitals(ao, hf);
+  apply_pno_preset(local, PnoPreset::normal);
+  DlpnoTiming timing;
+  const auto data = detail::measure_locality(ao, hf, o, local, timing);
+  check(data.populations.rowwise().sum().isOnes(1e-10) && data.pao_doi.minCoeff() > 0 &&
+        data.occupied_doi.isApprox(data.occupied_doi.transpose()), "DOI and atomic populations");
+  const auto domains = detail::select_domains(data, 0.08, 0.05);
+  for (Index i = 0; i < 4; ++i) {
+    const auto& paos = domains.paos[i];
+    for (auto u : paos) {
+      const auto& atom = data.atom_paos[data.pao_atom[u]];
+      check(std::includes(paos.begin(), paos.end(), atom.begin(), atom.end()), "atom expansion");
+    }
+  }
+  check(detail::domain_union({0, 2}, {1, 2}) == detail::Indices{0, 1, 2}, "pair union");
+}
+
+// Exercises both CC screens, fixed and iterative weak pairs, projections,
+// and the replacement of the MP2 truncation correction.
+void cc_spaces(const Molecule& mol) {
+  AoIntegrals ao(mol, {"cc-pvdz"}, 2);
+  const auto hf = run_rhf(ao, {100, 1e-11});
+  DlpnoMp2Options opts;
+  opts.integrals = {true, {"cc-pvdz/C"}};
+  opts.prepare_cc = true;
+  apply_pno_preset(opts, PnoPreset::normal);
+  opts.t_cut_pairs = 1;
+  opts.t_cut_pairs_mp2 = 0;
+  opts.t_cut_pno = 0;
+  const auto all = run_dlpno_mp2(ao, hf, opts);
+  check(all.converged && all.domains.weak == 6 && all.domains.strong == 4, "weak pairs");
+  opts.t_cut_pno = 1e-4;
+  const auto cut = run_dlpno_mp2(ao, hf, opts);
+  check(cut.converged && cut.space.total_rank < all.space.total_rank &&
+        std::abs(*cut.corrected_energy - *all.corrected_energy) < 1e-12, "CC correction");
+  double energy = 0;
+  for (size_t k = 0; k < cut.cc_pairs.size(); ++k) {
+    const auto& p = cut.cc_pairs[k];
+    const auto& source = all.cc_pairs[k];
+    check((p.coefficients.transpose() * p.coefficients).isIdentity(1e-9), "CC orthogonality");
+    check(p.amplitudes.isApprox(detail::project_pair(p.coefficients, source.coefficients,
+                                                    source.amplitudes, false), 1e-8), "CC projection");
+    energy += (p.i == p.j ? 1 : 2) * detail::pair_energy(p.integrals, p.amplitudes);
+  }
+  check(std::abs(energy + cut.pno_correction - *cut.corrected_energy) < 1e-12, "weak count");
+  opts.preset = PnoPreset::tight;
+  const auto tight = run_dlpno_mp2(ao, hf, opts);
+  check(tight.converged && std::abs(*tight.corrected_energy - *cut.corrected_energy) > 1e-7,
+        "iterative weak pairs");
+  opts.t_cut_pairs_mp2 = 1;
+  const auto diag = run_dlpno_mp2(ao, hf, opts);
+  check(diag.converged && diag.domains.eliminated == 6 && diag.domains.strong == 4 &&
+        diag.domains.weak == 0 && diag.cc_pairs.size() == 4 &&
+        std::abs(diag.energy + diag.pno_correction + diag.domains.eliminated_energy -
+                 *diag.corrected_energy) < 1e-12, "coarse elimination");
+}
+
+// Checks local selection and fixed-order reduction with the same RHF input.
+void local_system(const Molecule& mol, bool distant = false) {
+  AoIntegrals ao(mol, {"sto-3g"});
+  const auto ref = run_rhf(ao, {100, 1e-11});
+  for (bool ri : {false, true}) {
+    DlpnoMp2Options opts;
+    if (ri) opts.integrals = {true, {"cc-pvdz/C"}};
+    apply_pno_preset(opts, PnoPreset::normal);
+    opts.t_cut_do_ij = 1e-5;
+    opts.t_cut_pre = 1e-6;
+    double energy = 0;
+    for (int workers : {1, 2, 4}) {
+      AoIntegrals parallel(mol, {"sto-3g"}, workers);
+      bool fitted = false;
+      const auto result = run_dlpno_mp2(parallel, ref, opts, [&](const ProgressEvent& event) {
+        if (std::holds_alternative<FitMetric>(event)) fitted = true;
+      });
+      check(result.converged && fitted == ri, "local convergence and integral independence");
+      if (workers == 1) energy = *result.corrected_energy;
+      check(std::abs(energy - *result.corrected_energy) < 1e-10, "thread reproducibility");
+      const auto& d = result.domains;
+      if (distant)
+        check(d.distant == 16 && d.strong == 20 && d.dipole_energy < 0 && d.max_paos == 7 &&
+              std::abs(energy - result.energy - d.dipole_energy - result.pno_correction) < 1e-12,
+              "distant dimer pairs");
+    }
+  }
+}
+
+}  // namespace
+
+// Runs the fixed stage-one water geometry and additional systems in bohr.
+int main() {
+  const double x = 1.429936713982118, y = 1.1071752995432071;
+  Molecule mol{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
+  metric_failures();
+  grid(AoIntegrals({{{8, 0, 0, 0}}}, {"6-31g*"}));
+  reference(mol, {"cc-pvdz", 84, 30, 142.05585774433717, 0.8359057008004771,
+                  -0.201593839800423, -0.203933000760199});
+  reference(mol, {"aug-cc-pvdz", 118, 40, 451.60887855874034, 0.8601674764487367,
+                  -0.219311599216990, -0.221802995934253});
+  reference(mol, {"def2-svp", 76, 28, 186.14996606403594, 0.833436130329873,
+                  -0.200998933687058, -0.203459944853767});
+  reference(mol, {"cc-pvdz", 93, 33, 244.08925929795248, 0.8359181339313716,
+                  -0.20159638643203015, -0.20393553749884402}, true);
+  cc_spaces(mol);
+  local_system({{{1, 0, 0, 0}, {1, 0, 0, 1.4}}});
+  const double a = 1.19;
+  local_system({{{6, 0, 0, 0}, {1, a, a, a}, {1, a, -a, -a}, {1, -a, a, -a}, {1, -a, -a, a}}});
+  local_system({{{6, 0, 0, -1.455}, {6, 0, 0, 1.455}, {1, 1.94, 0, -2.14},
+                 {1, -0.97, 1.68, -2.14}, {1, -0.97, -1.68, -2.14}, {1, -1.94, 0, 2.14},
+                 {1, 0.97, 1.68, 2.14}, {1, 0.97, -1.68, 2.14}}});
+  local_system(mol);
+  const auto monomer = mol.atoms;
+  for (auto atom : monomer) {
+    atom.z += 38;
+    mol.atoms.push_back(atom);
+  }
+  local_system(mol, true);
+}

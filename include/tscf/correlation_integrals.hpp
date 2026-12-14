@@ -1,0 +1,57 @@
+// Domain-aware correlation integrals. Conventional jobs retain no fitting
+// data. RI jobs own the auxiliary shells and one active metric factorization.
+#pragma once
+
+#include "tscf/integrals.hpp"
+
+namespace tscf {
+
+// Returns the rectangular inverse square root in retained eigenvector rows.
+// Rejects nonfinite, asymmetric, indefinite and numerically empty metrics.
+Matrix whiten_metric(const Matrix& metric, double relative_cutoff, FitMetric& info);
+
+class CorrelationIntegrals {
+ public:
+  // Borrows AO data for this object's lifetime. Reports resolved atom
+  // assignments synchronously. Throws for invalid or unavailable bases.
+  CorrelationIntegrals(const AoIntegrals& ao, const CorrelationIntegralOptions& options,
+                       const ProgressCallback& progress = {});
+  // Releases all fitting data.
+  ~CorrelationIntegrals();
+
+  // Selects distinct zero-based fitting atoms in increasing order, or all
+  // atoms for an empty list. Returns the domain dimension (zero if non-RI).
+  std::size_t select(const std::vector<Eigen::Index>& atoms = {});
+  // Returns the number of selected fitting shells, or zero without RI.
+  std::size_t shell_count() const;
+  // Computes the selected two-center Coulomb block in shell order.
+  Matrix metric(int workers) const;
+  // Computes raw three-center integrals with occupied-major (i,a) columns.
+  Matrix three_center(const Matrix& occupied, const Matrix& virtuals, int workers) const;
+  // Factors the selected metric on demand. Reuses it until the domain changes.
+  FitMetric factor(int workers, const ProgressCallback& progress = {});
+  // Returns whitened three-center factors after factor(), in three_center order.
+  Matrix factors(const Matrix& occupied, const Matrix& virtuals, int workers) const;
+  // Returns the same layout as transform_ovov. RI uses at most width virtuals
+  // per factor block, or reuses caller-owned full factors if supplied.
+  std::vector<double> ovov(const Matrix& occupied, const Matrix& virtuals,
+                           Eigen::Index first, Eigen::Index width, int workers,
+                           const Matrix* cached = nullptr) const;
+  // Returns only requested (ia|jb) blocks in a shared virtual domain.
+  // Pairs index occupied columns and use zero-based indices. An RI domain
+  // must already be factored. Workers share one ket transform per distinct j.
+  // A positive tile width bounds temporary storage along the virtual axis.
+  using Pair = std::pair<Eigen::Index, Eigen::Index>;
+  std::vector<Matrix> pair_blocks(const Matrix& occupied, const Matrix& virtuals,
+                                  const std::vector<Pair>& pairs, int workers,
+                                  Eigen::Index tile_width = 0) const;
+  // Estimates metric and per-worker transformation payload, excluding MO factors.
+  std::size_t fit_bytes(int workers) const;
+
+ private:
+  struct Fit;
+  const AoIntegrals& ao_;
+  std::unique_ptr<Fit> fit_;
+};
+
+}  // namespace tscf

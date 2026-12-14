@@ -13,6 +13,7 @@ std::string_view memory_stage_name(MemoryStage stage) {
   switch (stage) {
     case MemoryStage::ao_integrals: return "AO integrals";
     case MemoryStage::rhf: return "RHF";
+    case MemoryStage::dlpno_mp2: return "PNO-MP2";
     case MemoryStage::mp2: return "MP2";
     case MemoryStage::ccsd: return "CCSD";
     case MemoryStage::triples: return "(T)";
@@ -70,15 +71,14 @@ struct FormatProgress {
     output << '\n';
   }
 
-  // Reports SAD and incremental Fock milestones and opens the SCF table.
+  // Reports SAD and incremental Fock milestones.
   void operator()(ScfStage stage) const {
     switch (stage) {
       case ScfStage::sad_started:
         output << "Forming SAD initial guess\n";
         break;
       case ScfStage::sad_completed:
-        output << "SAD initial guess complete\n\n"
-               << "Iter         E(HF)                 D(E)/E         RMS([F,D])/nn       Time(s)\n";
+        output << "SAD initial guess complete\n\n";
         break;
       case ScfStage::incremental_fock_started:
         output << "== started incremental fock build\n";
@@ -104,11 +104,33 @@ struct FormatProgress {
   void operator()(const ScfIteration& event) const {
     const auto flags = output.flags();
     const auto digits = output.precision();
+    if (event.iteration == 1) {
+      if (event.changes)
+        output << "Iter         E(HF)             |Delta E|   RMS(Delta P)   Max(Delta P)"
+                  "     DIIS error      Max|Grad|   Max rot(rad)    Time(s)\n";
+      else
+        output << "Iter         E(HF)                 D(E)/E         RMS([F,D])/nn       Time(s)\n";
+    }
     output << std::setw(4) << event.iteration << std::fixed << std::setprecision(12)
-           << std::setw(22) << event.energy << std::scientific
-           << std::setw(22) << event.relative_energy_change
-           << std::setw(22) << event.normalized_commutator
-           << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds << '\n';
+           << std::setw(22) << event.energy << std::scientific;
+    if (event.changes) {
+      const auto& d = *event.changes;
+      output << std::setprecision(6);
+      for (double x : {d.energy, d.rms_density, d.max_density}) {
+        output << std::setw(15);
+        if (event.iteration == 1) output << "-";
+        else output << x;
+      }
+      output << std::setw(15) << d.diis_error;
+      if (event.iteration == 1)
+        output << std::setw(15) << "-" << std::setw(15) << "-";
+      else
+        output << std::setw(15) << d.orbital_gradient << std::setw(15) << d.orbital_rotation;
+    } else {
+      output << std::setw(22) << event.relative_energy_change
+             << std::setw(22) << event.normalized_commutator;
+    }
+    output << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds << '\n';
     output.flags(flags);
     output.precision(digits);
   }
@@ -165,6 +187,54 @@ struct FormatProgress {
   // Reports elapsed time for the triples correction.
   void operator()(const CcsdTriplesCompleted& event) const {
     output << "CCSD(T) triples correction completed in " << event.elapsed_seconds << " s\n";
+  }
+
+  // Identifies the correlation integral provider independently of RHF.
+  void operator()(const CorrelationMode& e) const {
+    output << "Correlation integrals = " << (e.ri ? "RI" : "four-center") << '\n';
+  }
+
+  // Shows the resolved basis for each individual atom.
+  void operator()(const AuxiliaryAssignment& e) const {
+    output << "Auxiliary atom " << e.atom << " " << e.element << " " << e.name
+           << " (" << e.functions << " functions)\n";
+  }
+
+  // Reports the retained spectrum of one fitting domain.
+  void operator()(const FitMetric& e) const {
+    output << "RI metric dimension " << e.dimension << ", rank " << e.rank
+           << ", dropped " << e.dimension - e.rank << ", condition " << e.condition
+           << ", fitting " << e.seconds << " s\n";
+  }
+
+  // Reports disjoint pair counts and additive energy terms in hartree.
+  void operator()(const LocalDomains& e) const {
+    output << e.domains << " domains, max PAOs " << e.max_paos
+           << ", max fitting atoms " << e.max_fit_atoms << '\n'
+           << "Pairs distant / eliminated / weak / strong = " << e.distant << " / "
+           << e.eliminated << " / " << e.weak << " / " << e.strong << '\n'
+           << "Dipole energy = " << e.dipole_energy << ", eliminated energy = "
+           << e.eliminated_energy << ", PNO correction = " << e.pno_correction << '\n';
+  }
+
+  // Summarizes the retained pair spaces.
+  void operator()(const DlpnoSpace& e) const {
+    output << e.pairs << " pairs, PNO ranks " << e.min_rank << " to " << e.max_rank << '\n';
+  }
+
+  // Reports the uncorrected energy and Jacobi update norm.
+  void operator()(const DlpnoIteration& e) const {
+    output << "PNO-MP2 " << e.iteration << "  " << e.energy << "  " << e.energy_change
+           << "  " << e.update_norm << '\n';
+  }
+
+  // Reports elapsed wall times in seconds.
+  void operator()(const DlpnoTiming& e) const {
+    output << "Grid " << e.grid_seconds << " s, fitting " << e.fitting_seconds
+           << " s, grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
+           << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';
+    output << "PNO-MP2 transform " << e.transform_seconds << " s, PNO construction "
+           << e.pno_seconds << " s, iterations " << e.iteration_seconds << " s\n";
   }
 
   // Reports MP2 stage times and the method total.

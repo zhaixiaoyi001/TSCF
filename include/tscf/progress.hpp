@@ -5,11 +5,12 @@
 #include <functional>
 #include <optional>
 #include <variant>
+#include <string>
 
 namespace tscf {
 
 // Identifies a calculation module or export that reports its estimated peak.
-enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden };
+enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2 };
 
 // Estimated peak storage in bytes, split into retained inputs and this stage's
 // working set. The sum excludes process overhead and disk scratch files.
@@ -54,12 +55,22 @@ struct FockPrecision {
 
 struct FockIntegralCount { std::size_t integrals; };
 
+// Absolute changes between Fock inputs, the current DIIS residual and
+// orbital gradient, and the proposed occupied-space rotation. Only the
+// DIIS residual is defined for the initial SAD build.
+struct ScfChanges {
+  double energy = 0, rms_density = 0, max_density = 0, diis_error = 0;
+  double orbital_gradient = 0;  // max |4 F_ai| in hartree.
+  double orbital_rotation = 0;  // Largest principal angle in radians.
+};
+
 struct ScfIteration {
   int iteration;
   double energy;  // Includes nuclear repulsion, in hartree.
   double relative_energy_change;
   double normalized_commutator;  // Frobenius norm divided by AO matrix size.
   double elapsed_seconds;
+  std::optional<ScfChanges> changes;  // Present for separate SCF criteria.
 };
 
 struct Mp2BatchPlan {
@@ -113,13 +124,50 @@ struct CcsdTiming {
   double elapsed_seconds;
 };
 
+struct CorrelationMode { bool ri; };
+struct AuxiliaryAssignment {
+  std::size_t atom;  // One-based for reporting.
+  std::string element, name;
+  std::size_t functions;
+};
+struct FitMetric {
+  std::size_t dimension, rank;
+  double condition, seconds;
+};
+struct LocalDomains {
+  std::size_t domains = 0, max_paos = 0, max_fit_atoms = 0;
+  std::size_t distant = 0, eliminated = 0, weak = 0, strong = 0;
+  double dipole_energy = 0, eliminated_energy = 0, pno_correction = 0;
+};
+
+// Unique occupied pairs and retained PNO dimensions.
+struct DlpnoSpace {
+  std::size_t pairs, min_rank, max_rank, total_rank;
+};
+
+struct DlpnoIteration {
+  int iteration;
+  double energy, energy_change, update_norm, elapsed_seconds;
+};
+
+// Wall times and estimated workspace peaks. Projection is a subset of
+// iteration time, measured as the sum of per-sweep maximum worker times.
+struct DlpnoTiming {
+  double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
+  double iteration_seconds = 0, grid_seconds = 0, fitting_seconds = 0;
+  std::size_t grid_bytes = 0;
+  std::size_t transform_bytes = 0, pno_bytes = 0, projection_bytes = 0, iteration_bytes = 0;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfStage, SadAtomicNonconvergence,
                                    FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
                                    CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
-                                   CcsdIterationsTiming, CcsdTiming, MemoryEstimate>;
+                                   CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
+                                   DlpnoSpace, DlpnoIteration, DlpnoTiming,
+                                   CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;
 
 // Solvers deliver each event synchronously on the calling thread. The event
 // reference is valid for the call. An empty callback disables reporting.

@@ -30,6 +30,9 @@ std::tuple<shellpair_list_t, shellpair_data_t> compute_shellpairs(
     const BasisSet& basis, int threads, const ProgressCallback& progress = {});
 // Returns the AO overlap matrix using the prepared shell partners.
 Matrix compute_overlap(const BasisSet& basis, const shellpair_list_t& pairs, int threads);
+// Returns the Cartesian first moments for the prepared shell partners.
+std::array<Matrix, 3> compute_position(const BasisSet& basis, const shellpair_list_t& pairs,
+                                       int threads);
 // Returns the AO kinetic-energy matrix using the prepared shell partners.
 Matrix compute_kinetic(const BasisSet& basis, const shellpair_list_t& pairs, int threads);
 // Returns the AO attraction matrix for the specified point charges.

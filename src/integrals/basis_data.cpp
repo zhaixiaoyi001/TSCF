@@ -139,7 +139,7 @@ Shell make_orbital_shell(libint2::svector<double> exponents, int l, bool pure,
 // Reads one element's orbital shells through the terminating **** separator.
 // Splits combined SP records into two shells with shared exponents.
 void read_shells(Gaussian94Input& input, const std::string& basis,
-                 std::vector<Shell>& shells) {
+                 std::vector<Shell>& shells, bool fitting) {
   const bool cartesian = basis == "lanl2dz" || basis == "lanl2tz";
   const bool cartesian_d = basis == "6-31g" || basis == "6-31g-star";
   while (input.line != "****") {
@@ -186,8 +186,15 @@ void read_shells(Gaussian94Input& input, const std::string& basis,
                                          std::move(p_coefficients)));
     } else {
       const bool pure = l > 1 && !cartesian && !(l == 2 && cartesian_d);
-      shells.push_back(make_orbital_shell(std::move(exponents), l, pure,
-                                         std::move(coefficients)));
+      // A unit contraction convention makes the relative Coulomb cutoff and
+      // condition number comparable across fitting sets, including def2.
+      if (fitting)
+        shells.emplace_back(std::move(exponents),
+            libint2::svector<Shell::Contraction>{{l, pure, std::move(coefficients)}},
+            std::array<double, 3>{});
+      else
+        shells.push_back(make_orbital_shell(std::move(exponents), l, pure,
+                                           std::move(coefficients)));
     }
     input.require_next("orbital shell or **** separator");
   }
@@ -245,7 +252,8 @@ ElementEcp read_ecp(Gaussian94Input& input, int z, const std::string& symbol) {
 // Reads the orbital blocks and optional trailing ECP blocks keyed
 // by atomic number.
 std::pair<ElementShells, ElementEcps> read_basis_file(const std::string& path,
-                                                     const std::string& name) {
+                                                     const std::string& name,
+                                                     bool fitting = false) {
   Gaussian94Input input(path);
   ElementShells shells(libint2::chemistry::get_element_info().size() + 1);
   ElementEcps ecps;
@@ -265,7 +273,7 @@ std::pair<ElementShells, ElementEcps> read_basis_file(const std::string& path,
       ecps.emplace(z, read_ecp(input, z, symbol));
     } else {
       if (!shells[z].empty()) input.fail("duplicate orbital basis block for " + symbol);
-      read_shells(input, name, shells[z]);
+      read_shells(input, name, shells[z], fitting);
     }
   }
   return {std::move(shells), std::move(ecps)};
@@ -377,3 +385,93 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
 }
 
 }  // namespace tscf::detail
+
+namespace tscf {
+namespace {
+
+// Only registered names can select files under aux/. Return the canonical
+// input spelling so mixed case does not duplicate file reads.
+std::string auxiliary_name(const std::string& input) {
+  static const std::string names[] = {
+      "cc-pVDZ/C", "cc-pVTZ/C", "cc-pVQZ/C", "cc-pV5Z/C", "cc-pV6Z/C",
+      "aug-cc-pVDZ/C", "aug-cc-pVTZ/C", "aug-cc-pVQZ/C", "aug-cc-pV5Z/C", "aug-cc-pV6Z/C",
+      "def2-SVP/C", "def2-SVPD/C", "def2-TZVP/C", "def2-TZVPD/C", "def2-TZVPP/C",
+      "def2-TZVPPD/C", "def2-QZVP/C", "def2-QZVPP/C", "def2-QZVPPD/C"};
+  const auto key = detail::lowercase(input);
+  for (const auto& name : names)
+    if (detail::lowercase(name) == key) return name;
+  throw std::invalid_argument("Unknown /C auxiliary basis '" + input + "'");
+}
+
+}  // namespace
+
+std::vector<std::string> resolve_auxiliary_basis(const Molecule& molecule,
+                                                 const CorrelationIntegralOptions& options) {
+  const auto& a = options.auxiliary;
+  if (!options.ri) {
+    if (!a.name.empty() || !a.element_bases.empty() || !a.atom_bases.empty() ||
+        options.metric_cutoff != 1e-12)
+      throw std::invalid_argument("Auxiliary basis and fitting options require an RI- method");
+    return {};
+  }
+  if (!(options.metric_cutoff > 0 && options.metric_cutoff < 1))
+    throw std::invalid_argument("RI metric cutoff must be between zero and one");
+  const auto n = molecule.atoms.size();
+  if (!a.atom_bases.empty() && a.atom_bases.size() != n)
+    throw std::invalid_argument("Expected one auxiliary basis slot per atom");
+  std::map<int, std::string> elements;
+  for (const auto& e : a.element_bases) {
+    const int z = atomic_number(e.element);
+    if (!z || !elements.emplace(z, auxiliary_name(e.name)).second)
+      throw std::invalid_argument("Unknown or duplicate auxiliary element " + e.element);
+  }
+  std::vector<std::string> names(n, a.name.empty() ? "" : auxiliary_name(a.name));
+  for (size_t i = 0; i < n; ++i) {
+    const int z = molecule.atoms[i].atomic_number;
+    if (elements.count(z)) names[i] = elements.at(z);
+    if (!a.atom_bases.empty() && !a.atom_bases[i].empty())
+      names[i] = auxiliary_name(a.atom_bases[i]);
+    if (names[i].empty())
+      throw std::invalid_argument("Missing /C auxiliary basis for atom " + std::to_string(i + 1));
+  }
+  return names;
+}
+
+namespace detail {
+
+BasisSet load_auxiliary(const Molecule& mol, const CorrelationIntegralOptions& options,
+                        const ProgressCallback& progress) {
+  const auto names = resolve_auxiliary_basis(mol, options);
+  std::map<std::string, ElementShells> cache;
+  std::vector<Shell> shells;
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto& atom = mol.atoms[i];
+    const auto& element = libint2::chemistry::get_element_info().at(atom.atomic_number - 1).symbol;
+    const auto& name = names[i];
+    if (!cache.count(name)) {
+      const auto stem = lowercase(name.substr(0, name.size() - 2)) + "-ri";
+      cache[name] = read_basis_file((basis_directory() / "aux" / (stem + ".g94")).string(),
+                                    stem, true).first;
+    }
+    const auto& source = cache.at(name).at(atom.atomic_number);
+    const auto label = "atom " + std::to_string(i + 1) + " " + element + " " + name;
+    if (source.empty()) throw std::runtime_error("Missing auxiliary shells for " + label);
+    int required = 0;
+    size_t functions = 0;
+    for (auto shell : source) {
+      required = std::max(required, shell.contr.front().l);
+      functions += shell.size();
+      shell.move({atom.x, atom.y, atom.z});
+      shells.push_back(std::move(shell));
+    }
+    if (required > TSCF_RI_MAX_AM)
+      throw std::runtime_error("RI " + label + " requires l=" + std::to_string(required) +
+          ", build limit " + std::to_string(TSCF_RI_MAX_AM) +
+          ". Reconfigure with -DTSCF_LIBINT2_RI_MAX_AM=" + std::to_string(required));
+    if (progress) progress(AuxiliaryAssignment{i + 1, element, name, functions});
+  }
+  return BasisSet(std::move(shells));
+}
+
+}  // namespace detail
+}  // namespace tscf

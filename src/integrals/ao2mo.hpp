@@ -13,6 +13,11 @@ class Engine;
 
 namespace tscf::detail {
 
+// Estimates the larger of ket and bra transform storage, including the
+// output batch but excluding the input coefficients and integral engines.
+std::size_t ovov_workspace_bytes(const AoIntegrals& integrals, std::size_t occupied,
+                                 std::size_t virtuals, std::size_t width, int workers = 0);
+
 // A pair of basis function indices.
 struct AoPair {
   std::size_t first;
@@ -50,6 +55,10 @@ class AoPairSource {
   const auto& shell_pairs() const { return shell_pairs_; }
   // Returns the unique bra AO pairs, grouped by shell pair.
   const auto& ao_pairs() const { return ao_pairs_; }
+  // Returns the packed lower AO triangle by occupied-major ket columns.
+  // Evaluates screened shell quartets once per virtual batch.
+  Matrix half_transform(const Matrix& occupied, const Eigen::Ref<const Matrix>& virtuals,
+                        int workers) const;
   // Creates a Coulomb engine for one worker's shell-quartet evaluations.
   libint2::Engine make_engine() const;
   // Builds the ket matrices for `bra` with a worker-local engine. Returns

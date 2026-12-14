@@ -20,8 +20,9 @@ template <typename... Shells>
 bool check_block(const char* label, libint2::Operator oper, libint2::BraKet braket,
                  int order, const Shells&... shells) {
   using libint2::Operator;
-  libint2::Engine engine(oper, 1, angular_momentum, order);
-  engine.set(braket);
+  const int limit = !order && (braket == libint2::BraKet::xs_xs || braket == libint2::BraKet::xs_xx)
+                        ? TSCF_RI_MAX_AM : angular_momentum;
+  libint2::Engine engine(oper, 1, limit, order, 1e-16, {}, braket);
   if (oper == Operator::nuclear) {
     using Charges = libint2::operator_traits<Operator::nuclear>::oper_params_type;
     engine.set_params(Charges{{1.0, {0.1, 0.3, -0.2}}});
@@ -59,12 +60,14 @@ int main() try {
   const Shell c{{0.6}, {{angular_momentum, true, {1.0}}}, {0.2, -0.2, 0.3}};
   const Shell d{{0.5}, {{angular_momentum, true, {1.0}}}, {-0.1, 0.3, 0.1}};
   libint2::initialize();
+  const Shell fit{{0.8}, {{TSCF_RI_MAX_AM, true, {1.0}}}, {0.0, 0.0, 0.0}};
+  const Shell fit2{{0.7}, {{TSCF_RI_MAX_AM, true, {1.0}}}, {0.3, 0.1, 0.2}};
   for (int order = 0; order <= max_derivative_order; ++order) {
     if (!check_block("overlap", Operator::overlap, BraKet::x_x, order, a, b) ||
         !check_block("kinetic", Operator::kinetic, BraKet::x_x, order, a, b) ||
         !check_block("nuclear", Operator::nuclear, BraKet::x_x, order, a, b) ||
-        !check_block("two-center Coulomb", Operator::coulomb, BraKet::xs_xs, order, a, b) ||
-        !check_block("three-center Coulomb", Operator::coulomb, BraKet::xs_xx, order, a, b, c) ||
+        !check_block("two-center Coulomb", Operator::coulomb, BraKet::xs_xs, order, order ? a : fit, order ? b : fit2) ||
+        !check_block("three-center Coulomb", Operator::coulomb, BraKet::xs_xx, order, order ? a : fit, b, c) ||
         !check_block("four-center Coulomb", Operator::coulomb, BraKet::xx_xx, order, a, b, c, d)) {
       return 1;
     }

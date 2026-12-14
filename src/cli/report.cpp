@@ -43,7 +43,11 @@ void Report::usage(std::string_view program) const {
           << "Then give %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
-          << "Methods: HF (RHF), MP2, CCSD, CCSD(T).\n"
+          << "Methods: HF (RHF), MP2, RI-MP2, DLPNO-MP2, RI-DLPNO-MP2, CCSD, CCSD(T).\n"
+          << "RI methods require a /C basis on ! or NewAuxCGTO assignments.\n"
+          << "Use %SCF Convergence Tight MaxIter 125 %end to override NormalSCF.\n"
+          << "SCF requires TolE, TolRMSP, TolMaxP, TolErr, TolG and TolX (ConvCheckMode 0).\n"
+          << "Local methods accept %DLPNO with LoosePNO, NormalPNO or TightPNO.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
           << "In %basis, write one comma-separated element list and one basis name\n"
           << "per line. Every element in the geometry requires an assignment.\n"
@@ -83,15 +87,23 @@ void Report::input_file(std::string_view text) const {
   output_ << '\n';
 }
 
-void Report::rhf_started(const RhfOptions& options) const {
-  output_ << "=== RHF SCF ===\n";
-  write_threshold(output_, "Relative energy change", options.convergence);
-  write_threshold(output_, "Normalized commutator", options.convergence);
+void Report::rhf_started(const RhfOptions& options, std::string_view preset) const {
+  const auto& c = options.criteria.value();
+  output_ << "=== RHF SCF ===\n"
+          << "SCF base preset = " << preset << "\nMaxIter = " << options.max_iterations
+          << "\nConvCheckMode = 0\n";
+  write_threshold(output_, "TolE", c.tol_e, " hartree");
+  write_threshold(output_, "TolRMSP", c.tol_rms_p);
+  write_threshold(output_, "TolMaxP", c.tol_max_p);
+  write_threshold(output_, "TolErr", c.tol_err);
+  write_threshold(output_, "TolG", c.tol_g, " hartree");
+  write_threshold(output_, "TolX", c.tol_x, " rad");
+  output_ << "Required checks = all of TolE, TolRMSP, TolMaxP, TolErr, TolG, TolX\n";
   output_ << std::flush;
 }
 
-void Report::mp2_started() const {
-  output_ << "=== MP2 ===\n" << std::flush;
+void Report::mp2_started(bool ri, bool local) const {
+  output_ << "=== " << (ri ? "RI-" : "") << (local ? "DLPNO-" : "") << "MP2 ===\n" << std::flush;
 }
 
 void Report::ccsd_started(const CcsdOptions& options, bool with_triples) const {

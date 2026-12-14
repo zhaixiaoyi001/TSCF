@@ -4,6 +4,7 @@
 #include "input_file.hpp"
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
+#include "tscf/dlpno.hpp"
 
 #include <filesystem>
 #include <string>
@@ -17,7 +18,10 @@ struct Job {
   BasisOptions basis;
   int threads;
   std::size_t memory_limit;
+  RhfOptions rhf;
+  std::string scf_preset;
   Mp2Options mp2;
+  DlpnoMp2Options local;
   CcsdOptions ccsd;
   std::string input_text;
 };

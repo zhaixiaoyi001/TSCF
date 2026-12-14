@@ -15,7 +15,7 @@
 
 namespace tscf::cli {
 
-enum class Method { rhf, mp2, ccsd, ccsd_t };
+enum class Method { rhf, mp2, ri_mp2, dlpno_mp2, ri_dlpno_mp2, ccsd, ccsd_t };
 
 // Folds directive and keyword text for case-insensitive matching.
 inline std::string lowercase(std::string text) {
@@ -118,30 +118,50 @@ inline std::optional<Method> parse_method(const std::string& token) {
   const auto method = lowercase(token);
   if (method == "hf" || method == "rhf") return Method::rhf;
   if (method == "mp2") return Method::mp2;
+  if (method == "ri-mp2") return Method::ri_mp2;
+  if (method == "dlpno-mp2") return Method::dlpno_mp2;
+  if (method == "ri-dlpno-mp2") return Method::ri_dlpno_mp2;
   if (method == "ccsd") return Method::ccsd;
   if (method == "ccsd(t)") return Method::ccsd_t;
   return std::nullopt;
 }
 
-// Consumes the ! record into the method and optional global basis.
-inline void read_method_and_basis(Input& input, Method& method, std::string& basis) {
+// Recognizes the SCF suffix in a case-folded simple input keyword.
+inline bool has_scf_suffix(std::string_view key) {
+  return key.size() > 3 && key.substr(key.size() - 3) == "scf";
+}
+
+// Separates the method, orbital basis and optional /C basis in any order.
+// Returns an optional SCF preset token for the calculation process.
+// The launcher consumes the same record without needing to load any basis.
+inline std::string read_method_and_basis(Input& input, Method& method, std::string& basis,
+                                         std::string& auxiliary) {
   input.require("a method line starting with !");
   if (input.line.empty() || input.line.front() != '!')
     input.fail("expected ! followed by a method and an optional basis");
-  const auto tokens = words(input.line.substr(1));
-  if (tokens.empty() || tokens.size() > 2)
-    input.fail("expected one method and at most one basis after !");
-  const auto first = parse_method(tokens[0]);
-  if (tokens.size() == 1) {
-    if (!first) input.fail("unknown method '" + tokens[0] + "'");
-    method = *first;
-    return;
+  std::optional<Method> found;
+  std::string preset;
+  for (const auto& token : words(input.line.substr(1))) {
+    if (auto value = parse_method(token)) {
+      if (found) input.fail("expected exactly one method");
+      found = value;
+    } else {
+      const auto key = lowercase(token);
+      if (has_scf_suffix(key)) {
+        if (!preset.empty()) input.fail("duplicate SCF convergence preset on ! line");
+        preset = key;
+        continue;
+      }
+      auto& field = key.size() >= 2 && key.substr(key.size() - 2) == "/c" ? auxiliary : basis;
+      if (!field.empty()) input.fail("duplicate basis or unknown method '" + token + "'");
+      field = token;
+    }
   }
-  const auto second = parse_method(tokens[1]);
-  if (first.has_value() == second.has_value())
-    input.fail("expected exactly one method (HF, RHF, MP2, CCSD, or CCSD(T)) and one basis");
-  method = first ? *first : *second;
-  basis = first ? tokens[1] : tokens[0];
+  if (!found) input.fail("unknown method or missing method");
+  method = *found;
+  if (!auxiliary.empty() && method != Method::ri_mp2 && method != Method::ri_dlpno_mp2)
+    input.fail("Auxiliary basis requires an RI- method");
+  return preset;
 }
 
 // Consumes %np and returns its validated thread count.

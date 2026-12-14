@@ -1,0 +1,140 @@
+// Coupled local MP2 Jacobi iterations with optional packed-vector DIIS.
+#include "pairs.hpp"
+#include "runtime/execution.hpp"
+
+#include <cassert>
+#include <libint2/diis.h>
+#include <cmath>
+#include <stdexcept>
+
+namespace tscf::detail {
+
+Matrix project_pair(const Matrix& target, const Matrix& source,
+                    const Eigen::Ref<const Matrix>& amplitudes, bool reverse) {
+  const Matrix overlap = target.transpose() * source;
+  Matrix projected = overlap * amplitudes * overlap.transpose();
+  if (reverse) projected.transposeInPlace();
+  return projected;
+}
+
+namespace {
+
+// Views one immutable block in the packed vector for this sweep.
+Eigen::Map<const Matrix> block(const PnoPair& p, const Eigen::VectorXd& x) {
+  return {x.data() + p.offset, p.integrals.rows(), p.integrals.cols()};
+}
+
+// Subtracts off-diagonal occupied Fock terms from the target residual.
+// Reversing the occupied orientation commutes with projection.
+void couple(Matrix& residual, const PnoPair& p, const std::vector<PnoPair>& pairs,
+            const Eigen::VectorXd& x, const Matrix& fock, const std::vector<size_t>& slots) {
+  const auto subtract = [&](Eigen::Index i, Eigen::Index j, double weight) {
+    if (weight == 0) return;
+    const auto slot = slots[pair_slot(i, j)];
+    if (slot == pairs.size()) return;
+    const auto& q = pairs[slot];
+    residual -= weight * project_pair(p.coefficients, q.coefficients, block(q, x), i > j);
+  };
+  for (Eigen::Index k = 0; k < fock.rows(); ++k) {
+    if (k != p.i) subtract(k, p.j, fock(p.i, k));
+    if (k != p.j) subtract(p.i, k, fock(k, p.j));
+  }
+}
+
+}  // namespace
+
+void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
+                   const DlpnoMp2Options& options, const ProgressCallback& progress,
+                   DlpnoMp2Result& result, DlpnoTiming& timing) {
+  std::vector<size_t> slots(triangular_size(fock.rows()), pairs.size());
+  for (size_t k = 0; k < pairs.size(); ++k) slots[pair_slot(pairs[k].i, pairs[k].j)] = k;
+  Eigen::Index size = 0;
+  for (auto& p : pairs) {
+    p.offset = size;
+    size += p.initial.size();
+  }
+  Eigen::VectorXd x(size), step(size), trial(size);
+  for (auto& p : pairs) {
+    Eigen::Map<Matrix>(x.data() + p.offset, p.initial.rows(), p.initial.cols()) = p.initial;
+    p.initial.resize(0, 0);
+  }
+  std::optional<libint2::DIIS<Eigen::VectorXd>> diis;
+  const int history = std::min(options.diis_history, options.max_iterations);
+  if (history > 1) diis.emplace(1, history);
+  // Core/valence mixing can produce oscillatory Jacobi modes. Under-relax
+  // the DIIS trial, keeping the convergence test and fallback undamped.
+  const double relaxation = diis ? 0.45 : 1.0;
+  std::vector<double> energies(pairs.size());
+  std::vector<double> projections(std::min<std::size_t>(threads, pairs.size()));
+  double previous = result.initial_energy - result.pno_correction;
+  while (result.iterations < options.max_iterations) {
+    const double start = omp_get_wtime();
+    parallel_ranges(pairs.size(), threads, [&](auto first, auto end, int worker) {
+      double elapsed = 0;
+      for (auto n = first; n < end; ++n) {
+        const auto& p = pairs[n];
+        const auto t = block(p, x);
+        energies[n] = (p.i == p.j ? 1 : 2) * pair_energy(p.integrals, t);
+        if (p.fixed) {
+          step.segment(p.offset, t.size()).setZero();
+          trial.segment(p.offset, t.size()) = x.segment(p.offset, t.size());
+          continue;
+        }
+        // The diagonal virtual and occupied contributions combine to -D*T.
+        Matrix residual = p.integrals - p.denominators.cwiseProduct(t);
+        const double begin = progress ? omp_get_wtime() : 0;
+        couple(residual, p, pairs, x, fock, slots);
+        if (progress) elapsed += omp_get_wtime() - begin;
+        Eigen::Map<Matrix> update(step.data() + p.offset, t.rows(), t.cols());
+        update = residual.cwiseQuotient(p.denominators);
+        Eigen::Map<Matrix>(trial.data() + p.offset, t.rows(), t.cols()) = t + relaxation * update;
+      }
+      projections[worker] = elapsed;
+    });
+    timing.projection_seconds += *std::max_element(projections.begin(), projections.end());
+    result.energy = 0;
+    for (double value : energies) result.energy += value;
+    result.residual = step.norm();
+    const double change = result.energy - previous;
+    if (!std::isfinite(change) || !std::isfinite(result.residual) || !trial.allFinite())
+      throw std::runtime_error("Nonfinite PNO-MP2 iteration");
+    ++result.iterations;
+    if (progress) progress(DlpnoIteration{result.iterations, result.energy, change,
+                                         result.residual, omp_get_wtime() - start});
+    if (std::abs(change) < options.energy_convergence &&
+        result.residual < options.amplitude_convergence) {
+      result.converged = true;
+      if (options.prepare_cc)
+        for (auto& p : pairs) p.initial = block(p, x);
+      result.corrected_energy = result.energy + result.pno_correction +
+                                result.domains.dipole_energy + result.domains.eliminated_energy;
+      if (!std::isfinite(*result.corrected_energy))
+        throw std::runtime_error("Nonfinite corrected PNO-MP2 energy");
+      return;
+    }
+    if (result.iterations == options.max_iterations) return;
+    previous = result.energy;
+    if (diis) {
+      // Libint skips Gram normalization below a fixed squared norm. Keep
+      // small updates above that floor with one common scale for all sweeps,
+      // preserving the DIIS minimizer and relative history weights.
+      constexpr double scale = 1e10;
+      step *= scale;
+      try {
+        diis->extrapolate(trial, step);
+      } catch (const std::domain_error&) {
+        trial.setConstant(std::numeric_limits<double>::quiet_NaN());
+      }
+      if (!trial.allFinite()) {
+        diis.emplace(1, history);
+        trial = x + step / scale;
+      }
+    }
+    // Preserve fixed weak amplitudes exactly under DIIS roundoff.
+    for (const auto& p : pairs)
+      if (p.fixed) trial.segment(p.offset, p.integrals.size()) = x.segment(p.offset, p.integrals.size());
+    x.swap(trial);
+  }
+}
+
+}  // namespace tscf::detail

@@ -193,6 +193,14 @@ Matrix compute_overlap(const BasisSet& basis, const shellpair_list_t& pairs, int
   return compute_1body_ints<Operator::overlap>(basis, pairs, threads, Traits::default_params())[0];
 }
 
+std::array<Matrix, 3> compute_position(const BasisSet& basis, const shellpair_list_t& pairs,
+                                       int threads) {
+  // Libint returns overlap followed by the three first moments.
+  auto moments = compute_1body_ints<Operator::emultipole1>(
+      basis, pairs, threads, std::array<double, 3>{});
+  return {std::move(moments[1]), std::move(moments[2]), std::move(moments[3])};
+}
+
 Matrix compute_kinetic(const BasisSet& basis, const shellpair_list_t& pairs, int threads) {
   using Traits = libint2::operator_traits<Operator::kinetic>;
   return compute_1body_ints<Operator::kinetic>(basis, pairs, threads, Traits::default_params())[0];

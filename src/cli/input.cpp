@@ -10,6 +10,7 @@
 
 #include <libint2/atom.h>
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -48,7 +49,6 @@ std::size_t read_memory(Input& input) {
 
 // Consumes the charge and positive multiplicity record into `molecule`.
 void read_charge_and_multiplicity(Input& input, Molecule& molecule) {
-  input.require("charge and multiplicity");
   const auto tokens = words(input.line);
   if (tokens.size() != 2) input.fail("expected charge and multiplicity as two integers");
   molecule.charge = parse_integer<int>(input, tokens[0], "expected integer charge");
@@ -56,7 +56,7 @@ void read_charge_and_multiplicity(Input& input, Molecule& molecule) {
   if (molecule.multiplicity < 1) input.fail("expected positive multiplicity");
 }
 
-// Splits an ECP record while preserving spaces inside quoted paths and
+// Splits a basis or ECP record while preserving spaces inside quoted paths and
 // decoding escaped quotes and backslashes within them.
 std::vector<std::string> ecp_tokens(const Input& input, std::string_view text) {
   std::vector<std::string> tokens;
@@ -79,10 +79,115 @@ std::vector<std::string> ecp_tokens(const Input& input, std::string_view text) {
         token += ch;
       }
     }
-    if (quoted) input.fail("unterminated quoted ECP filename");
+    if (quoted) input.fail("unterminated quoted name");
     tokens.push_back(std::move(token));
   }
   return tokens;
+}
+
+// Applies the DIIS convergence controls in ORCA 7.0 table 2.33. A preset
+// replaces previous threshold overrides but leaves the iteration cap alone.
+void set_scf_preset(const Input& input, Job& job, std::string name) {
+  if (has_scf_suffix(name)) name.resize(name.size() - 3);
+  if (name == "medium") name = "normal";
+  struct Preset {
+    const char* name;
+    ScfCriteria criteria;
+  };
+  // Name, TolE, TolRMSP, TolMaxP, TolErr, TolG, TolX.
+  static constexpr Preset presets[] = {
+      {"Sloppy",     {3e-5,  1e-5,  1e-4,  1e-4,  3e-4, 3e-4}},
+      {"Loose",      {1e-5,  1e-4,  1e-3,  5e-4,  1e-4, 1e-4}},
+      {"Normal",     {}},
+      {"Strong",     {3e-7,  1e-7,  3e-6,  3e-6,  2e-5, 2e-5}},
+      {"Tight",      {1e-8,  5e-9,  1e-7,  5e-7,  1e-5, 1e-5}},
+      {"VeryTight",  {1e-9,  1e-9,  1e-8,  1e-8,  2e-6, 2e-6}},
+      {"ExtraTight", {1e-10, 1e-10, 1e-9,  1e-9,  2e-7, 2e-7}},
+      {"Extreme",    {1e-14, 1e-14, 1e-14, 1e-14, 1e-9, 1e-9}},
+  };
+  for (const auto& preset : presets) {
+    if (name == lowercase(preset.name)) {
+      job.scf_preset = preset.name;
+      job.rhf.criteria = preset.criteria;
+      return;
+    }
+  }
+  input.fail("unknown SCF convergence preset '" + name + "'");
+}
+
+// Reads positive finite decimal thresholds, including scientific notation.
+double scf_tolerance(const Input& input, const std::string& key, const std::string& value) {
+  std::istringstream stream(value);
+  stream.imbue(std::locale::classic());
+  double x;
+  if (!(stream >> x) || !stream.eof() || !(x > 0) || !std::isfinite(x))
+    input.fail("expected a positive finite SCF threshold for " + key);
+  return x;
+}
+
+// Reads ordered settings on the opening line or subsequent lines, accepting
+// TSCF's %end and ORCA's end. Report malformed settings at their source line.
+void read_scf(Input& input, Job& job) {
+  std::string line = input.line.substr(4);
+  bool seen = false;
+  for (;;) {
+    // Keep '=' as a token so that only a single separator between the
+    // option and its value is accepted, regardless of surrounding spaces.
+    std::string record;
+    for (char ch : line) {
+      if (ch == '#') break;
+      if (ch == '=') record += " = ";
+      else record += ch;
+    }
+    const auto tokens = words(lowercase(std::move(record)));
+    for (size_t i = 0; i < tokens.size(); ++i) {
+      const auto& key = tokens[i];
+      if (key == "%end" || key == "end") {
+        if (i + 1 != tokens.size()) input.fail("unexpected text following SCF block terminator");
+        if (!seen) input.fail("%SCF block requires an option");
+        return;
+      }
+      seen = true;
+      if (has_scf_suffix(key)) {
+        set_scf_preset(input, job, key);
+        continue;
+      }
+      ++i;
+      if (i < tokens.size() && tokens[i] == "=") ++i;
+      if (i == tokens.size() || tokens[i] == "=" || tokens[i] == "end" || tokens[i] == "%end")
+        input.fail("expected a value for SCF option '" + key + "'");
+      const auto& value = tokens[i];
+      auto& c = *job.rhf.criteria;
+      if (key == "convergence") {
+        set_scf_preset(input, job, value);
+      } else if (key == "maxiter") {
+        constexpr auto message = "SCF MaxIter must be a positive integer";
+        job.rhf.max_iterations = parse_integer<int>(input, value, message);
+        if (job.rhf.max_iterations < 1) input.fail(message);
+      } else if (key == "convcheckmode") {
+        constexpr auto message = "Only ConvCheckMode 0 is supported (all six SCF checks)";
+        if (parse_integer<int>(input, value, message) != 0) input.fail(message);
+      } else if (key == "tole") {
+        c.tol_e = scf_tolerance(input, key, value);
+      } else if (key == "tolrmsp") {
+        c.tol_rms_p = scf_tolerance(input, key, value);
+      } else if (key == "tolmaxp") {
+        c.tol_max_p = scf_tolerance(input, key, value);
+      } else if (key == "tolerr") {
+        c.tol_err = scf_tolerance(input, key, value);
+      } else if (key == "tolg") {
+        c.tol_g = scf_tolerance(input, key, value);
+      } else if (key == "tolx") {
+        c.tol_x = scf_tolerance(input, key, value);
+      } else {
+        input.fail("unknown SCF option '" + key + "'");
+      }
+    }
+    if (!input.next() || (!input.line.empty() && input.line.front() == '%' &&
+                          lowercase(input.line.substr(0, 4)) != "%end"))
+      input.fail("expected %end or end for %SCF block");
+    line = input.line;
+  }
 }
 
 // Consumes %mp2 contents through %end and applies core and density options.
@@ -112,6 +217,57 @@ void read_mp2_options(Input& input, Mp2Options& options) {
     }
   }
   input.fail("expected %end for %mp2 block");
+}
+
+// Applies one directive per line. A preset resets only its own controls.
+void read_local(Input& input, DlpnoMp2Options& o) {
+  auto& loc = o.orbitals;
+  while (input.next()) {
+    const auto t = words(lowercase(input.line));
+    if (t.empty()) continue;
+    const auto& key = t[0];
+    if (t.size() == 1) {
+      if (key == "%end") return;
+      if (key == "loosepno") apply_pno_preset(o, PnoPreset::loose);
+      else if (key == "normalpno") apply_pno_preset(o, PnoPreset::normal);
+      else if (key == "tightpno") apply_pno_preset(o, PnoPreset::tight);
+      else input.fail("unknown or incomplete DLPNO setting " + key);
+      continue;
+    }
+    if (t.size() != 2) input.fail("expected a DLPNO keyword and value");
+    const auto& value = t[1];
+    if (key == "localize" || key == "finegrid") {
+      if (value != "true" && value != "false") input.fail("expected true or false");
+      (key == "localize" ? loc.localize : o.fine_grid) = value == "true";
+    } else if (key == "locmet") {
+      if (value != "fb") input.fail("only LocMet FB is supported");
+    } else if (key == "locmaxiter" || key == "maxiter") {
+      const int n = parse_integer<int>(input, value, "expected a positive iteration limit");
+      if (n < 1) input.fail("expected a positive iteration limit");
+      (key == "locmaxiter" ? loc.loc_max_iter : o.max_iterations) = n;
+    } else {
+      double x;
+      std::istringstream field(value);
+      if (!(field >> x) || !field.eof() || !std::isfinite(x) || x < 0)
+        input.fail("expected a finite nonnegative value for " + key);
+      if (key == "tcutpno") {
+        o.t_cut_pno = x;
+        o.retain_all_pnos = x == 0;
+      } else if (key == "tcutdo") o.t_cut_do = x;
+      else if (key == "tcutdoij") o.t_cut_do_ij = x;
+      else if (key == "tcutpre") o.t_cut_pre = x;
+      else if (key == "tcutdopre") o.t_cut_do_pre = x;
+      else if (key == "tcutmkn") {
+        if (!o.integrals.ri) input.fail("TCutMKN requires an RI- method");
+        o.t_cut_mkn = x;
+      } else if (key == "paonormthresh") loc.pao_norm_thresh = x;
+      else if (key == "paooverlapthresh" && x > 0) loc.pao_overlap_thresh = x;
+      else if (key == "loctol" && x > 0) loc.loc_tol = x;
+      else if (key == "loctolrel" && x > 0) loc.loc_tol_rel = x;
+      else input.fail("unknown DLPNO keyword or invalid value for " + key);
+    }
+  }
+  input.fail("expected %end for %DLPNO block");
 }
 
 // Consumes %ccsd contents through %end and applies exactly one core mode.
@@ -146,16 +302,27 @@ std::string_view trim_field(std::string_view field) {
 
 // Appends %basis assignments through %end, expanding comma-separated element
 // groups and rejecting duplicate atomic numbers.
-void read_basis_options(Input& input, std::vector<ElementBasis>& assignments) {
+void read_basis_options(Input& input, Job& job) {
+  auto& assignments = job.basis.element_bases;
+  auto& auxiliary = job.mp2.integrals.auxiliary.element_bases;
   std::unordered_set<int> elements;
   while (input.next()) {
     if (input.line.empty()) continue;
     if (lowercase(input.line) == "%end") {
-      if (assignments.empty()) input.fail("%basis block requires an element and a basis name");
+      if (assignments.empty() && auxiliary.empty()) input.fail("%basis block requires an element and a basis name");
       return;
     }
     if (input.line.front() == '%') input.fail("expected %end for %basis block");
 
+    const auto tokens = ecp_tokens(input, input.line);
+    if (lowercase(tokens.front()) == "newauxcgto") {
+      if (!job.mp2.integrals.ri) input.fail("NewAuxCGTO requires an RI- method");
+      if (tokens.size() != 4 || lowercase(tokens[3]) != "end" || !atomic_number(tokens[1]) ||
+          tokens[2].empty()) input.fail("expected NewAuxCGTO ELEMENT NAME/C end");
+      auxiliary.push_back({tokens[1], tokens[2]});
+      continue;
+    }
+    if (!job.basis.name.empty()) input.fail("%basis requires a method-only ! line for orbital assignments");
     const std::string_view row(input.line);
     const auto split = row.find_last_of(" \t\r");
     if (split == std::string_view::npos)
@@ -212,7 +379,7 @@ void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::
 
 // Appends atom records through the closing %xyz, converting angstrom to bohr.
 // Requires at least one atom followed only by blank lines or EOF.
-void read_geometry(Input& input, Molecule& molecule) {
+void read_geometry(Input& input, Molecule& molecule, CorrelationIntegralOptions& options) {
   constexpr double angstrom_to_bohr = 1.0 / libint2::constants::codata_2018::bohr_to_angstrom;
   while (input.next()) {
     if (input.line.empty()) continue;
@@ -226,10 +393,21 @@ void read_geometry(Input& input, Molecule& molecule) {
     row.imbue(std::locale::classic());
     std::string symbol, extra;
     double x, y, z;
-    if (!(row >> symbol >> x >> y >> z) || (row >> extra) ||
+    if (!(row >> symbol >> x >> y >> z) ||
         !std::isfinite(x * angstrom_to_bohr) || !std::isfinite(y * angstrom_to_bohr) ||
         !std::isfinite(z * angstrom_to_bohr))
       input.fail("expected an element symbol and three finite Cartesian coordinates");
+    std::string name;
+    if (row >> extra) {
+      if (lowercase(extra) != "newauxcgto") input.fail("expected NewAuxCGTO NAME/C end");
+      if (!options.ri) input.fail("NewAuxCGTO requires an RI- method");
+      std::getline(row, extra);
+      const auto fields = ecp_tokens(input, extra);
+      if (fields.size() != 2 || fields[0].empty() || lowercase(fields[1]) != "end")
+        input.fail("expected NewAuxCGTO NAME/C end");
+      name = fields[0];
+    }
+    if (options.ri) options.auxiliary.atom_bases.push_back(name);
     const int element = atomic_number(symbol);
     if (element == 0) input.fail("unknown element '" + symbol + "'");
     molecule.atoms.push_back({element, x * angstrom_to_bohr, y * angstrom_to_bohr,
@@ -243,7 +421,19 @@ void read_geometry(Input& input, Molecule& molecule) {
 Job read_job(const std::filesystem::path& filename) {
   Input input(filename);
   Job job{};
-  read_method_and_basis(input, job.method, job.basis.name);
+  auto& integrals = job.mp2.integrals;
+  const auto preset = read_method_and_basis(input, job.method, job.basis.name,
+                                            integrals.auxiliary.name);
+  job.rhf.max_iterations = 125;
+  set_scf_preset(input, job, preset.empty() ? "normal" : preset);
+  integrals.ri = job.method == Method::ri_mp2 || job.method == Method::ri_dlpno_mp2;
+  const bool local = job.method == Method::dlpno_mp2 || job.method == Method::ri_dlpno_mp2;
+  if (local) {
+    job.local.integrals.ri = integrals.ri;
+    apply_pno_preset(job.local, PnoPreset::normal);
+    job.local.t_cut_do_ij = 1e-5;
+    job.local.t_cut_pre = 1e-6;
+  }
   const bool coupled_cluster = job.method == Method::ccsd || job.method == Method::ccsd_t;
   if (coupled_cluster)
     job.ccsd.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
@@ -253,28 +443,52 @@ Job read_job(const std::filesystem::path& filename) {
   detail::initialize_math_backend(job.threads, job.method != Method::rhf);
 #endif
   job.memory_limit = apply_memory_limit(requested_memory);
-  read_charge_and_multiplicity(input, job.molecule);
+  bool charge = false, seen_local = false, seen_basis = false;
 
+  bool seen_scf = false;
   bool seen_mp2 = false;
   bool seen_ccsd = false;
   bool seen_ecp = false;
   while (input.next()) {
     if (input.line.empty()) continue;
     const auto marker = lowercase(input.line.substr(0, input.line.find_first_of(" \t\r")));
+    if (!charge && marker.front() != '%') {
+      read_charge_and_multiplicity(input, job.molecule);
+      charge = true;
+      continue;
+    }
     if (marker == "%xyz") {
+      if (!charge) input.fail("expected charge and multiplicity");
       if (lowercase(input.line) != "%xyz") input.fail("%xyz must be on its own line");
       if (job.basis.name.empty() && job.basis.element_bases.empty())
         input.fail("expected a basis in the ! line or a %basis block");
-      read_geometry(input, job.molecule);
+      read_geometry(input, job.molecule, integrals);
+      try {
+        integrals.auxiliary.atom_bases = resolve_auxiliary_basis(job.molecule, integrals);
+      } catch (const std::invalid_argument& e) {
+        input.fail(e.what());
+      }
+      job.local.integrals = integrals;
+      job.local.orbitals.frozen_core = job.mp2.frozen_core;
       job.input_text = input.take_text();
       return job;
     }
-    if (marker == "%mp2") {
+    if (marker == "%scf") {
+      if (seen_scf) input.fail("duplicate %SCF block");
+      seen_scf = true;
+      read_scf(input, job);
+    } else if (marker == "%dlpno") {
+      if (!local) input.fail("%DLPNO requires a DLPNO method");
+      if (seen_local || lowercase(input.line) != marker) input.fail("invalid or duplicate %DLPNO block");
+      seen_local = true;
+      read_local(input, job.local);
+    } else if (marker == "%mp2") {
       if (lowercase(input.line) != "%mp2") input.fail("%mp2 must be on its own line");
       if (seen_mp2) input.fail("duplicate %mp2 block");
-      if (job.method != Method::mp2) input.fail("%mp2 options require the MP2 method");
+      if (coupled_cluster || job.method == Method::rhf) input.fail("%mp2 options require the MP2 method");
       seen_mp2 = true;
       read_mp2_options(input, job.mp2);
+      if (local && job.mp2.compute_density) input.fail("Local MP2 natural orbitals are unavailable");
     } else if (marker == "%ccsd") {
       if (lowercase(input.line) != "%ccsd") input.fail("%ccsd must be on its own line");
       if (seen_ccsd) input.fail("duplicate %ccsd block");
@@ -283,9 +497,9 @@ Job read_job(const std::filesystem::path& filename) {
       read_ccsd_options(input, job.ccsd);
     } else if (marker == "%basis") {
       if (lowercase(input.line) != "%basis") input.fail("%basis must be on its own line");
-      if (!job.basis.element_bases.empty()) input.fail("duplicate %basis block");
-      if (!job.basis.name.empty()) input.fail("%basis requires a method-only ! line");
-      read_basis_options(input, job.basis.element_bases);
+      if (seen_basis) input.fail("duplicate %basis block");
+      seen_basis = true;
+      read_basis_options(input, job);
     } else if (marker == "%ecp") {
       if (seen_ecp) input.fail("duplicate %ecp block");
       seen_ecp = true;
