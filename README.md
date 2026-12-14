@@ -1,229 +1,138 @@
 # TSCF
 
-TSCF is a C++ quantum chemistry program for molecular single-point energy calculations. It supports restricted Hartree–Fock (RHF), second-order Møller–Plesset perturbation theory (MP2), and closed-shell coupled cluster with singles and doubles (CCSD) and perturbative triples [CCSD(T)] with Gaussian basis sets.
+TSCF is a Linux command-line program for **closed-shell molecular single-point energies**.
+It uses Gaussian basis sets and a restricted Hartree–Fock (RHF) reference for MP2,
+CCSD and CCSD(T). It also supports density fitting, local MP2 and CCSD, effective
+core potentials (ECPs) and Molden orbital export.
 
-## License
+[Quick start](#quick-start) · [Methods](#methods) · [Input format](#input-format) ·
+[Basis sets](#basis-sets-and-density-fitting) · [Convergence](#convergence) ·
+[Memory](#memory-and-scratch-files) · [Installation](#installation) ·
+[Validation](#validation-and-benchmarks) · [Citation](#citation) · [License](#license)
 
-TSCF is distributed under the [GNU General Public License, version 3](LICENSE) (`GPL-3.0-only`), without any warranty, including the implied warranties of merchantability or fitness for a particular purpose. The bundled basis set data are covered by [their own license](basis/LICENSE).
+## Quick start
 
-Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed it into TSCF in November 2026. The original example is copyright (C) 2004–2026 Edward F. Valeev.
+On Linux, install a C++17 compiler with OpenMP support and CMake 3.18 or newer.
+CMake can download and build missing [dependencies](#installation) during
+configuration. For this automatic build, use CMake 3.19 or newer and install
+a C compiler, Boost headers, GMP with C++ support and Python. The first
+Libint2 build can take considerable time and disk space.
 
-## Installation
-
-On Linux, install CMake 3.18 or later, a C++17 compiler with OpenMP support, and the OpenMP runtime. CMake looks for Libint2, Libecpint 1.1 or later, and Eigen. By default it checks that Libint2 provides its C++ API and supports g shells through second derivatives for overlap, kinetic, nuclear attraction, and two-, three-, and four-center Coulomb integrals. For a smaller development build, pass `-DTSCF_LIBINT2_F_SHELLS=ON` to build or check Libint2 through f shells and first derivatives. The Libint2 test uses the same limits.
-
-CMake checks explicitly supplied paths first, then completed installations under the project's `deps/install/`, then system installations. If no installation passes the checks, CMake builds the dependency during configuration. Source builds use the pinned stable releases Eigen 5.0.1, Libecpint 1.1.0, and Libint2 2.14.1. CMake reuses sources and verified archives in `deps/src/` and downloads release archives when needed. Both downloading and building from these archives work without Git.
-
-A first Libint2 build can take substantial time and disk space. Building it from source requires CMake 3.19 or later, a C compiler, Boost headers, and GMP with its C++ interface. Building Libecpint from source requires a Python interpreter and its standard library. Compatible build directories share the source and installation caches, which can also be used offline.
-
-Point CMake to custom dependency installations with `Libint2_ROOT`, `ecpint_ROOT`, `Eigen_ROOT`, or `CMAKE_PREFIX_PATH`. Use `Libint2_DIR`, `ecpint_DIR`, or `Eigen_DIR` to select a package configuration directory directly. If you set `Eigen_DIR`, configuration requires a usable Eigen package in that directory. For example, set the Libint2 and Libecpint installation prefixes before configuring TSCF.
-
-```sh
-export Libint2_ROOT="$HOME/opt/libint2"
-export ecpint_ROOT="$HOME/opt/libecpint"
-```
-
-Configure the installation prefix, then build and install from the repository root.
+Run these commands from the repository root. The smaller f-shell build is sufficient
+for the [water example](test/h2o.inp).
 
 ```sh
-cmake -S . -B build -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build -DTSCF_LIBINT2_F_SHELLS=ON
 cmake --build build --parallel 1
-cmake --install build
+./build/TSCF test/h2o.inp
 ```
 
-### BLAS and LAPACK backends
-
-TSCF uses Eigen's built-in routines by default. Enable one of these
-options to use an installed backend with 32-bit BLAS and LAPACK integers
-(LP64).
-
-| CMake option | Required installation |
-| --- | --- |
-| `-DTSCF_USE_LAPACK=ON` | OpenMP OpenBLAS and LAPACKE. Set `OpenBLAS_DIR` to the directory containing the OpenMP variant's `OpenBLASConfig.cmake` if needed. |
-| `-DTSCF_USE_MKL=ON` | Intel oneAPI C++ compiler (`icpx`), oneMKL LP64 shared libraries, and Intel OpenMP (`libiomp5`). |
-| `-DTSCF_USE_AOCL=ON` | AMD AOCC C++ compiler and multithreaded AMD AOCL LP64. Use OpenMP `libblis-mt` and `libflame` providing LAPACKE, or a unified OpenMP `libaocl` with both interfaces. Use the same OpenMP runtime as TSCF. |
-
-Use CMake 3.20 or later and a fresh build directory for oneMKL. Source
-the Intel oneAPI environment script before configuring, building, testing,
-or running TSCF. The script makes `icpx` available on `PATH`, sets
-`MKLROOT`, and adds oneMKL and Intel OpenMP to `LD_LIBRARY_PATH`.
-Source it again in each new shell where you run TSCF.
-
-```sh
-source "$HOME/intel/oneapi/setvars.sh"
-cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
-cmake --build build-mkl
-./build-mkl/TSCF test/h2o.inp
-```
-
-For AOCL, load the AOCC environment and use a fresh build directory. Point
-`AOCL_ROOT` to the multithreaded AOCC build of AOCL.
-
-```sh
-source /path/to/setenv_AOCC.sh
-cmake -S . -B build-aocl -DTSCF_USE_AOCL=ON -DAOCL_ROOT=/path/to/aocl/aocc/MT
-```
-
-The default `TSCF_AOCL_ARCH=auto` uses `-march=native` for native builds
-on AMD hosts and `-march=znver1` otherwise. Set `-DTSCF_AOCL_ARCH=znver4`,
-for example, to target Zen 4 on the deployment machine.
-
-CMake also accepts `AOCL_ROOT` from the environment. Load the AOCL
-environment if its shared libraries or their dependencies are outside the
-loader's search paths. AOCL uses `EIGEN_USE_BLAS` and
-`EIGEN_USE_LAPACKE` to dispatch to BLIS and FLAME. These macros work with
-the Eigen 5.0.1 release used by TSCF.
-
-With an external backend, the CLI sets `OMP_NUM_THREADS` from `%np`
-before starting the calculation process. Backend work inside a TSCF
-OpenMP team uses one thread per worker. The process applies `%mem` after
-initializing the backend, so the limit includes its startup allocations.
-
-## Example
-
-Run the bundled [water calculation](test/h2o.inp) with MP2 and the aug-cc-pVDZ basis set.
-
-```sh
-"$HOME/.local/bin/TSCF" test/h2o.inp
-```
-
-The program prints an MP2 total energy of approximately −76.23581946 hartree and writes the Hartree–Fock orbitals to `hf.molden` in the working directory.
-
-## SCF convergence
-
-All CLI methods default to `NormalSCF` and 125 iterations. All six checks must pass in the same iteration. The only supported mode is `ConvCheckMode 0`. It is optional. Inputs specifying 1 or 2 are rejected.
-
-Select a preset on the method line, for example `! MP2 cc-pVDZ TightSCF`, or add a single `%SCF` block after `%mem` and before `%xyz`, on either side of the charge and multiplicity. This example selects Tight and then tightens the two orbital limits.
+This job runs frozen-core MP2/aug-cc-pVDZ on one CPU thread. Look for the following
+lines in the output. Energies are in hartree (Eh) and the last digits may vary.
 
 ```text
-%SCF
-    Convergence Tight
-    MaxIter 200
-    TolG 1e-6
-    TolX 1e-6
-end
+** Hartree-Fock energy = -76.003354058439
+** MP2 correction energy = -0.232465398696
+** Total energy = -76.235819457136
 ```
 
-Keywords ignore case. Both `end` and `%end` close the block. A preset resets all six thresholds, preserving `MaxIter`. The block overrides the header and later settings take precedence. Use positive finite thresholds and a positive integer iteration limit.
+Each successful job writes `hf.molden` in the **current working directory**.
+Use a separate working directory for each job to avoid overwriting orbitals.
+Run `./build/TSCF --help` for a summary of the input syntax.
 
-The six numerical limits follow [ORCA 7.0, Table 2.33](https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/scf.html). `MediumSCF` is an alias for `NormalSCF`. TSCF applies its all-six rule to every preset, including those for which ORCA selects an energy-based check.
+## Methods
 
-| Keyword | TolE | TolRMSP | TolMaxP | TolErr | TolG | TolX |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| SloppySCF | 3e-5 | 1e-5 | 1e-4 | 1e-4 | 3e-4 | 3e-4 |
-| LooseSCF | 1e-5 | 1e-4 | 1e-3 | 5e-4 | 1e-4 | 1e-4 |
-| NormalSCF | 1e-6 | 1e-6 | 1e-5 | 1e-5 | 5e-5 | 5e-5 |
-| StrongSCF | 3e-7 | 1e-7 | 3e-6 | 3e-6 | 2e-5 | 2e-5 |
-| TightSCF | 1e-8 | 5e-9 | 1e-7 | 5e-7 | 1e-5 | 1e-5 |
-| VeryTightSCF | 1e-9 | 1e-9 | 1e-8 | 1e-8 | 2e-6 | 2e-6 |
-| ExtraTightSCF | 1e-10 | 1e-10 | 1e-9 | 1e-9 | 2e-7 | 2e-7 |
-| ExtremeSCF | 1e-14 | 1e-14 | 1e-14 | 1e-14 | 1e-9 | 1e-9 |
+Use `HF` or `RHF` for a restricted Hartree–Fock calculation. For a correlated
+calculation, choose one keyword from the table. Each method starts by converging
+the RHF reference and freezes core orbitals by default.
 
-The report lists the effective thresholds and prints the diagnostics at each iteration. The initial SAD density has no molecular orbital frame, so convergence testing begins with the second Fock build.
-
-- `TolE` limits the absolute total energy change in hartree.
-- `TolRMSP` and `TolMaxP` limit the RMS and maximum absolute changes of the spin-summed AO density P.
-- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF.
-- `TolG` limits the largest absolute orbital gradient component in hartree. TSCF uses the closed-shell derivative gₐᵢ = 4Fₐᵢ from the current physical Fock operator in the MO basis, before DIIS extrapolation.
-- `TolX` limits the largest principal angle in radians between the current and proposed occupied subspaces. This measure of the AO-DIIS step ignores sign changes and rotations within either subspace.
-
-With no virtual orbitals both orbital diagnostics are zero. Roundoff can prevent convergence at Extreme thresholds. Integral screening, the DLPNO grid and correlation iterations retain their own controls. C++ callers that omit `RhfOptions::criteria` retain the original relative energy and normalized commutator test.
-
-## MP2 correlation methods
-
-All four methods use a conventional four-center RHF reference. The `RI-` prefix selects density fitting for correlation. `DLPNO` selects localized occupied orbitals, projected atomic orbital (PAO) domains and pair natural orbitals (PNOs).
-
-| Input header | Integrals | Virtual space |
+| Calculation | Four-center correlation | Density-fitted correlation |
 | --- | --- | --- |
-| `! MP2 cc-pVDZ` | Four-center | Full |
-| [`! RI-MP2 cc-pVDZ cc-pVDZ/C`](test/h2o-ri-mp2.inp) | Fitted | Full |
-| [`! DLPNO-MP2 cc-pVDZ`](test/h2o-dlpno-mp2.inp) | Four-center | Local PNOs |
-| [`! RI-DLPNO-MP2 cc-pVDZ cc-pVDZ/C`](test/h2o-ri-dlpno-mp2.inp) | Fitted | Local PNOs |
+| Second-order Møller–Plesset perturbation theory | [`MP2`](test/h2o.inp) | [`RI-MP2`](test/h2o-ri-mp2.inp) |
+| Local MP2 | [`DLPNO-MP2`](test/h2o-dlpno-mp2.inp) | [`RI-DLPNO-MP2`](test/h2o-ri-dlpno-mp2.inp) |
+| Coupled cluster with singles and doubles | `CCSD` | — |
+| Local CCSD | [`DLPNO-CCSD`](test/h2o-dlpno-ccsd.inp) | [`RI-DLPNO-CCSD`](test/h2o-ri-dlpno-ccsd.inp) |
+| CCSD with perturbative triples | `CCSD(T)` | — |
 
-Keywords are case-insensitive. Headers accept the method and basis names in any order. RI requires an explicit correlation fitting basis for every atom. A coordinate-line `NewAuxCGTO` takes precedence over an element assignment, which takes precedence over the global `/C` name. An element-only orbital basis block can also contain fitting assignments. Conventional methods reject fitting options.
+**RI** (resolution of the identity) can be selected independently for the
+[self-consistent field (SCF) step](#scf-integrals) and for correlation.
+**DLPNO** (domain-based local pair natural orbital)
+methods restrict the virtual space for each occupied pair. Local triples,
+open-shell references, DFT, geometry optimization and vibrational frequencies
+are outside the current CLI's scope.
+
+## Input format
+
+Pass one `.inp` file to `TSCF`. This is the complete [quick-start input](test/h2o.inp).
 
 ```text
-! RI-DLPNO-MP2 cc-pVDZ cc-pVDZ/C
+! MP2 aug-cc-pVDZ
 %np 1
-%mem 1GB
-%basis
-    NewAuxCGTO O "def2-SVP/C" end
-%end
-%DLPNO
-    TightPNO
-    TCutPNO 1e-8
+%mem 4GB
+%SCF
+    Convergence VeryTight
+    ConvCheckMode 0
 %end
 0 1
 %xyz
-O  0.000000000000 0.000000000000 0
-H  0.756689922073 0.585891936993 0 NewAuxCGTO "aug-cc-pVDZ/C" end
-H -0.756689922073 0.585891936993 0
+O   0.00000  -0.07579  0.00000
+H   0.86681   0.60144  0.00000
+H  -0.86681   0.60144  0.00000
 %xyz
 ```
 
-After `%mem`, the charge and multiplicity can precede or follow the option blocks. All MP2 methods default to frozen core. A `%mp2` block accepts `full` or `frozen-core`. Add `natural-orbitals` for MP2 or RI-MP2 to write `mp2-no.molden`. All successful methods write `hf.molden`.
+1. Start with `!`, the method and the orbital basis. Keywords and basis names
+   are case-insensitive and can appear in any order on this line.
+2. Put `%np` and `%mem` on the next two lines, in that order. Use a thread
+   count from 1 to 65536 and a positive integer memory limit such as `512MB` or `4GB`.
+3. Give the molecular charge and spin multiplicity as two integers. `0 1`
+   specifies a neutral singlet. RHF requires a singlet with a positive, even
+   number of explicitly treated electrons.
+4. Place optional blocks between `%mem` and the geometry, before or after
+   the charge and multiplicity. Close each block with `%end`.
+5. Enclose the Cartesian coordinates in two standalone `%xyz` lines.
+   Give one element symbol and three coordinates in **ångströms** per atom.
+   The closing `%xyz` ends the input.
 
-### Local controls
+### Core correlation and orbital export
 
-The `%DLPNO` block takes one setting per line and ends with `%end`. NormalPNO is the CLI default. Each preset resets the thresholds in its row. Later settings override individual values.
+Use `full` to correlate all explicitly treated electrons. Electrons replaced by
+an ECP remain excluded. The default `frozen-core` count depends on the element,
+orbital basis and ECP. Check the reported number of frozen occupied orbitals
+when comparing results across programs.
 
-| Preset | TCutDO | TCutPNO | TCutMKN (RI only) |
-| --- | ---: | ---: | ---: |
-| LoosePNO | 2e−2 | 1e−7 | 1e−3 |
-| NormalPNO | 1e−2 | 1e−8 | 1e−3 |
-| TightPNO | 5e−3 | 1e−9 | 1e−3 |
+For MP2 or RI-MP2, this block also requests natural orbitals in `mp2-no.molden`.
+Local MP2 accepts the core setting only.
 
-- `TCutDO` selects PAOs by differential overlap. All PAOs on a selected atom enter the domain. `TCutMKN` selects fitting atoms by modified Mulliken population. The two occupied orbitals contribute the union of their domains.
-- `TCutDOij` (1e−5) and `TCutPre` (1e−6 Eh) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e−2) selects the transition-dipole domain. `TCutPNO` cuts the pair density spectrum. Set `TCutDO`, `TCutDOij`, `TCutPre`, `TCutPNO` and, for RI, `TCutMKN` to zero for a full-space comparison.
-- `Localize true` uses Foster–Boys (`LocMet FB`). `Localize false` retains canonical occupied orbitals. The defaults are `LocTol 1e-6`, `LocTolRel 1e-8`, `LocMaxIter 128`, `PAONormThresh 1e-10`, `PAOOverlapThresh 1e-8` and `MaxIter 100`. `FineGrid true` changes 60×18×36 points per atom to 80×28×56.
-- The corrected energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction. The C++ API also supports two-pass CC pair preparation through `DlpnoMp2Options::prepare_cc`. Local and RI coupled-cluster solvers remain future work.
-
-### Fitting sets and kernel limits
-
-The [bundled auxiliary data](basis/aux/) come from [Basis Set Exchange](https://www.basissetexchange.org/) 0.12, RIFIT data version 1. Each Gaussian94 file includes its source, references and covered atomic numbers. The [auxiliary license](basis/aux/LICENSE) is installed alongside the files. The orbital basis library remains separate. The table gives inclusive atomic numbers and the highest angular momentum anywhere in each set. The required limit depends on the selected atoms.
-
-| Fitting name (append `/C`) | Atomic numbers | Maximum l |
-| --- | --- | ---: |
-| cc-pVDZ | 1–18, 31–36 | 4 |
-| cc-pVTZ, cc-pVQZ, cc-pV5Z | 1–18, 21–36 | 6, 7, 8 |
-| aug-cc-pVDZ | 1–2, 4–10, 12–18, 31–36 | 4 |
-| aug-cc-pVTZ, aug-cc-pVQZ | 1–2, 4–10, 12–18, 21–36 | 6, 7 |
-| aug-cc-pV5Z | 1–10, 13–18, 21–36 | 8 |
-| cc-pV6Z, aug-cc-pV6Z | 1–2, 5–10, 13–18 | 7 |
-| def2-SVP, def2-SVPD, def2-TZVP, def2-TZVPD | 1–57, 72–86 | 5 |
-| def2-TZVPP, def2-TZVPPD, def2-QZVPP, def2-QZVPPD | 1–57, 72–86 | 6 |
-| def2-QZVP | 1–20, 31–38, 49–56, 81–86 | 6 |
-
-`TSCF_LIBINT2_RI_MAX_AM` defaults to the orbital profile (3 for f, 4 for g). To raise the zero-order two-center and three-center fitting limit while keeping the orbital and derivative limits, configure a separate build. Values 4, 5 and 6 enable g, h and i auxiliary shells respectively. Higher values require corresponding Libint2 support. Unsupported shells cause an error identifying the atom, fitting set and required configuration.
-
-```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-ri -DTSCF_LIBINT2_F_SHELLS=ON -DTSCF_LIBINT2_RI_MAX_AM=6
-cmake --build build-ri --parallel 1
-ctest --test-dir build-ri --parallel 1 --output-on-failure
+```text
+%mp2
+    full
+    natural-orbitals
+%end
 ```
 
-RI uses a relative Coulomb eigenvalue cutoff of 1e−12 and reports each factorization's dimension, rank, discarded directions and condition number. The local solver factors the metric on the selected atoms. Under memory pressure, the solvers reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead. On memory-limited WSL hosts, run single-job builds and serial CTest separately. The input `%mem` applies to the calculation process.
+For CCSD, CCSD(T) and both local CCSD variants, use the following block.
 
-### Water validation and timing
+```text
+%ccsd
+    full
+%end
+```
 
-The water examples explicitly request `VeryTight` and `ConvCheckMode 0` for reproducible reference energies. The three linked inputs use the same 0.957 Å, 104.5° water geometry. The original aug-cc-pVDZ example uses a different geometry. With a common tightly converged RHF input, the frozen-core and all-electron RI-MP2 correlation energies for cc-pVDZ, aug-cc-pVDZ and def2-SVP agree with the PySCF references within 1e−9 Eh. [Numerical tests](test/ri.cpp) also compare a mixed fitting basis and a direct local metric solve.
+## Basis sets and density fitting
 
-Run `python3 test/benchmark_mp2.py build/TSCF` with GNU time installed. The table shows one-thread medians over seven CLI runs after warm-up, using cc-pVDZ, frozen core, NormalPNO for local jobs and cc-pVDZ/C for RI. Timings are milliseconds on a Core i7-14650HX running WSL, GCC 13.3 and Eigen 5.0.1. Fitting includes metric construction and factorization. The transform column includes the three-center contraction for RI. Total time includes RHF and export.
+Use one [orbital basis](basis/) on the `!` line or assign bases by element
+in `%basis`. TSCF automatically applies ECPs supplied with the selected bases.
 
-| Method | Correlation (Eh) | Transform | Fit | Grid | PNO | Iteration | Total | Peak RSS (KiB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| MP2 | −0.201608962609 | 15.00 | — | — | — | — | 139.14 | 17088 |
-| RI-MP2 | −0.201593839820 | 1.88 | 0.45 | — | — | — | 128.01 | 17248 |
-| DLPNO-MP2 | −0.201607659788 | 16.70 | — | 58.95 | 0.39 | 3.22 | 203.06 | 23012 |
-| RI-DLPNO-MP2 | −0.201592514596 | 1.86 | 0.45 | 59.49 | 0.38 | 3.20 | 193.57 | 17952 |
+<details>
+<summary>Per-element basis sets and ECPs · hydrogen iodide example</summary>
 
-On the common RHF reference, RI shifts the full-space correlation energy by +15.123 µEh. Local truncation shifts the four-center and fitted energies by +1.303 and +1.325 µEh respectively. Grid evaluation dominates the local correlation time on this small molecule.
+Omit the orbital basis from the header and assign each element in the geometry
+exactly once. Elements may share a line, as in `C, H, O, N 6-31G*`. A group
+may include elements absent from the molecule.
 
-## Per-element basis sets
-
-Use `! METHOD` with a `%basis` block to assign basis sets by element. Each line contains a comma-separated list of element symbols followed by one basis name, for example `C, H, O, N 6-31G*`. Assign each element in the geometry exactly once. You can reuse a group that includes elements absent from the geometry. To use one basis for the entire molecule, put its name on the `!` line.
-
-This HI calculation uses an all-electron basis for hydrogen and the pseudopotential supplied with `cc-pVDZ-PP` for iodine.
+The following job uses an all-electron basis for hydrogen and an iodine ECP
+that replaces 28 core electrons.
 
 ```text
 ! CCSD(T)
@@ -240,20 +149,519 @@ I 0 0 1.61
 %xyz
 ```
 
-An explicit `%ecp` entry overrides the potential supplied by the chosen basis for that element. If shells at the same angular momentum use both spherical and Cartesian functions, TSCF expands the spherical functions into Cartesian functions for Molden export. The calculation uses each basis set's original convention.
+To override a potential, add an `%ecp` block with entries such as
+`I="potentials/iodine.g94"`. Relative paths start in the input file's directory.
 
-## CCSD and CCSD(T)
+When shells of the same angular momentum mix spherical and Cartesian functions,
+TSCF expands the spherical functions into Cartesian functions for Molden export.
+The calculation uses each basis set's original convention.
 
-Change the first line of the example to `! CCSD aug-cc-pVDZ` for a frozen-core CCSD total energy of approximately −76.24289663 hartree. Use `! CCSD(T) aug-cc-pVDZ` to compute the perturbative triples correction of approximately −0.00642448 hartree and a total energy of approximately −76.24932110 hartree.
+</details>
 
-Both methods default to frozen core. To correlate all explicitly treated electrons, insert this block before the geometry.
+### SCF integrals
+
+By default, RHF uses four-center Coulomb (J) and exchange (K) integrals.
+Add `RI-J` to fit J or `RI-JK` to fit both J and K with **any** method.
+The `RI-` prefix on the method controls correlation alone.
+
+| Input header | SCF J | SCF K | Correlation |
+| --- | --- | --- | --- |
+| `! HF def2-SVP` | Four-center | Four-center | — |
+| [`! HF RI-J def2-SVP def2/J`](test/h2o-ri-j.inp) | Fitted | Four-center | — |
+| [`! HF RI-JK cc-pVDZ cc-pVDZ/JK`](test/h2o-ri-jk.inp) | Fitted | Fitted | — |
+| `! MP2 RI-JK cc-pVDZ cc-pVDZ/JK` | Fitted | Fitted | Four-center |
+| [`! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C`](test/h2o-ri-jk-mp2.inp) | Fitted | Fitted | Fitted |
+| `! CCSD(T) RI-JK def2-SVP def2/JK` | Fitted | Fitted | Four-center |
+
+Each fit requires a matching [auxiliary basis](basis/aux/) on every atom.
+Use `/J` for RI-J, `/JK` for RI-JK and `/C` for fitted correlation.
+For water, the quick-start build supports `cc-pVDZ/JK` and `cc-pVDZ/C`.
+Oxygen with `def2/J` or `def2/JK` requires an [auxiliary limit](#fitting-sets-and-kernel-limits)
+of at least 4.
+
+<details>
+<summary>Override auxiliary bases by element or atom</summary>
+
+Use `NewAuxJGTO`, `NewAuxJKGTO` or `NewAuxCGTO` for the corresponding fit.
+In `%basis`, write one `KEYWORD ELEMENT NAME` assignment per line without
+a trailing `end`. Close the block with `%end`. On a coordinate line, use
+`KEYWORD NAME end` for each atom-specific assignment.
+
+An assignment on a coordinate line overrides the element setting in `%basis`,
+which overrides the global name. TSCF rejects duplicate assignments at the
+same level, mismatched suffixes and settings for inactive fits.
+
+Here `%basis` assigns an augmented JK basis to hydrogen. The first hydrogen
+overrides that setting and uses the unaugmented JK basis with an augmented
+correlation basis.
 
 ```text
-%ccsd
-    full
+! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C
+%np 2
+%mem 1GB
+%basis
+    NewAuxJKGTO H "aug-cc-pVDZ/JK"
+%end
+0 1
+%xyz
+O 0 0 0
+H 0.756689922073 0.585891936993 0 NewAuxJKGTO cc-pVDZ/JK end NewAuxCGTO aug-cc-pVDZ/C end
+H -0.756689922073 0.585891936993 0
+%xyz
+```
+
+</details>
+
+### Fitting sets and kernel limits
+
+`TSCF_LIBINT2_RI_MAX_AM` defaults to the orbital profile (3 for f, 4 for g).
+Only the selected atoms determine the required angular momentum. If a shell
+exceeds the build limit, TSCF reports the atom, fitting set and required value.
+
+<details>
+<summary>Bundled auxiliary bases, element coverage and a build for higher angular momenta</summary>
+
+The tables list inclusive atomic numbers and the largest angular momentum ℓ
+anywhere in each fitting set.
+
+**SCF fitting**
+
+| Name | Atomic numbers | Maximum ℓ |
+| --- | --- | ---: |
+| def2/J, def2/JK | 1–86 | 6 |
+| cc-pVDZ/JK, aug-cc-pVDZ/JK | 1, 5–10, 13–18, 31–36 | 3 |
+| cc-pVTZ/JK, aug-cc-pVTZ/JK | Same as cc-pVDZ/JK | 4 |
+| cc-pVQZ/JK, aug-cc-pVQZ/JK | Same as cc-pVDZ/JK | 5 |
+| cc-pV5Z/JK, aug-cc-pV5Z/JK | Same as cc-pVDZ/JK | 6 |
+
+**Correlation fitting**
+
+| Fitting name (append `/C`) | Atomic numbers | Maximum ℓ |
+| --- | --- | ---: |
+| cc-pVDZ | 1–18, 31–36 | 4 |
+| cc-pVTZ, cc-pVQZ, cc-pV5Z | 1–18, 21–36 | 6, 7, 8 |
+| aug-cc-pVDZ | 1–2, 4–10, 12–18, 31–36 | 4 |
+| aug-cc-pVTZ, aug-cc-pVQZ | 1–2, 4–10, 12–18, 21–36 | 6, 7 |
+| aug-cc-pV5Z | 1–10, 13–18, 21–36 | 8 |
+| cc-pV6Z, aug-cc-pV6Z | 1–2, 5–10, 13–18 | 7 |
+| def2-SVP, def2-SVPD, def2-TZVP, def2-TZVPD | 1–57, 72–86 | 5 |
+| def2-TZVPP, def2-TZVPPD, def2-QZVPP, def2-QZVPPD | 1–57, 72–86 | 6 |
+| def2-QZVP | 1–20, 31–38, 49–56, 81–86 | 6 |
+
+To increase the limit for zero-order two- and three-center integrals while
+keeping the f-shell orbital and first-derivative profile, configure a separate
+build. Limits 4, 5 and 6 enable g, h and i auxiliary shells. Higher values
+require corresponding Libint2 support.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-ri \
+    -DTSCF_LIBINT2_F_SHELLS=ON -DTSCF_LIBINT2_RI_MAX_AM=6
+cmake --build build-ri --parallel 1
+ctest --test-dir build-ri --parallel 1 --output-on-failure
+```
+
+</details>
+
+## Convergence
+
+### SCF convergence
+
+The CLI uses `NormalSCF` for HF and RHF, `VeryTightSCF` for post-HF methods
+and a limit of 125 iterations. All six convergence tests must pass in the
+same iteration. To change the preset, use a header such as
+`! MP2 cc-pVDZ TightSCF` or add a `%SCF` block.
+
+<details>
+<summary>SCF presets, thresholds and diagnostic definitions</summary>
+
+The block overrides the header. Settings apply in input order. A preset resets
+all six thresholds and preserves `MaxIter`. This example tightens the two
+orbital thresholds after selecting `Tight`.
+
+```text
+%SCF
+    Convergence Tight
+    MaxIter 200
+    TolG 1e-6
+    TolX 1e-6
 %end
 ```
 
-CCSD uses the job's `%mem` budget to select storage for the half-transformed integrals and the four-virtual MO integrals. When either spills to disk, TSCF creates a private scratch directory under `tmp/` next to the input file. Scratch files are split into volumes of up to 4 GiB, and I/O blocks target 32 MiB within the available memory. The report shows estimated disk use and actual I/O. Each job cleans up its own scratch directory when it exits normally or reports a calculation error. Amplitudes, DIIS history, and integral blocks containing occupied orbitals need to fit in memory.
+Use positive finite thresholds and a positive integer limit. Either `end` or
+`%end` closes this block. The only supported mode is `ConvCheckMode 0`, which
+is optional. The numerical limits follow [ORCA 7.0, Table 2.33](https://www.faccts.de/docs/orca/7.0/manual/contents/essentials/scf.html).
+TSCF requires all six checks for every preset. `MediumSCF` aliases `NormalSCF`.
 
-CCSD(T) shares the CCSD integral transformation. After CCSD converges, the triples correction uses the converged amplitudes and in-memory integral blocks. The CLI reports the CCSD correlation energy, the triples correction, and the total energy.
+| Keyword | TolE | TolRMSP | TolMaxP | TolErr | TolG | TolX |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| SloppySCF | 3e-5 | 1e-5 | 1e-4 | 1e-4 | 3e-4 | 3e-4 |
+| LooseSCF | 1e-5 | 1e-4 | 1e-3 | 5e-4 | 1e-4 | 1e-4 |
+| NormalSCF | 1e-6 | 1e-6 | 1e-5 | 1e-5 | 5e-5 | 5e-5 |
+| StrongSCF | 3e-7 | 1e-7 | 3e-6 | 3e-6 | 2e-5 | 2e-5 |
+| TightSCF | 1e-8 | 5e-9 | 1e-7 | 5e-7 | 1e-5 | 1e-5 |
+| VeryTightSCF | 1e-9 | 1e-9 | 1e-8 | 1e-8 | 2e-6 | 2e-6 |
+| ExtraTightSCF | 1e-10 | 1e-10 | 1e-9 | 1e-9 | 2e-7 | 2e-7 |
+| ExtremeSCF | 1e-14 | 1e-14 | 1e-14 | 1e-14 | 1e-9 | 1e-9 |
+
+The report shows the effective thresholds and per-iteration diagnostics.
+Testing starts with the second Fock build because the initial superposition
+of atomic densities (SAD) has no molecular orbital frame.
+
+- `TolE` limits the absolute change in total energy (Eh).
+- `TolRMSP` and `TolMaxP` limit the RMS and maximum absolute changes in the spin-summed atomic orbital (AO) density P.
+- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF.
+- `TolG` limits the largest absolute orbital gradient component (Eh). TSCF uses gₐᵢ = 4Fₐᵢ in the molecular orbital basis before DIIS extrapolation.
+- `TolX` limits the largest principal angle (radians) between the current and proposed occupied subspaces. It ignores sign changes and rotations within either subspace.
+
+Both orbital diagnostics vanish when there are no virtual orbitals. Roundoff
+can prevent convergence with `ExtremeSCF`. Integral screening, the DLPNO grid
+and correlation iterations have independent controls. C++ callers that omit
+`RhfOptions::criteria` use a relative energy and normalized commutator test.
+
+</details>
+
+### Local correlation
+
+The CLI defaults to `NormalPNO` for local MP2 and CCSD. To test the sensitivity
+of an energy to domain and pair truncation, rerun the same input with
+`TightPNO`. Keep the geometry, basis sets, frozen core and SCF settings fixed.
+
+```text
+%DLPNO
+    TightPNO
+%end
+```
+
+<details>
+<summary>DLPNO presets, localization and pair selection</summary>
+
+Use one setting per line. Each preset resets the applicable thresholds in
+its row. Place individual overrides after the preset.
+
+| Preset | TCutDO | TCutPNO (MP2) | TCutPNO (CCSD) | TCutPairs (CCSD, Eh) | TCutMKN (RI only) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| LoosePNO | 2e-2 | 1e-7 | 1e-6 | 1e-3 | 1e-3 |
+| NormalPNO | 1e-2 | 1e-8 | 3.33e-7 | 1e-4 | 1e-3 |
+| TightPNO | 5e-3 | 1e-9 | 1e-7 | 1e-5 | 1e-3 |
+
+- `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`.
+- `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid true` increases the grid from 60 × 18 × 36 to 80 × 28 × 56 points per atom.
+- `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
+- `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
+- `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
+
+For a full-domain comparison, set `TCutDO`, `TCutDOij`, `TCutPre` and `TCutPNO`
+to zero. Also zero `TCutMKN` for fitted correlation and both `TCutPairs` and
+`TCutPairsMP2` for local CCSD. Numerical rank checks still apply.
+
+</details>
+
+<details>
+<summary>DLPNO-CCSD pair classes, stopping criteria and C++ interfaces</summary>
+
+This example overrides the occupation cutoff and shows the default iteration
+limits and CC tolerances.
+
+```text
+%DLPNO
+    TightPNO
+    TCutPNO 1e-8
+    MaxIter 100
+    CCMaxIter 100
+    CCEnergyTol 1e-9
+    CCR1Tol 1e-7
+    CCR2Tol 1e-7
+%end
+```
+
+`TCutPairsMP2` (1e-6 Eh) eliminates off-diagonal pairs with small coarse-domain
+energies. `TCutPairs` classifies the retained pairs by the magnitude of their
+fine-domain energies, counting both orientations. Diagonal pairs remain strong.
+
+Weak doubles stay at their projected MP2 values and contribute to singles,
+strong doubles and the energy. The final correlation energy includes strong
+and weak pair energies, eliminated-pair and dipole estimates, and one PNO
+correction computed when rebuilding the CC space.
+
+`CCMaxIter` limits CCSD iterations. The absolute energy change (Eh) and both
+unpreconditioned residual norms must pass together. The doubles norm counts
+both orientations. Failure to converge in either MP2 or CCSD stops the job.
+
+In the [C++ interface](include/tscf/dlpno.hpp), `DlpnoMp2Options::prepare_cc`
+enables two-pass pair preparation. `run_dlpno_ccsd` defaults to full domains
+and all strong pairs. Shared options live in `DlpnoCcsdOptions::mp2`. The result
+retains projected MP2 doubles and final CC amplitudes. Only a converged job
+has a final `corrected_energy`.
+
+</details>
+
+## Memory and scratch files
+
+`%mem` caps the **whole process's virtual address space** under Linux
+(`RLIMIT_AS`). The units `MB` and `GB` use powers of 1024. The limit includes
+libraries and thread stacks and cannot exceed an inherited system limit.
+If a job runs out of memory, try fewer threads or a larger `%mem`.
+
+TSCF reports stage timings, estimated memory use and scratch I/O. When
+fitted SCF or coupled cluster data exceed the available memory, the solver
+can use private scratch files under `tmp/` **beside the input file**.
+Ensure that location is writable and has enough free space. TSCF removes
+the job's scratch directory on normal exit and on handled calculation errors.
+
+<details>
+<summary>Integral algorithms and memory requirements by method</summary>
+
+- **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number.
+- **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
+- **RI-JK** caches whitened factors Bₚ. The first exchange build sums Bₚ D Bₚᵀ for the fractional SAD density. Subsequent builds sum (Bₚ Cocc)(Bₚ Cocc)ᵀ over the full occupied space.
+- **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes and worker counts. It releases the cache before measuring the correlation budget.
+- **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead.
+- **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
+- **DLPNO-CCSD** reduces transformation tiles and worker count before moving local factors to disk. Amplitudes, DIIS history, overlaps, mixed-domain Coulomb and exchange blocks, and at least one local factor block must fit in memory.
+
+</details>
+
+## Installation
+
+To install the standard build under `$HOME/.local`, use a fresh build directory.
+This profile checks Libint2 through g shells and second derivatives. The
+[quick start](#quick-start) checks through f shells and first derivatives.
+These checks exercise integral kernels only.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-standard \
+    -DCMAKE_INSTALL_PREFIX="$HOME/.local"
+cmake --build build-standard --parallel 1
+ctest --test-dir build-standard --output-on-failure
+cmake --install build-standard
+"$HOME/.local/bin/TSCF" test/h2o.inp
+```
+
+The installation includes the CLI, basis and ECP data, and licenses. To select
+a different basis library at runtime, set `TSCF_BASIS_DIR` to the directory
+containing the orbital `.g94` files and the `aux/` subdirectory. Otherwise
+TSCF checks the configured installation directory first, then the build's
+`MP2_BASIS_DIR` (defaulting to the repository's `basis/`).
+
+<details>
+<summary>Dependency versions, custom installations and offline builds</summary>
+
+TSCF requires CMake 3.18 or newer, a C++17 compiler and the OpenMP runtime.
+Building Libint2 from source raises the CMake minimum to 3.19 and requires a C
+compiler, Boost headers and GMP with its C++ interface. Building Libecpint
+requires a Python interpreter with its standard library.
+
+| Dependency | Version built on a cache miss | Installation prefix | CMake package directory |
+| --- | --- | --- | --- |
+| Eigen | 5.0.1 | `Eigen_ROOT` | `Eigen_DIR` |
+| Libecpint ≥ 1.1 | 1.1.0 | `ecpint_ROOT` | `ecpint_DIR` |
+| Libint2 with C++ API | 2.14.1 | `Libint2_ROOT` | `Libint2_DIR` |
+
+CMake checks explicit paths (including `CMAKE_PREFIX_PATH`), then
+`deps/install/`, then system installations. An explicit `Eigen_DIR` must
+contain a usable Eigen package. For example, set these variables before
+configuring to try existing installations.
+
+```sh
+export Libint2_ROOT="$HOME/opt/libint2"
+export ecpint_ROOT="$HOME/opt/libecpint"
+```
+
+The [dependency recipes](cmake/Dependencies.cmake) check Libint2 support
+for overlap, kinetic, nuclear attraction and two-, three- and four-center
+Coulomb integrals. If no suitable installation is available, CMake builds
+the dependency during configuration. Compatible builds share installations
+and verified source archives in `deps/`. A populated cache supports offline
+builds. Downloading and building the release archives requires no Git checkout.
+
+</details>
+
+### BLAS and LAPACK backends
+
+Eigen supplies the default linear algebra routines. To use an external
+LP64 backend (32-bit BLAS and LAPACK integers), enable exactly one option.
+
+| CMake option | Backend |
+| --- | --- |
+| `-DTSCF_USE_LAPACK=ON` | OpenMP OpenBLAS and LAPACKE |
+| `-DTSCF_USE_MKL=ON` | Intel oneMKL with the Intel oneAPI C++ compiler |
+| `-DTSCF_USE_AOCL=ON` | Multithreaded AMD AOCL with the AMD AOCC C++ compiler |
+
+<details>
+<summary>Compiler environments, library paths and thread settings</summary>
+
+**OpenBLAS** requires the OpenMP variant. Set `OpenBLAS_DIR` to the directory
+containing its `OpenBLASConfig.cmake` if CMake cannot find it.
+
+**oneMKL** requires CMake 3.20 or newer, `icpx`, oneMKL LP64 shared libraries
+and Intel OpenMP (`libiomp5`). Use a fresh build directory. Load the oneAPI
+environment in each shell used to configure, build, test or run TSCF. The
+script sets `MKLROOT` and updates `PATH` and `LD_LIBRARY_PATH`.
+
+```bash
+source "$HOME/intel/oneapi/setvars.sh"
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
+cmake --build build-mkl --parallel 1
+./build-mkl/TSCF test/h2o.inp
+```
+
+**AOCL** requires OpenMP `libblis-mt` and `libflame` with LAPACKE, or a unified
+OpenMP `libaocl` with both interfaces. Use the same OpenMP runtime as TSCF.
+Load AOCC and configure a fresh build with the multithreaded AOCL prefix.
+
+```bash
+source /path/to/setenv_AOCC.sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-aocl \
+    -DTSCF_USE_AOCL=ON -DAOCL_ROOT=/path/to/aocl/aocc/MT
+cmake --build build-aocl --parallel 1
+```
+
+CMake also reads `AOCL_ROOT` from the environment. Load the AOCL environment
+if the shared libraries are outside the loader's search paths.
+`TSCF_AOCL_ARCH=auto` selects `-march=native` for native builds on AMD hosts
+and `-march=znver1` otherwise. Use `-DTSCF_AOCL_ARCH=znver4` to target Zen 4.
+
+With an external backend, the launcher sets `OMP_NUM_THREADS` from `%np`
+before starting the worker. Backend calls inside an OpenMP team use one
+thread per worker. The CLI applies `%mem` after backend initialization.
+
+</details>
+
+## Validation and benchmarks
+
+Run the regression suite from the repository root after building.
+
+```sh
+ctest --test-dir build --output-on-failure
+```
+
+To reproduce these **total energies**, change only the method in the first
+line of [test/h2o.inp](test/h2o.inp). Keep the geometry, aug-cc-pVDZ basis,
+`VeryTightSCF` reference and four-center integrals unchanged. The correlated
+calculations freeze one occupied orbital.
+
+| Input header | Total energy (Eh) |
+| --- | ---: |
+| `! RHF aug-cc-pVDZ` | −76.00335406 |
+| `! MP2 aug-cc-pVDZ` | −76.23581946 |
+| `! CCSD aug-cc-pVDZ` | −76.24289662 |
+| `! CCSD(T) aug-cc-pVDZ` | −76.24932110 |
+
+The perturbative triples correction is −0.00642448 Eh. The cc-pVDZ examples
+use a **different water geometry**. Compare methods at the same coordinates
+before interpreting an energy difference.
+
+<details>
+<summary>Numerical tests and independent PySCF references</summary>
+
+- [CLI regressions](test/ccsd_cli.cmake) check RHF, MP2, CCSD and CCSD(T) energies, ECPs, input diagnostics and Molden files.
+- [Fitted SCF tests](test/scf_ri.cpp) check H₂ and water reference energies to 1e-9 Eh, subject to the compiled auxiliary limit. They also exercise scratch storage and post-HF calculations.
+- [RI-MP2 tests](test/ri.cpp) compare frozen-core and full correlation energies with PySCF to 1e-9 Eh for cc-pVDZ, aug-cc-pVDZ and def2-SVP. They also cover mixed fitting bases and local metric solves.
+- [Local orbital tests](test/dlpno.cpp) and [DLPNO-CCSD tests](test/dlpno_ccsd.cpp) check the domain construction and full-domain limits.
+
+To regenerate comparison values, run the following scripts in a Python
+environment with NumPy and PySCF 2.15.1. PySCF is optional for the CLI and CTest.
+
+```sh
+python3 test/reference_scf_ri.py
+python3 test/reference_dlpno_ccsd.py
+```
+
+The [SCF script](test/reference_scf_ri.py) also verifies the ten SCF fitting
+files and evaluates post-HF energies at fixed fitted Fock. The
+[local CCSD script](test/reference_dlpno_ccsd.py) keeps the conventional
+RHF reference fixed while changing the correlation integrals.
+
+</details>
+
+<details>
+<summary>SCF and MP2 timings, correlation energies and peak memory</summary>
+
+The benchmarks require Python 3 and GNU time at `/usr/bin/time`. For the SCF
+benchmark use a build with auxiliary limit ≥ 4, such as the standard build.
+
+```sh
+python3 test/benchmark_scf_ri.py build-standard/TSCF
+python3 test/benchmark_mp2.py build/TSCF
+python3 test/benchmark_dlpno_ccsd.py build/TSCF
+```
+
+The tables show one-thread medians of seven CLI runs after one warm-up per
+case on a Core i7-14650HX with GCC 13.3 and Eigen 5.0.1. Both use cc-pVDZ and
+`VeryTightSCF`. Peak RSS covers the entire process. These measurements depend
+on hardware and build settings.
+
+**SCF** used a 1 GB process limit and Libint2 auxiliary kernels through ℓ = 5.
+RI-J used def2/J and RI-JK used cc-pVDZ/JK.
+
+| Molecule | SCF | Cache setup (ms) | Fock builds (ms) | SCF iterations (ms) | Peak RSS (KiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| H₂O | Four-center | — | 97.66 | 98.37 | 17,324 |
+| H₂O | RI-J | 3.92 | 93.95 | 94.61 | 19,932 |
+| H₂O | RI-JK | 3.38 | 2.07 | 2.62 | 20,276 |
+| C₂H₄ | Four-center | — | 964.69 | 967.65 | 23,148 |
+| C₂H₄ | RI-J | 12.39 | 928.47 | 931.48 | 22,764 |
+| C₂H₄ | RI-JK | 22.57 | 20.07 | 22.49 | 24,080 |
+
+Cache setup includes auxiliary loading, metric decomposition and generation
+of the packed rows. Iterations include molecular Fock builds, DIIS and
+diagonalization. AO preparation and SAD are timed separately. Direct exchange
+accounts for most of the RI-J iteration time on both molecules.
+
+**MP2** used the [cc-pVDZ water geometry](test/h2o-dlpno-mp2.inp), frozen core,
+`NormalPNO` for local methods and cc-pVDZ/C for RI. Timings are in milliseconds
+under WSL. Fitting includes metric construction and factorization. Transformation
+includes the RI three-center contraction. Total time includes RHF and export.
+
+| Method | Correlation (Eh) | Transform | Fit | Grid | PNO | Iteration | Total | Peak RSS (KiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| MP2 | −0.201608962609 | 15.00 | — | — | — | — | 139.14 | 17088 |
+| RI-MP2 | −0.201593839820 | 1.88 | 0.45 | — | — | — | 128.01 | 17248 |
+| DLPNO-MP2 | −0.201607659788 | 16.70 | — | 58.95 | 0.39 | 3.22 | 203.06 | 23012 |
+| RI-DLPNO-MP2 | −0.201592514596 | 1.86 | 0.45 | 59.49 | 0.38 | 3.20 | 193.57 | 17952 |
+
+On this common RHF reference, fitting shifts the full-space correlation energy
+by +15.123 µEh. Local truncation shifts the four-center and fitted energies by
++1.303 and +1.325 µEh, respectively. Grid evaluation dominates the local
+correlation time for this molecule.
+
+See the [DLPNO-CCSD implementation notes and benchmarks](docs/dlpno-ccsd-t.md#4-dlpno-ccsd)
+(in Chinese) for one- to four-thread water monomer and dimer results.
+
+</details>
+
+## Contributing
+
+For a [bug report](https://github.com/zhaixiaoyi001/TSCF/issues), include a
+minimal `.inp` file, the expected and observed results, the TSCF commit and
+the build configuration printed by CMake. For numerical changes, include
+a regression test and describe the reference calculation and tolerance.
+
+## Citation
+
+When reporting calculations, cite the [TSCF repository](https://github.com/zhaixiaoyi001/TSCF)
+and identify the exact revision with `git rev-parse HEAD`. Report the orbital
+and auxiliary bases, ECPs, frozen-core choice, SCF thresholds and any local
+correlation cutoffs. Cite the original method and basis set publications
+relevant to your calculation.
+
+<details>
+<summary>Method references and basis set provenance</summary>
+
+- For local correlation, see [Riplinger and Neese (2013)](https://doi.org/10.1063/1.4773581), [Riplinger et al. (2016)](https://doi.org/10.1063/1.4939030) and [Jiang et al. (2024)](https://doi.org/10.1063/5.0219963).
+- The [SCF fitting files](basis/aux/) are Gaussian94 conversions of PySCF 2.15.1 data. The def2 sets derive from Basis Set Exchange v0.8.12, data version 1 (Turbomole 7.3). See Weigend's [Coulomb](https://pubmed.ncbi.nlm.nih.gov/16633586/) and [exchange](https://pubmed.ncbi.nlm.nih.gov/17568435/) fitting papers.
+- The correlation-consistent JK sets follow the MOLPRO 2009 data distributed with PySCF, including extrapolated Ne, Ar and Kr, truncated double-zeta sets and even-tempered augmentation.
+- The `/C` sets come from [Basis Set Exchange](https://www.basissetexchange.org/) 0.12, RIFIT data version 1. Each auxiliary file lists its source, references and covered elements.
+
+</details>
+
+## License
+
+TSCF is distributed under the [GNU General Public License, version 3](LICENSE)
+(`GPL-3.0-only`), without warranty. Separate terms apply to the
+[orbital basis library](basis/LICENSE), [Basis Set Exchange data](basis/aux/LICENSE)
+and [PySCF data](basis/aux/PYSCF-LICENSE). See also the [PySCF notice](basis/aux/PYSCF-NOTICE).
+
+Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed
+it into TSCF in November 2026. The original example is copyright © 2004–2026
+Edward F. Valeev.

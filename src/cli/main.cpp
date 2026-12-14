@@ -40,6 +40,8 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
   report.molecule(integrals);
   report.input_file(job.input_text);
   report.rhf_started(job.rhf, job.scf_preset);
+  if (job.rhf.integrals.mode != tscf::ScfIntegralMode::four_center)
+    job.rhf.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
   const auto hf = tscf::run_rhf(integrals, job.rhf, progress);
   if (!hf.converged) {
     errors.rhf_not_converged(hf.iterations);
@@ -51,11 +53,11 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
   const bool local = job.method == tscf::cli::Method::dlpno_mp2 ||
                      job.method == tscf::cli::Method::ri_dlpno_mp2;
   if (local || job.method == tscf::cli::Method::mp2 || job.method == tscf::cli::Method::ri_mp2) {
-    job.mp2.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    job.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.mp2_started(job.mp2.integrals.ri, local);
     if (local) {
-      job.local.memory_bytes = job.mp2.memory_bytes;
-      const auto result = tscf::run_dlpno_mp2(integrals, hf, job.local, progress);
+      job.local.mp2.memory_bytes = job.mp2.memory_bytes;
+      const auto result = tscf::run_dlpno_mp2(integrals, hf, job.local.mp2, progress);
       if (!result.converged) {
         errors.error("DLPNO-MP2 did not converge after " + std::to_string(result.iterations) +
                      " iterations");
@@ -68,8 +70,19 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
       mp2 = tscf::run_mp2(integrals, hf, job.mp2, progress);
     }
     report.mp2_result(hf, mp2, job.mp2.frozen_core);
+  } else if (job.local.mp2.prepare_cc) {
+    job.local.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
+    report.local_cc_started(job.local);
+    const auto result = tscf::run_dlpno_ccsd(integrals, hf, job.local, progress);
+    if (!result.converged) {
+      const bool cc = result.mp2.converged;
+      errors.error(std::string(cc ? "DLPNO-CCSD" : "DLPNO-MP2") + " did not converge after " +
+                   std::to_string(cc ? result.iterations : result.mp2.iterations) + " iterations");
+      return 1;
+    }
+    report.local_cc_result(hf, result);
   } else if (job.method == tscf::cli::Method::ccsd) {
-    job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    job.ccsd.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.ccsd_started(job.ccsd, false);
     const auto ccsd = tscf::run_ccsd(integrals, hf, job.ccsd, progress);
     if (!ccsd.converged) {
@@ -78,7 +91,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
     }
     report.ccsd_result(hf, ccsd, job.ccsd.frozen_core);
   } else if (job.method == tscf::cli::Method::ccsd_t) {
-    job.ccsd.memory_bytes = tscf::cli::correlation_memory_budget(job.memory_limit);
+    job.ccsd.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.ccsd_started(job.ccsd, true);
     const auto ccsd_t = tscf::run_ccsd_t(integrals, hf, job.ccsd, progress);
     if (!ccsd_t.triples_energy) {

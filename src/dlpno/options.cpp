@@ -4,6 +4,11 @@
 
 namespace tscf {
 
+DlpnoCcsdOptions::DlpnoCcsdOptions() {
+  mp2.prepare_cc = true;
+  mp2.t_cut_pairs = mp2.t_cut_pairs_mp2 = 0;
+}
+
 void apply_pno_preset(DlpnoMp2Options& o, PnoPreset preset) {
   o.preset = preset;
   o.retain_all_pnos = false;

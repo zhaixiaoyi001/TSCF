@@ -17,7 +17,7 @@ if(NOT EXISTS "${CMAKE_CURRENT_BINARY_DIR}/ri-cli/density/mp2-no.molden")
 endif()
 
 string(REPLACE "! RI-MP2 cc-pVDZ cc-pVDZ/C" "! Def2-SVP/c cC-pvDz Ri-mP2" mixed "${water}")
-string(REPLACE "0 1" "%basis\nNewAuxCGTO O cc-pvdz/C end\nNewAuxCGTO H \"cc-pvdz/c\" end\n%end\n0 1" mixed "${mixed}")
+string(REPLACE "0 1" "%basis\nNewAuxCGTO O cc-pvdz/C\nNewAuxCGTO H \"cc-pvdz/c\"\n%end\n0 1" mixed "${mixed}")
 string(REPLACE "0\nH -" "0 NewAuxCGTO \"aug-cc-pVDZ/C\" end\nH -" mixed "${mixed}")
 job(mixed "${mixed}" 0 "atom 2 H aug-cc-pVDZ/C" "atom 3 H cc-pVDZ/C" "dimension 93" "-0[.]201596386")
 string(REPLACE "! Def2-SVP/c cC-pvDz Ri-mP2" "! RI-MP2" assigned "${mixed}")

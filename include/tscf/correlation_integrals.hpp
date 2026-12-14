@@ -2,13 +2,11 @@
 // data. RI jobs own the auxiliary shells and one active metric factorization.
 #pragma once
 
-#include "tscf/integrals.hpp"
+#include "tscf/ri.hpp"
 
 namespace tscf {
 
-// Returns the rectangular inverse square root in retained eigenvector rows.
-// Rejects nonfinite, asymmetric, indefinite and numerically empty metrics.
-Matrix whiten_metric(const Matrix& metric, double relative_cutoff, FitMetric& info);
+namespace detail { class RiIntegrals; }
 
 class CorrelationIntegrals {
  public:
@@ -49,9 +47,8 @@ class CorrelationIntegrals {
   std::size_t fit_bytes(int workers) const;
 
  private:
-  struct Fit;
   const AoIntegrals& ao_;
-  std::unique_ptr<Fit> fit_;
+  std::unique_ptr<detail::RiIntegrals> fit_;
 };
 
 }  // namespace tscf

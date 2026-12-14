@@ -3,6 +3,7 @@
 
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
+#include "tscf/dlpno.hpp"
 
 #include <iosfwd>
 #include <string_view>
@@ -34,6 +35,10 @@ class Report {
   void mp2_started(bool ri, bool local) const;
   // Writes the requested coupled cluster heading and convergence thresholds.
   void ccsd_started(const CcsdOptions& options, bool with_triples) const;
+  // Reports effective pair selection and convergence controls.
+  void local_cc_started(const DlpnoCcsdOptions& options) const;
+  // Prints the five energy terms and total for a converged local CC job.
+  void local_cc_result(const RhfResult& hf, const DlpnoCcsdResult& result) const;
   // Reports the RHF total energy in hartree.
   void rhf_result(const RhfResult& result) const;
   // Reports the MP2 correlation and total energies and any skip reason.

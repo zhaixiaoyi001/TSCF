@@ -195,15 +195,26 @@ Matrix AoIntegrals::sad_guess(std::ostream* log) const {
 
 Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precision,
                                           const ProgressCallback& progress) const {
+  return direct_fock(density, precision, threads(), false, progress);
+}
+
+Matrix AoIntegrals::rhf_exchange_contribution(const Matrix& density, double precision, int workers,
+                                              const ProgressCallback& progress) const {
+  return direct_fock(density, precision, workers, true, progress);
+}
+
+Matrix AoIntegrals::direct_fock(const Matrix& density, double precision, int workers,
+                                bool exchange_only, const ProgressCallback& progress) const {
+  detail::validate_threads(workers);
   if (density.rows() != overlap().rows() || density.cols() != overlap().cols() ||
       !density.allFinite())
     throw std::invalid_argument("Fock density must be finite and match the AO basis");
   if (!std::isfinite(precision) || precision <= 0.0)
     throw std::invalid_argument("Fock precision must be finite and positive");
-  const detail::ScopedThreads scope(threads());
+  const detail::ScopedThreads scope(workers);
   return detail::compute_2body_fock(basis(), density, impl_->shellpairs,
                                     impl_->shellpair_data, precision, schwarz_bounds(),
-                                    threads(), progress);
+                                    workers, progress, exchange_only);
 }
 
 Matrix AoIntegrals::rhf_fock_contribution(const Matrix& density, double precision,

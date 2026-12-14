@@ -10,7 +10,7 @@
 namespace tscf {
 
 // Identifies a calculation module or export that reports its estimated peak.
-enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2 };
+enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2, dlpno_ccsd };
 
 // Estimated peak storage in bytes, split into retained inputs and this stage's
 // working set. The sum excludes process overhead and disk scratch files.
@@ -34,6 +34,23 @@ struct OverlapConditioning {
   double condition_number;
   double conditioned_number;
   std::size_t dropped;
+};
+
+// SCF fitting is independent of the subsequent correlation integral choice.
+enum class ScfIntegralMode { four_center, ri_j, ri_jk };
+
+// Storage and generation cost of the packed AO three-center cache.
+struct ScfFitPlan {
+  bool disk;
+  int workers;
+  std::size_t cache_bytes, pair_columns, factor_rows;
+  double setup_seconds;
+};
+
+// Total Fock build time includes any scratch reads. I/O includes setup writes.
+struct ScfFockTiming {
+  std::size_t bytes_read, bytes_written;
+  double io_seconds, fock_seconds;
 };
 
 enum class ScfStage {
@@ -159,14 +176,30 @@ struct DlpnoTiming {
   std::size_t transform_bytes = 0, pno_bytes = 0, projection_bytes = 0, iteration_bytes = 0;
 };
 
+// Raw residual norms, before division by Jacobi denominators.
+struct DlpnoCcsdIteration {
+  int iteration;
+  double energy, energy_change, r1_norm, r2_norm, elapsed_seconds;
+};
+
+// Includes the CC integral store and the actual team and transform tile.
+struct DlpnoCcsdTiming {
+  double mp2_seconds = 0, integral_seconds = 0, iteration_seconds = 0, io_seconds = 0;
+  std::size_t workspace_bytes = 0, integral_bytes = 0, volumes = 0;
+  std::size_t bytes_read = 0, bytes_written = 0, tile = 0;
+  int workers = 0;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
-                                   OverlapConditioning, ScfStage, SadAtomicNonconvergence,
+                                   OverlapConditioning, ScfIntegralMode, ScfFitPlan, ScfFockTiming,
+                                   ScfStage, SadAtomicNonconvergence,
                                    FockPrecision, FockIntegralCount, ScfIteration, Mp2BatchPlan,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
                                    CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
                                    CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
                                    DlpnoSpace, DlpnoIteration, DlpnoTiming,
+                                   DlpnoCcsdIteration, DlpnoCcsdTiming,
                                    CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;
 
 // Solvers deliver each event synchronously on the calling thread. The event

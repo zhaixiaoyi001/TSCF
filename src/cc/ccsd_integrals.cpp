@@ -99,7 +99,7 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
                                  std::size_t occupied, int threads, std::size_t memory,
                                  CcsdIterationWorkspace iteration, std::size_t triples_workspace,
                                  CcsdStorageLimits limits, bool estimate_memory) {
-  if (limits.volume_bytes > ccsd_volume_bytes || limits.block_bytes == 0 ||
+  if (limits.volume_bytes > scratch_volume_bytes || limits.block_bytes == 0 ||
       limits.volume_bytes == 0)
     throw std::invalid_argument("Invalid CCSD scratch block or volume size");
 
@@ -355,7 +355,7 @@ std::size_t CcsdIntegralStorage::metadata_bytes() const {
 
 CcsdIntegrals::CcsdIntegrals(std::size_t occupied, std::size_t virtuals)
     : CcsdIntegrals(occupied, virtuals,
-                    detail::virtual_blocks(triangular_size(virtuals), ccsd_io_block_bytes, nullptr),
+                    detail::virtual_blocks(triangular_size(virtuals), scratch_io_block_bytes, nullptr),
                     nullptr, false) {}
 
 CcsdIntegrals::CcsdIntegrals(std::size_t occupied, std::size_t virtuals,

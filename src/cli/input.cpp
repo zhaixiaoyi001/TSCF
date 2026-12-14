@@ -220,7 +220,8 @@ void read_mp2_options(Input& input, Mp2Options& options) {
 }
 
 // Applies one directive per line. A preset resets only its own controls.
-void read_local(Input& input, DlpnoMp2Options& o) {
+void read_local(Input& input, DlpnoCcsdOptions& cc) {
+  auto& o = cc.mp2;
   auto& loc = o.orbitals;
   while (input.next()) {
     const auto t = words(lowercase(input.line));
@@ -241,10 +242,13 @@ void read_local(Input& input, DlpnoMp2Options& o) {
       (key == "localize" ? loc.localize : o.fine_grid) = value == "true";
     } else if (key == "locmet") {
       if (value != "fb") input.fail("only LocMet FB is supported");
-    } else if (key == "locmaxiter" || key == "maxiter") {
+    } else if (key == "locmaxiter" || key == "maxiter" ||
+               (o.prepare_cc && key == "ccmaxiter")) {
       const int n = parse_integer<int>(input, value, "expected a positive iteration limit");
       if (n < 1) input.fail("expected a positive iteration limit");
-      (key == "locmaxiter" ? loc.loc_max_iter : o.max_iterations) = n;
+      if (key == "ccmaxiter") cc.max_iterations = n;
+      else if (key == "locmaxiter") loc.loc_max_iter = n;
+      else o.max_iterations = n;
     } else {
       double x;
       std::istringstream field(value);
@@ -254,6 +258,11 @@ void read_local(Input& input, DlpnoMp2Options& o) {
         o.t_cut_pno = x;
         o.retain_all_pnos = x == 0;
       } else if (key == "tcutdo") o.t_cut_do = x;
+      else if (o.prepare_cc && key == "tcutpairs") o.t_cut_pairs = x;
+      else if (o.prepare_cc && key == "tcutpairsmp2") o.t_cut_pairs_mp2 = x;
+      else if (o.prepare_cc && key == "ccenergytol" && x > 0) cc.energy_convergence = x;
+      else if (o.prepare_cc && key == "ccr1tol" && x > 0) cc.r1_convergence = x;
+      else if (o.prepare_cc && key == "ccr2tol" && x > 0) cc.r2_convergence = x;
       else if (key == "tcutdoij") o.t_cut_do_ij = x;
       else if (key == "tcutpre") o.t_cut_pre = x;
       else if (key == "tcutdopre") o.t_cut_do_pre = x;
@@ -300,26 +309,43 @@ std::string_view trim_field(std::string_view field) {
   return field.substr(first, field.find_last_not_of(blanks) - first + 1);
 }
 
-// Appends %basis assignments through %end, expanding comma-separated element
-// groups and rejecting duplicate atomic numbers.
+// Routes an override only to its active fitting algorithm. Returns null
+// for orbital records in a mixed %basis block.
+AuxiliaryBasisOptions* auxiliary_target(const Input& input, Job& job, const std::string& token) {
+  const auto key = lowercase(token);
+  if (key == "newauxcgto") {
+    if (!job.mp2.integrals.ri) input.fail("NewAuxCGTO requires an RI- method");
+    return &job.mp2.integrals.auxiliary;
+  }
+  if (key == "newauxjgto" || key == "newauxjkgto") {
+    const bool j = key == "newauxjgto";
+    if (job.rhf.integrals.mode != (j ? ScfIntegralMode::ri_j : ScfIntegralMode::ri_jk))
+      input.fail(j ? "NewAuxJGTO requires RI-J" : "NewAuxJKGTO requires RI-JK");
+    return &job.rhf.integrals.auxiliary;
+  }
+  return nullptr;
+}
+
+// Reads one assignment per line through %end. Orbital bases accept element
+// groups, while each auxiliary assignment names a single element.
 void read_basis_options(Input& input, Job& job) {
   auto& assignments = job.basis.element_bases;
-  auto& auxiliary = job.mp2.integrals.auxiliary.element_bases;
   std::unordered_set<int> elements;
   while (input.next()) {
     if (input.line.empty()) continue;
     if (lowercase(input.line) == "%end") {
-      if (assignments.empty() && auxiliary.empty()) input.fail("%basis block requires an element and a basis name");
+      if (assignments.empty() && job.mp2.integrals.auxiliary.element_bases.empty() &&
+          job.rhf.integrals.auxiliary.element_bases.empty())
+        input.fail("%basis block requires an element and a basis name");
       return;
     }
     if (input.line.front() == '%') input.fail("expected %end for %basis block");
 
     const auto tokens = ecp_tokens(input, input.line);
-    if (lowercase(tokens.front()) == "newauxcgto") {
-      if (!job.mp2.integrals.ri) input.fail("NewAuxCGTO requires an RI- method");
-      if (tokens.size() != 4 || lowercase(tokens[3]) != "end" || !atomic_number(tokens[1]) ||
-          tokens[2].empty()) input.fail("expected NewAuxCGTO ELEMENT NAME/C end");
-      auxiliary.push_back({tokens[1], tokens[2]});
+    if (auto* target = auxiliary_target(input, job, tokens.front())) {
+      if (tokens.size() != 3 || !atomic_number(tokens[1]) || tokens[2].empty())
+        input.fail("expected " + tokens[0] + " ELEMENT NAME on its own line without 'end'");
+      target->element_bases.push_back({tokens[1], tokens[2]});
       continue;
     }
     if (!job.basis.name.empty()) input.fail("%basis requires a method-only ! line for orbital assignments");
@@ -379,7 +405,8 @@ void read_ecp_options(Input& input, BasisOptions& basis, const std::filesystem::
 
 // Appends atom records through the closing %xyz, converting angstrom to bohr.
 // Requires at least one atom followed only by blank lines or EOF.
-void read_geometry(Input& input, Molecule& molecule, CorrelationIntegralOptions& options) {
+void read_geometry(Input& input, Job& job) {
+  auto& molecule = job.molecule;
   constexpr double angstrom_to_bohr = 1.0 / libint2::constants::codata_2018::bohr_to_angstrom;
   while (input.next()) {
     if (input.line.empty()) continue;
@@ -397,17 +424,20 @@ void read_geometry(Input& input, Molecule& molecule, CorrelationIntegralOptions&
         !std::isfinite(x * angstrom_to_bohr) || !std::isfinite(y * angstrom_to_bohr) ||
         !std::isfinite(z * angstrom_to_bohr))
       input.fail("expected an element symbol and three finite Cartesian coordinates");
-    std::string name;
-    if (row >> extra) {
-      if (lowercase(extra) != "newauxcgto") input.fail("expected NewAuxCGTO NAME/C end");
-      if (!options.ri) input.fail("NewAuxCGTO requires an RI- method");
-      std::getline(row, extra);
-      const auto fields = ecp_tokens(input, extra);
-      if (fields.size() != 2 || fields[0].empty() || lowercase(fields[1]) != "end")
-        input.fail("expected NewAuxCGTO NAME/C end");
-      name = fields[0];
+    if (job.mp2.integrals.ri) job.mp2.integrals.auxiliary.atom_bases.emplace_back();
+    if (job.rhf.integrals.mode != ScfIntegralMode::four_center)
+      job.rhf.integrals.auxiliary.atom_bases.emplace_back();
+    std::getline(row, extra);
+    const auto fields = ecp_tokens(input, extra);
+    for (size_t i = 0; i < fields.size(); i += 3) {
+      auto* target = auxiliary_target(input, job, fields[i]);
+      if (!target || i + 2 >= fields.size() || fields[i + 1].empty() ||
+          lowercase(fields[i + 2]) != "end")
+        input.fail("expected NewAuxJGTO, NewAuxJKGTO or NewAuxCGTO followed by NAME end");
+      auto& slot = target->atom_bases.back();
+      if (!slot.empty()) input.fail("duplicate auxiliary assignment for atom");
+      slot = fields[i + 1];
     }
-    if (options.ri) options.auxiliary.atom_bases.push_back(name);
     const int element = atomic_number(symbol);
     if (element == 0) input.fail("unknown element '" + symbol + "'");
     molecule.atoms.push_back({element, x * angstrom_to_bohr, y * angstrom_to_bohr,
@@ -422,25 +452,37 @@ Job read_job(const std::filesystem::path& filename) {
   Input input(filename);
   Job job{};
   auto& integrals = job.mp2.integrals;
+  ScfHeader header;
   const auto preset = read_method_and_basis(input, job.method, job.basis.name,
-                                            integrals.auxiliary.name);
+                                            integrals.auxiliary.name, header);
+  auto& scf = job.rhf.integrals;
+  if (header.keyword == "ri-j") scf.mode = ScfIntegralMode::ri_j;
+  if (header.keyword == "ri-jk") scf.mode = ScfIntegralMode::ri_jk;
+  scf.auxiliary.name = std::move(header.auxiliary);
   job.rhf.max_iterations = 125;
-  set_scf_preset(input, job, preset.empty() ? "normal" : preset);
-  integrals.ri = job.method == Method::ri_mp2 || job.method == Method::ri_dlpno_mp2;
-  const bool local = job.method == Method::dlpno_mp2 || job.method == Method::ri_dlpno_mp2;
+  const auto default_scf = job.method == Method::rhf ? "normal" : "verytight";
+  set_scf_preset(input, job, preset.empty() ? default_scf : preset);
+  const bool local_cc = job.method == Method::dlpno_ccsd || job.method == Method::ri_dlpno_ccsd;
+  integrals.ri = job.method == Method::ri_mp2 || job.method == Method::ri_dlpno_mp2 ||
+                 job.method == Method::ri_dlpno_ccsd;
+  const bool local = local_cc || job.method == Method::dlpno_mp2 || job.method == Method::ri_dlpno_mp2;
+  auto& prep = job.local.mp2;
+  prep.prepare_cc = local_cc;
   if (local) {
-    job.local.integrals.ri = integrals.ri;
-    apply_pno_preset(job.local, PnoPreset::normal);
-    job.local.t_cut_do_ij = 1e-5;
-    job.local.t_cut_pre = 1e-6;
+    prep.t_cut_pairs_mp2 = 1e-6;
+    prep.integrals.ri = integrals.ri;
+    apply_pno_preset(prep, PnoPreset::normal);
+    prep.t_cut_do_ij = 1e-5;
+    prep.t_cut_pre = 1e-6;
   }
-  const bool coupled_cluster = job.method == Method::ccsd || job.method == Method::ccsd_t;
-  if (coupled_cluster)
-    job.ccsd.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
+  const bool coupled_cluster = local_cc || job.method == Method::ccsd || job.method == Method::ccsd_t;
+  job.rhf.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
+  if (coupled_cluster) job.ccsd.scratch_directory = job.rhf.scratch_directory;
   job.threads = read_threads(input);
   const auto requested_memory = read_memory(input);
 #ifdef TSCF_EXTERNAL_LAPACK
-  detail::initialize_math_backend(job.threads, job.method != Method::rhf);
+  detail::initialize_math_backend(job.threads, job.method != Method::rhf ||
+                                               scf.mode != ScfIntegralMode::four_center);
 #endif
   job.memory_limit = apply_memory_limit(requested_memory);
   bool charge = false, seen_local = false, seen_basis = false;
@@ -462,14 +504,16 @@ Job read_job(const std::filesystem::path& filename) {
       if (lowercase(input.line) != "%xyz") input.fail("%xyz must be on its own line");
       if (job.basis.name.empty() && job.basis.element_bases.empty())
         input.fail("expected a basis in the ! line or a %basis block");
-      read_geometry(input, job.molecule, integrals);
+      read_geometry(input, job);
       try {
+        scf.auxiliary.atom_bases = resolve_scf_auxiliary_basis(job.molecule, scf);
         integrals.auxiliary.atom_bases = resolve_auxiliary_basis(job.molecule, integrals);
       } catch (const std::invalid_argument& e) {
         input.fail(e.what());
       }
-      job.local.integrals = integrals;
-      job.local.orbitals.frozen_core = job.mp2.frozen_core;
+      prep.integrals = integrals;
+      prep.orbitals.frozen_core = local_cc ? job.ccsd.frozen_core : job.mp2.frozen_core;
+      if (local_cc) job.local.scratch_directory = job.ccsd.scratch_directory;
       job.input_text = input.take_text();
       return job;
     }

@@ -1,9 +1,10 @@
 // Local occupied orbitals and projected atomic orbital (PAO) domains for
-// closed-shell local PNO-MP2. All returned data is caller-owned.
+// closed-shell local MP2 and CCSD. All returned data is caller-owned.
 #pragma once
 
 #include "tscf/rhf.hpp"
 
+#include <filesystem>
 #include <optional>
 #include <vector>
 
@@ -95,6 +96,10 @@ struct CcPairSpace {
   bool weak;
   Matrix coefficients, amplitudes, integrals;
   Eigen::VectorXd energies;
+  std::size_t id = 0;  // Index within this rebuilt set of CC spaces.
+  // Original AO sources, fitting atom indices and common occupied neighbors.
+  // All three lists use zero-based indices.
+  std::vector<Eigen::Index> paos, fitting_atoms, neighbors;
 };
 
 // All energies are correlation contributions in hartree. On iteration
@@ -111,6 +116,7 @@ struct DlpnoMp2Result {
   DlpnoSpace space{};
   LocalDomains domains;
   std::vector<CcPairSpace> cc_pairs;  // Populated on successful CC preparation.
+  Matrix occupied_fock;  // Active localized occupied block, in hartree.
   Matrix occupied_rotation;  // CC active canonical to localized columns.
 };
 
@@ -121,5 +127,40 @@ struct DlpnoMp2Result {
 DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& integrals, const RhfResult& reference,
                              const DlpnoMp2Options& options = {},
                              const ProgressCallback& progress = {});
+
+// The MP2 subobject owns all shared orbital, integral and memory controls.
+struct DlpnoCcsdOptions {
+  // Starts with full domains, all PNOs and only strong pairs.
+  DlpnoCcsdOptions();
+  DlpnoMp2Options mp2;
+  int max_iterations = 100, diis_history = 6;
+  double energy_convergence = 1e-9, r1_convergence = 1e-7, r2_convergence = 1e-7;
+  double denominator_threshold = 1e-12;
+  std::filesystem::path scratch_directory = "tmp";
+  bool force_disk = false;
+  std::size_t volume_bytes = std::size_t{4} << 30;
+};
+
+// Owns the projected starting solution, final singles in ii spaces, and
+// unique final doubles in the same order as mp2.cc_pairs. Energies are Eh.
+struct DlpnoCcsdResult {
+  DlpnoMp2Result mp2;
+  std::vector<Eigen::VectorXd> singles;
+  std::vector<Matrix> doubles;
+  bool converged = false;
+  int iterations = 0;
+  double r1_norm = 0, r2_norm = 0;
+  double strong_energy = 0, weak_energy = 0;
+  // Adds the eliminated, dipole and rebuilt PNO terms from mp2.domains.
+  std::optional<double> corrected_energy;
+  DlpnoCcsdTiming timing;
+};
+
+// Borrows a matching converged RHF reference and runs local MP2 then CCSD.
+// Exhaustion returns diagnostics without a final energy. Empty active spaces
+// converge at zero. Invalid data, unsafe gaps, budget and I/O errors throw.
+DlpnoCcsdResult run_dlpno_ccsd(const AoIntegrals& integrals, const RhfResult& reference,
+                              const DlpnoCcsdOptions& options = {},
+                              const ProgressCallback& progress = {});
 
 }  // namespace tscf

@@ -117,6 +117,10 @@ struct Preparation {
             // overlaps must instead use the same orthonormal virtual rows.
             p.coefficients = d.virtuals * p.coefficients;
             p.occupations.resize(0);
+            if (options.prepare_cc) {
+              p.paos = paos;
+              p.fitting_atoms = fit;
+            }
           }
         }
       });
@@ -145,14 +149,15 @@ struct Preparation {
       groups[std::move(key)].push_back(k);
     }
     auto controls = options;
-    if (options.prepare_cc) {
-      controls.retain_all_pnos = false;
-      controls.t_cut_pno = 1e-10;
-    }
+    if (options.prepare_cc && !controls.retain_all_pnos)
+      controls.t_cut_pno = std::min(controls.t_cut_pno, 1e-10);
     size_t retained = checked_sum(base, array_bytes<PnoPair>(candidates.size()));
-    for (const auto& entry : groups)
-      retained = checked_sum(retained, array_bytes<Index>(
-          entry.first.first.size() + entry.first.second.size() + entry.second.size()));
+    for (const auto& entry : groups) {
+      const auto domain = array_bytes<Index>(entry.first.first.size() + entry.first.second.size());
+      const auto copies = options.prepare_cc && !coarse ? 1 + entry.second.size() : 1;
+      retained = checked_sum(retained, checked_sum(checked_product(copies, domain),
+                                                   array_bytes<size_t>(entry.second.size())));
+    }
     if (retained > options.memory_bytes) throw std::runtime_error("Insufficient pair metadata memory");
     std::vector<PnoPair> pairs(candidates.size());
     for (const auto& [key, slots] : groups) {
@@ -176,6 +181,8 @@ int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, int worker
     packed = checked_sum(packed, bytes);
     largest = std::max(largest, bytes);
     stored = checked_sum(stored, pair_bytes(p.coefficients.rows(), p.initial.rows()));
+    if (opts.prepare_cc)
+      stored = checked_sum(stored, array_bytes<Index>(p.paos.size() + p.fitting_atoms.size()));
   }
   const size_t h = std::min(opts.diis_history, opts.max_iterations);
   const auto diis = h > 1 ? checked_sum(checked_product(2 * h, packed),
@@ -207,10 +214,23 @@ void prepare_cc_spaces(const std::vector<PnoPair>& pairs, const DlpnoOrbitals& o
                        const DlpnoMp2Options& options, DlpnoMp2Result& result) {
   const double untruncated = result.energy + result.pno_correction;
   result.occupied_rotation = o.rotation;
+  result.occupied_fock = o.fock;
+  std::vector<bool> present(triangular_size(o.fock.rows()));
+  for (const auto& p : pairs) present[pair_slot(p.i, p.j)] = true;
+  result.cc_pairs.reserve(pairs.size());
   result.energy = 0;
   result.space = {};
   for (const auto& p : pairs) {
     auto q = rebuild_cc(p, o.fock(p.i, p.i) + o.fock(p.j, p.j), options);
+    q.id = result.cc_pairs.size();
+    // Keep original AO indices so the caller need not retain the compact
+    // normalized PAO table from MP2 preparation.
+    q.paos.reserve(p.paos.size());
+    for (auto u : p.paos) q.paos.push_back(o.pao_sources[u]);
+    q.fitting_atoms = p.fitting_atoms;
+    for (Index k = 0; k < o.fock.rows(); ++k)
+      if (present[pair_slot(p.i, k)] && present[pair_slot(p.j, k)])
+        q.neighbors.push_back(k);
     result.energy += weight(p.i, p.j) * pair_energy(q.integrals, q.amplitudes);
     record_rank(result.space, q.amplitudes.rows());
     result.cc_pairs.push_back(std::move(q));
@@ -244,7 +264,9 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
     throw std::runtime_error("PNO-MP2 requires a positive RHF gap");
   const auto a = ao.overlap().rows();
   const auto base = checked_product(20, matrix_bytes(a, a));
-  if (base > options.memory_bytes) throw std::runtime_error("Insufficient PNO-MP2 workspace");
+  if (base > options.memory_bytes)
+    throw std::runtime_error("PNO-MP2 preparation requires at least " + std::to_string(base) +
+                             " workspace bytes");
   const auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals);
   if (!o.paos.cols()) throw std::runtime_error("Empty PAO space");
   DlpnoTiming timing;
@@ -255,7 +277,7 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
     const auto data = measure_locality(ao, ref, o, options, timing);
     auto candidates = prescreen(ao, ref, o, data, options, stats);
     Preparation prep{ao, ref, o, options, progress, provider, timing, stats, base};
-    if (options.prepare_cc) {
+    if (options.prepare_cc && options.t_cut_pairs_mp2 > 0) {
       const auto coarse = prep.pass(data, candidates, true);
       candidates.clear();
       for (const auto& p : coarse) {

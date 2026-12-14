@@ -13,6 +13,7 @@ std::string_view memory_stage_name(MemoryStage stage) {
   switch (stage) {
     case MemoryStage::ao_integrals: return "AO integrals";
     case MemoryStage::rhf: return "RHF";
+    case MemoryStage::dlpno_ccsd: return "DLPNO-CCSD";
     case MemoryStage::dlpno_mp2: return "PNO-MP2";
     case MemoryStage::mp2: return "MP2";
     case MemoryStage::ccsd: return "CCSD";
@@ -189,7 +190,26 @@ struct FormatProgress {
     output << "CCSD(T) triples correction completed in " << event.elapsed_seconds << " s\n";
   }
 
-  // Identifies the correlation integral provider independently of RHF.
+  // Identifies the molecular SCF algorithm before the SAD stage.
+  void operator()(ScfIntegralMode mode) const {
+    output << "SCF integrals = " << (mode == ScfIntegralMode::ri_j ? "RI-J" :
+        mode == ScfIntegralMode::ri_jk ? "RI-JK" : "four-center") << '\n';
+  }
+
+  // Shows the actual cache layout selected under the SCF memory limit.
+  void operator()(const ScfFitPlan& e) const {
+    output << "SCF RI cache = " << (e.disk ? "disk" : "memory") << ", " << e.cache_bytes
+           << " bytes, workers = " << e.workers << ", " << e.pair_columns << " AO pairs/block, "
+           << e.factor_rows << " rows/block, setup " << e.setup_seconds << " s\n";
+  }
+
+  // Reports cumulative wall times and physical scratch transfers.
+  void operator()(const ScfFockTiming& e) const {
+    output << "SCF Fock builds = " << e.fock_seconds << " s, scratch read " << e.bytes_read
+           << " bytes, written " << e.bytes_written << " bytes, I/O " << e.io_seconds << " s\n";
+  }
+
+  // Reports the separate correlation integral choice.
   void operator()(const CorrelationMode& e) const {
     output << "Correlation integrals = " << (e.ri ? "RI" : "four-center") << '\n';
   }
@@ -235,6 +255,25 @@ struct FormatProgress {
            << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';
     output << "PNO-MP2 transform " << e.transform_seconds << " s, PNO construction "
            << e.pno_seconds << " s, iterations " << e.iteration_seconds << " s\n";
+  }
+
+  // Shows all three local CC convergence checks at the evaluated amplitudes.
+  void operator()(const DlpnoCcsdIteration& e) const {
+    output << "DLPNO-CCSD " << e.iteration << "  E = " << e.energy << "  dE = "
+           << e.energy_change << "  R1 = " << e.r1_norm << "  R2 = " << e.r2_norm
+           << "  " << e.elapsed_seconds << " s\n";
+  }
+
+  // Reports stage wall times and cumulative scratch transfers.
+  void operator()(const DlpnoCcsdTiming& e) const {
+    output << "Local CC workers " << e.workers << ", tile " << e.tile
+           << ", workspace bytes " << e.workspace_bytes << ", integral bytes "
+           << e.integral_bytes << ", scratch volumes " << e.volumes << '\n'
+           << "Scratch bytes read / written = " << e.bytes_read << " / "
+           << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
+    write_timing(output, "Local MP2 preparation", e.mp2_seconds);
+    write_timing(output, "Local CC integral transformation", e.integral_seconds);
+    write_timing(output, "Local CC iterations", e.iteration_seconds);
   }
 
   // Reports MP2 stage times and the method total.

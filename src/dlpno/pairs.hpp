@@ -12,6 +12,7 @@ struct PnoPair {
   Matrix integrals, denominators, initial;
   Eigen::VectorXd occupations;  // Full spectrum in descending order.
   double before, after;
+  std::vector<Eigen::Index> paos, fitting_atoms;  // Only for CC reconstruction.
   bool weak = false, fixed = false;  // Fixed weak pairs still couple to neighbors.
   Eigen::Index offset = 0;  // First element in packed row-major amplitudes.
 };

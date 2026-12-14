@@ -391,30 +391,29 @@ namespace {
 
 // Only registered names can select files under aux/. Return the canonical
 // input spelling so mixed case does not duplicate file reads.
-std::string auxiliary_name(const std::string& input) {
+std::string auxiliary_name(const std::string& input, const std::string& suffix) {
   static const std::string names[] = {
+      "def2/J", "def2/JK", "cc-pVDZ/JK", "cc-pVTZ/JK", "cc-pVQZ/JK", "cc-pV5Z/JK",
+      "aug-cc-pVDZ/JK", "aug-cc-pVTZ/JK", "aug-cc-pVQZ/JK", "aug-cc-pV5Z/JK",
       "cc-pVDZ/C", "cc-pVTZ/C", "cc-pVQZ/C", "cc-pV5Z/C", "cc-pV6Z/C",
       "aug-cc-pVDZ/C", "aug-cc-pVTZ/C", "aug-cc-pVQZ/C", "aug-cc-pV5Z/C", "aug-cc-pV6Z/C",
       "def2-SVP/C", "def2-SVPD/C", "def2-TZVP/C", "def2-TZVPD/C", "def2-TZVPP/C",
       "def2-TZVPPD/C", "def2-QZVP/C", "def2-QZVPP/C", "def2-QZVPPD/C"};
   const auto key = detail::lowercase(input);
   for (const auto& name : names)
-    if (detail::lowercase(name) == key) return name;
-  throw std::invalid_argument("Unknown /C auxiliary basis '" + input + "'");
+    if (name.substr(name.find('/')) == suffix && detail::lowercase(name) == key) return name;
+  throw std::invalid_argument("Unknown " + suffix + " auxiliary basis '" + input + "'");
 }
 
-}  // namespace
-
-std::vector<std::string> resolve_auxiliary_basis(const Molecule& molecule,
-                                                 const CorrelationIntegralOptions& options) {
-  const auto& a = options.auxiliary;
-  if (!options.ri) {
-    if (!a.name.empty() || !a.element_bases.empty() || !a.atom_bases.empty() ||
-        options.metric_cutoff != 1e-12)
+// Validates every assignment, including names shadowed by finer overrides.
+std::vector<std::string> resolve_names(const Molecule& molecule, const AuxiliaryBasisOptions& a,
+                                       double cutoff, const std::string& suffix) {
+  if (suffix.empty()) {
+    if (!a.name.empty() || !a.element_bases.empty() || !a.atom_bases.empty() || cutoff != 1e-12)
       throw std::invalid_argument("Auxiliary basis and fitting options require an RI- method");
     return {};
   }
-  if (!(options.metric_cutoff > 0 && options.metric_cutoff < 1))
+  if (!(cutoff > 0 && cutoff < 1))
     throw std::invalid_argument("RI metric cutoff must be between zero and one");
   const auto n = molecule.atoms.size();
   if (!a.atom_bases.empty() && a.atom_bases.size() != n)
@@ -422,26 +421,43 @@ std::vector<std::string> resolve_auxiliary_basis(const Molecule& molecule,
   std::map<int, std::string> elements;
   for (const auto& e : a.element_bases) {
     const int z = atomic_number(e.element);
-    if (!z || !elements.emplace(z, auxiliary_name(e.name)).second)
+    if (!z || !elements.emplace(z, auxiliary_name(e.name, suffix)).second)
       throw std::invalid_argument("Unknown or duplicate auxiliary element " + e.element);
   }
-  std::vector<std::string> names(n, a.name.empty() ? "" : auxiliary_name(a.name));
+  std::vector<std::string> names(n, a.name.empty() ? "" : auxiliary_name(a.name, suffix));
   for (size_t i = 0; i < n; ++i) {
     const int z = molecule.atoms[i].atomic_number;
     if (elements.count(z)) names[i] = elements.at(z);
     if (!a.atom_bases.empty() && !a.atom_bases[i].empty())
-      names[i] = auxiliary_name(a.atom_bases[i]);
+      names[i] = auxiliary_name(a.atom_bases[i], suffix);
     if (names[i].empty())
-      throw std::invalid_argument("Missing /C auxiliary basis for atom " + std::to_string(i + 1));
+      throw std::invalid_argument("Missing " + suffix + " auxiliary basis for atom " +
+                                  std::to_string(i + 1));
   }
   return names;
 }
 
+}  // namespace
+
+std::vector<std::string> resolve_auxiliary_basis(const Molecule& molecule,
+                                                 const CorrelationIntegralOptions& options) {
+  return resolve_names(molecule, options.auxiliary, options.metric_cutoff, options.ri ? "/C" : "");
+}
+
+std::vector<std::string> resolve_scf_auxiliary_basis(const Molecule& molecule,
+                                                     const ScfIntegralOptions& options) {
+  const auto mode = options.mode;
+  const auto suffix = mode == ScfIntegralMode::ri_j ? "/J" :
+                      mode == ScfIntegralMode::ri_jk ? "/JK" : "";
+  return resolve_names(molecule, options.auxiliary, options.metric_cutoff, suffix);
+}
+
 namespace detail {
 
-BasisSet load_auxiliary(const Molecule& mol, const CorrelationIntegralOptions& options,
+BasisSet load_auxiliary(const Molecule& mol, const std::vector<std::string>& names,
                         const ProgressCallback& progress) {
-  const auto names = resolve_auxiliary_basis(mol, options);
+  if (names.empty() || names.size() != mol.atoms.size())
+    throw std::invalid_argument("Expected an auxiliary basis for each atom");
   std::map<std::string, ElementShells> cache;
   std::vector<Shell> shells;
   for (size_t i = 0; i < names.size(); ++i) {
@@ -449,7 +465,10 @@ BasisSet load_auxiliary(const Molecule& mol, const CorrelationIntegralOptions& o
     const auto& element = libint2::chemistry::get_element_info().at(atom.atomic_number - 1).symbol;
     const auto& name = names[i];
     if (!cache.count(name)) {
-      const auto stem = lowercase(name.substr(0, name.size() - 2)) + "-ri";
+      const auto slash = name.find('/');
+      const auto suffix = name.substr(slash);
+      const auto stem = lowercase(name.substr(0, slash)) +
+                        (suffix == "/C" ? "-ri" : suffix == "/J" ? "-jfit" : "-jkfit");
       cache[name] = read_basis_file((basis_directory() / "aux" / (stem + ".g94")).string(),
                                     stem, true).first;
     }

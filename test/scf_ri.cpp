@@ -1,0 +1,214 @@
+// Fitted RHF matrix, reference energy, post-HF and scratch regressions.
+#include "tscf/ccsd.hpp"
+#include "tscf/mp2.hpp"
+#include "integrals/ri_integrals.hpp"
+#include "rhf/fock.hpp"
+
+#include <Eigen/Cholesky>
+#include <cmath>
+#include <fstream>
+#include <iostream>
+
+namespace {
+using namespace tscf;
+namespace fs = std::filesystem;
+using Mode = ScfIntegralMode;
+
+// Fails the test with the name of the broken invariant.
+void check(bool ok, const char* label) {
+  if (!ok) throw std::runtime_error(label);
+}
+
+// Checks an absolute energy error and prints the actual value on failure.
+void near(double actual, double reference, const char* label) {
+  if (!(std::abs(actual - reference) < 1e-9)) {
+    std::cerr.precision(15);
+    std::cerr << label << " expected " << reference << " got " << actual << '\n';
+    throw std::runtime_error(label);
+  }
+}
+
+// Requires a specific failure so an unrelated resource error cannot pass.
+template<class Work>
+void rejects(Work work, const std::string& message) {
+  try {
+    work();
+  } catch (const std::exception& e) {
+    if (std::string(e.what()).find(message) != std::string::npos) return;
+    throw;
+  }
+  throw std::runtime_error("Expected failure containing " + message);
+}
+
+// Uses strict thresholds so correlation also probes canonical orbital energies.
+RhfOptions fitting(Mode mode, const std::string& name) {
+  RhfOptions o;
+  o.criteria = ScfCriteria{1e-12, 1e-11, 1e-10, 1e-10, 1e-9, 1e-9};
+  o.integrals.mode = mode;
+  o.integrals.auxiliary.name = name;
+  return o;
+}
+
+// Computes tiny-system reference contractions in full AO pair order, using
+// an independent LDLT metric solve and four-center exchange for RI-J.
+void matrices(const AoIntegrals& ao, const RhfOptions& o) {
+  const bool jk = o.integrals.mode == Mode::ri_jk;
+  const auto n = ao.overlap().rows();
+  const Matrix identity = Matrix::Identity(n, n);
+  detail::RiIntegrals fit(ao, resolve_scf_auxiliary_basis(ao.molecule(), o.integrals), 1e-12, {});
+  const Matrix a = fit.three_center(identity, identity, 1);
+  const Matrix eri = a.transpose() * fit.metric(1).ldlt().solve(a);
+  Matrix exchange = eri;
+  if (!jk) {
+    const auto exact = transform_ovov(ao, identity, identity);
+    exchange = Eigen::Map<const Matrix>(exact.data(), n * n, n * n);
+  }
+  detail::RhfFock builder(ao, o, 0, {});
+  const Matrix sad = ao.sad_guess();
+  const Matrix occupied = run_rhf(ao).coefficients.leftCols(1);
+  const Matrix density = occupied * occupied.transpose();
+  for (bool initial : {true, false}) {
+    const Matrix& d = initial ? sad : density;
+    Matrix j = Matrix::Zero(n, n), k = j;
+    for (int i = 0; i < n; ++i)
+      for (int l = 0; l < n; ++l)
+        for (int u = 0; u < n; ++u)
+          for (int v = 0; v < n; ++v) {
+            j(i, l) += eri(i * n + l, u * n + v) * d(u, v);
+            k(i, l) += exchange(i * n + u, l * n + v) * d(u, v);
+          }
+    const auto [actual_j, actual_k] = builder.fitted_terms(d, initial ? Matrix{} : occupied, 1e-15, {});
+    check(j.isApprox(actual_j, 1e-10) && k.isApprox(actual_k, 1e-10), "independent J and K");
+    const Matrix f = ao.core_hamiltonian() + 2 * actual_j - actual_k;
+    check(f.isApprox(f.transpose(), 1e-14), "symmetric Fock matrix");
+  }
+  if (!jk) {
+    const Matrix delta = builder.contribution(density - sad, {}, 1e-15, {});
+    check((delta + builder.contribution(sad, {}, 1e-15, {})).isApprox(
+          builder.contribution(density, {}, 1e-15, {}), 1e-11), "incremental RI-J");
+  } else {
+    auto truncated = o;
+    truncated.integrals.metric_cutoff = 1e-3;
+    FitMetric info{};
+    detail::RhfFock reduced(ao, truncated, 0, [&](const ProgressEvent& event) {
+      if (auto m = std::get_if<FitMetric>(&event)) info = *m;
+    });
+    check(info.rank && info.rank < info.dimension &&
+          reduced.contribution(sad, {}, 1e-15, {}).allFinite(), "truncated JK metric");
+  }
+}
+
+// Checks the dense post-HF providers against test/reference_scf_ri.py.
+void correlation(const AoIntegrals& ao, const RhfResult& hf) {
+  for (bool core : {true, false}) {
+    Mp2Options mp;
+    mp.frozen_core = core;
+    near(run_mp2(ao, hf, mp).energy, core ? -.201594262028951 : -.203933430197176, "MP2");
+    CcsdOptions cc;
+    cc.frozen_core = core;
+    cc.energy_convergence = 1e-12;
+    cc.amplitude_convergence = 1e-9;
+    const auto result = run_ccsd_t(ao, hf, cc);
+    near(result.ccsd_energy, core ? -.211159487610592 : -.213255815204358, "CCSD");
+    near(result.triples_energy.value(), core ? -.003031921594523 : -.003054131096491, "(T)");
+  }
+}
+
+// Uses a larger orbital basis than fitting basis to force tiled disk builds.
+// Varies both dimensions and checks successful, interrupted and failed I/O.
+void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
+  const AoIntegrals ao(hydrogen, {"cc-pvtz"}, 2);
+  o.scratch_directory = root / "cache";
+  ScfFitPlan plan{};
+  ScfFockTiming timing{};
+  size_t peak = 0;
+  bool incremental = false;
+  const auto report = [&](const ProgressEvent& event) {
+    if (auto p = std::get_if<ScfFitPlan>(&event)) plan = *p;
+    if (auto t = std::get_if<ScfFockTiming>(&event)) timing = *t;
+    if (auto s = std::get_if<ScfStage>(&event))
+      incremental |= *s == ScfStage::incremental_fock_started;
+    if (auto m = std::get_if<MemoryEstimate>(&event)) peak = m->workspace_bytes;
+  };
+  const auto ram = run_rhf(ao, o, report);
+  const bool jk = o.integrals.mode == Mode::ri_jk;
+  check(ram.converged && !plan.disk && !timing.bytes_read && !timing.bytes_written,
+        "resident SCF cache");
+  check(incremental != jk, "incremental build selection");
+  const auto bytes = plan.cache_bytes;
+  const auto width = plan.pair_columns;
+  const auto rows = plan.factor_rows;
+  // Here the metric has full rank and the complete generation panel fits.
+  // Subtract the cache, raw panel and (JK only) whitened panel.
+  const auto fixed = peak - (jk ? 3 : 2) * bytes;
+  size_t previous = 0;
+  for (const int fraction : {2, 4}) {
+    o.memory_bytes = fixed + bytes / fraction;
+    const auto disk = run_rhf(ao, o, report);
+    check(disk.converged && plan.disk && peak <= o.memory_bytes && plan.pair_columns < width &&
+          plan.factor_rows < rows && plan.factor_rows != previous, "disk tiling");
+    previous = plan.factor_rows;
+    check(timing.bytes_written == bytes &&
+          timing.bytes_read == bytes * disk.iterations * (jk ? 1 : 2), "SCF I/O volume");
+    near(disk.energy, ram.energy, "disk energy");
+    check(fs::is_empty(o.scratch_directory), "normal cleanup");
+  }
+  o.memory_bytes = fixed;
+  const auto reduced = run_rhf(ao, o, report);
+  check(reduced.converged && plan.disk && plan.workers == 1, "worker reduction");
+  near(reduced.energy, ram.energy, "reduced worker energy");
+  const auto serial = run_rhf(AoIntegrals(hydrogen, {"cc-pvtz"}), o);
+  near(serial.energy, ram.energy, "single worker");
+  rejects([&] {
+    run_rhf(ao, o, [&](const ProgressEvent& event) {
+      if (std::holds_alternative<ScfFitPlan>(event)) {
+        const auto job = fs::directory_iterator(o.scratch_directory)->path();
+        fs::resize_file(fs::directory_iterator(job)->path(), 0);
+      }
+    });
+  }, "reading scratch path");
+  check(fs::is_empty(o.scratch_directory), "failed read cleanup");
+  rejects([&] {
+    run_rhf(ao, o, [](const ProgressEvent& event) {
+      if (std::holds_alternative<ScfIteration>(event)) throw std::runtime_error("cancel");
+    });
+  }, "cancel");
+  check(fs::is_empty(o.scratch_directory), "callback cleanup");
+  o.scratch_directory = root / "file";
+  std::ofstream(o.scratch_directory) << "not a directory\n";
+  rejects([&] { run_rhf(ao, o); }, "preparing scratch directory");
+  o.memory_bytes = 1;
+  rejects([&] { run_rhf(ao, o); }, "memory budget too small");
+}
+
+}  // namespace
+
+// Exercises the available angular momentum profile and PySCF reference energies.
+int main() {
+  const Molecule h2{{{1, 0, 0, 0}, {1, 0, 0, 1.4}}};
+  const double x = 1.429936713982118, y = 1.1071752995432071;
+  const Molecule water{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
+  const AoIntegrals hydrogen(h2, {"cc-pvdz"});
+  const auto j = fitting(Mode::ri_j, "def2/J");
+  const auto jk = fitting(Mode::ri_jk, "cc-pvdz/JK");
+  near(run_rhf(hydrogen, j).energy, -1.128858075298, "H2 RI-J");
+  const detail::ScratchDirectory suite(fs::temp_directory_path(), 0);
+  rejects([&] {
+    const detail::ScratchDirectory impossible(suite.path(), std::numeric_limits<size_t>::max());
+  }, "scratch space");
+  check(fs::is_empty(suite.path()), "disk preflight cleanup");
+  for (const auto& o : {j, jk}) {
+    matrices(hydrogen, o);
+    storage(h2, o, suite.path());
+  }
+  const AoIntegrals ao(water, {"cc-pvdz"}, 2);
+  const auto hf = run_rhf(ao, jk);
+  check(hf.converged && hf.integral_mode == Mode::ri_jk, "RI-JK reference");
+  near(hf.energy, -76.026787275615, "water RI-JK");
+  correlation(ao, hf);
+#if TSCF_RI_MAX_AM >= 4
+  const AoIntegrals def2(water, {"def2-svp"});
+  near(run_rhf(def2, j).energy, -75.961134057929, "def2 RI-J");
+  near(run_rhf(def2, fitting(Mode::ri_jk, "def2/JK")).energy, -75.960968973816, "def2 RI-JK");
+#endif
+}

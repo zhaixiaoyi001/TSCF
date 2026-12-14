@@ -2,7 +2,7 @@
 // for closed-shell CCSD.
 #pragma once
 
-#include "ccsd_scratch.hpp"
+#include "common/scratch.hpp"
 #include "tscf/ccsd.hpp"
 
 #include <cstddef>
@@ -14,8 +14,8 @@ namespace tscf::detail {
 
 // Sets the target I/O block size and the maximum size of a volume in bytes.
 struct CcsdStorageLimits {
-  std::size_t block_bytes = ccsd_io_block_bytes;
-  std::size_t volume_bytes = ccsd_volume_bytes;
+  std::size_t block_bytes = scratch_io_block_bytes;
+  std::size_t volume_bytes = scratch_volume_bytes;
 };
 
 // Locates a half-open range of virtual-pair rows in the

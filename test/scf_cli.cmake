@@ -84,3 +84,18 @@ reject_scf(separator "TolE==1e-7 end" "expected a value")
 reject_scf(missing "MaxIter end" "expected a value")
 reject_scf(empty "end" "requires an option")
 reject_scf(unterminated "MaxIter 20\n%mp2" "expected %end or end")
+
+# Check the entire default job and then override one threshold independently.
+foreach(method IN ITEMS MP2 RI-MP2 DLPNO-MP2 RI-DLPNO-MP2 CCSD "CCSD(T)" DLPNO-CCSD RI-DLPNO-CCSD)
+    set(aux "")
+    if(method MATCHES "^RI-")
+        set(aux " cc-pVDZ/C")
+    endif()
+    job("default-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem 1GB\n${water}" 0
+        "SCF base preset = VeryTight\nMaxIter = 125" "TolG convergence threshold = 2[.]000000e-06")
+    job("inherit-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem 1GB\n%SCF MaxIter 1 TolG 7e-6 end\n${water}" 1
+        "SCF base preset = VeryTight" "TolG convergence threshold = 7[.]000000e-06"
+        "TolE convergence threshold = 1[.]000000e-09" "RHF did not converge in 1")
+endforeach()
+job(override "! NormalSCF MP2 STO-3G\n%np 1\n%mem 1GB\n%SCF MaxIter 1 end\n${water}" 1
+    "SCF base preset = Normal" "TolE convergence threshold = 1[.]000000e-06")

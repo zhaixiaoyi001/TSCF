@@ -285,7 +285,7 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
                           const shellpair_list_t& shellpairs,
                           const shellpair_data_t& shellpair_data,
                           double precision, const Matrix& Schwarz,
-                          int threads, const ProgressCallback& progress) {
+                          int threads, const ProgressCallback& progress, bool exchange_only) {
   const auto n = obs.nbf();
   const auto nshells = obs.size();
   const auto do_schwarz_screen = Schwarz.cols() != 0 && Schwarz.rows() != 0;
@@ -337,7 +337,9 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
         const auto* sp12 = sp12_iter->get();
         ++sp12_iter;
 
-        const auto Dnorm12 = do_schwarz_screen ? D_shblk_norm(s1, s2) : 0.;
+        // Exchange couples only cross-pairs. Within-pair densities matter
+        // solely for the two Coulomb updates in a conventional build.
+        const auto Dnorm12 = do_schwarz_screen && !exchange_only ? D_shblk_norm(s1, s2) : 0.;
 
         for (auto s3 = 0; s3 <= s1; ++s3) {
           auto bf3_first = shell2bf[s3];
@@ -368,7 +370,7 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
                     ? std::max(
                           D_shblk_norm(s1, s4),
                           std::max(D_shblk_norm(s2, s4),
-                                   std::max(D_shblk_norm(s3, s4), Dnorm123)))
+                                   std::max(exchange_only ? 0. : D_shblk_norm(s3, s4), Dnorm123)))
                     : 0.;
 
             if (do_schwarz_screen &&
@@ -422,8 +424,10 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
 
                     const auto value_scal_by_deg = value * s1234_deg;
 
-                    g(bf1, bf2) += D(bf3, bf4) * value_scal_by_deg;
-                    g(bf3, bf4) += D(bf1, bf2) * value_scal_by_deg;
+                    if (!exchange_only) {
+                      g(bf1, bf2) += D(bf3, bf4) * value_scal_by_deg;
+                      g(bf3, bf4) += D(bf1, bf2) * value_scal_by_deg;
+                    }
                     g(bf1, bf3) -= 0.25 * D(bf2, bf4) * value_scal_by_deg;
                     g(bf2, bf4) -= 0.25 * D(bf1, bf3) * value_scal_by_deg;
                     g(bf1, bf4) -= 0.25 * D(bf2, bf3) * value_scal_by_deg;

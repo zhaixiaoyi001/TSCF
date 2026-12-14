@@ -564,8 +564,11 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
       checked_sum(active_coefficients, checked_product(ao_square, integrals.threads() + 3)),
       checked_sum(checked_sum(checked_product(2, ao_square), checked_product(2, active_coefficients)),
                   checked_product(n_active, n_active))));
-  const auto orbital_workspace = triples_threads
-      ? std::max(fock_workspace, semicanonical_workspace_bytes(n_ao, n_active)) : fock_workspace;
+  const bool fitted = reference.integral_mode != ScfIntegralMode::four_center;
+  const auto orbital_workspace = fitted
+      ? checked_sum(matrix_bytes(n_ao, n_active), matrix_bytes(n_active, n_active))
+      : triples_threads ? std::max(fock_workspace, semicanonical_workspace_bytes(n_ao, n_active))
+                        : fock_workspace;
   const auto minimum_workspace = std::max({iteration.serial_bytes, triples_workspace, orbital_workspace});
   if (minimum_workspace > options.memory_bytes)
     throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
@@ -577,7 +580,10 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
 
   Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
   Matrix fock;
-  {
+  if (fitted) {
+    // A four-center rebuild would change the fitted reference Hamiltonian.
+    fock = reference.orbital_energies.tail(n_active).asDiagonal();
+  } else {
     const auto occupied = reference.coefficients.leftCols(reference.occupied);
     const Matrix density = occupied * occupied.transpose();
     Matrix fock_ao = integrals.rhf_fock_contribution(density);
@@ -585,9 +591,10 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
     const Matrix transformed = fock_ao * coefficients;
     fock.noalias() = coefficients.transpose() * transformed;
   }
-  // Rotate the active coefficients before transforming integrals so the
-  // converged amplitudes and (T) denominators use the same orbital basis.
-  if (triples_threads && fock.allFinite()) semicanonicalize(coefficients, fock, result.occupied);
+  // Rotate before transforming integrals so the converged amplitudes
+  // and (T) denominators use the same orbital basis.
+  if (!fitted && triples_threads && fock.allFinite())
+    semicanonicalize(coefficients, fock, result.occupied);
   if (!fock.allFinite() || fock.diagonal().tail(result.virtuals).minCoeff() -
                            fock.diagonal().head(result.occupied).maxCoeff() <= 1e-12)
     throw std::runtime_error("CCSD requires a finite Fock matrix and positive occupied–virtual gap");

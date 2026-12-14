@@ -1,6 +1,6 @@
-// Implements CCSD volume layout and positional I/O with job-scoped cleanup.
+// Implements volume layout and positional I/O with job-scoped cleanup.
 
-#include "ccsd_scratch.hpp"
+#include "common/scratch.hpp"
 
 #include "common/array_size.hpp"
 
@@ -20,13 +20,13 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr std::size_t max_open_volumes = 8;
-static_assert(std::numeric_limits<off_t>::max() >= ccsd_volume_bytes,
-              "CCSD scratch files require 64-bit offsets");
+static_assert(std::numeric_limits<off_t>::max() >= scratch_volume_bytes,
+              "scratch files require 64-bit offsets");
 
 // Throws a system error with the scratch operation and path.
 [[noreturn]] void io_error(const char* action, const std::filesystem::path& file, int error) {
-  throw std::system_error(error, std::generic_category(), "CCSD " + std::string(action) +
-                                                         " scratch path " + file.string());
+  throw std::system_error(error, std::generic_category(),
+                          std::string(action) + " scratch path " + file.string());
 }
 
 // Completes a positional transfer despite interruptions or partial I/O.
@@ -50,7 +50,7 @@ void transfer_all(Buffer data, std::size_t bytes, off_t offset, Transfer transfe
 
 ScratchBlock ScratchLayout::append(std::size_t bytes) {
   if (bytes == 0 || bytes > volume_limit_)
-    throw std::invalid_argument("CCSD scratch block exceeds its volume size");
+    throw std::invalid_argument("scratch block exceeds its volume size");
   if (volume_sizes_.empty() || bytes > volume_limit_ - volume_sizes_.back())
     volume_sizes_.push_back(0);
   const ScratchBlock block{volume_sizes_.size() - 1, volume_sizes_.back(), bytes};
@@ -64,10 +64,10 @@ ScratchDirectory::ScratchDirectory(const std::filesystem::path& root, std::size_
     std::filesystem::create_directories(directory);
     const auto available = std::filesystem::space(directory).available;
     if (available < peak_bytes)
-      throw std::runtime_error("CCSD scratch space at " + root.string() + " requires " +
+      throw std::runtime_error("scratch space at " + root.string() + " requires " +
                                std::to_string(peak_bytes) + " bytes, with " +
                                std::to_string(available) + " available");
-    auto pattern = (directory / "ccsd-XXXXXX").string();
+    auto pattern = (directory / "tscf-XXXXXX").string();
     if (!mkdtemp(pattern.data())) io_error("creating", root, errno);
     // mkdtemp changes only the six trailing characters. Store the actual name.
     try {
@@ -77,7 +77,7 @@ ScratchDirectory::ScratchDirectory(const std::filesystem::path& root, std::size_
       throw;
     }
   } catch (const std::filesystem::filesystem_error& error) {
-    throw std::runtime_error("CCSD preparing scratch directory " + root.string() + ": " +
+    throw std::runtime_error("preparing scratch directory " + root.string() + ": " +
                              error.what());
   }
 }
@@ -134,7 +134,7 @@ void ScratchVolumes::write(ScratchBlock block, std::size_t offset, const double*
                            std::size_t count) {
   const auto bytes = checked_product(count, sizeof(double));
   if (offset > block.size || bytes > block.size - offset)
-    throw std::out_of_range("CCSD scratch write exceeds its block");
+    throw std::out_of_range("scratch write exceeds its block");
   const auto start = Clock::now();
   const auto file = path(block.volume);
   const int fd = open(block.volume, true);

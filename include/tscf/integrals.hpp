@@ -29,7 +29,19 @@ struct AuxiliaryBasisOptions {
   std::vector<std::string> atom_bases;
 };
 
-// Controls correlation integrals only. RHF always uses four centers.
+// SCF fitting uses a /J or /JK basis according to the selected mode.
+struct ScfIntegralOptions {
+  ScfIntegralMode mode = ScfIntegralMode::four_center;
+  AuxiliaryBasisOptions auxiliary;
+  double metric_cutoff = 1e-12;
+};
+
+// Returns canonical SCF fitting names in atom order. Throws for missing,
+// unused or incompatible assignments.
+std::vector<std::string> resolve_scf_auxiliary_basis(const Molecule& molecule,
+                                                     const ScfIntegralOptions& options);
+
+// Controls correlation integrals independently of the RHF reference.
 struct CorrelationIntegralOptions {
   bool ri = false;
   AuxiliaryBasisOptions auxiliary;
@@ -108,7 +120,15 @@ class AoIntegrals {
   Matrix rhf_fock_contribution(const Matrix& density, double precision,
                                 std::ostream* log) const;
 
+  // Returns the screened four-center exchange contribution -K alone, with
+  // the same density and precision requirements. Workers must be positive.
+  Matrix rhf_exchange_contribution(const Matrix& density, double precision, int workers,
+                                   const ProgressCallback& progress = {}) const;
+
  private:
+  // Shares input checks and screening between full and exchange-only builds.
+  Matrix direct_fock(const Matrix& density, double precision, int workers, bool exchange_only,
+                     const ProgressCallback& progress) const;
   struct Impl;
   std::unique_ptr<Impl> impl_;
 };

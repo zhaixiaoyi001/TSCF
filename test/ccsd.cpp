@@ -5,9 +5,9 @@
 #include "tscf/mp2.hpp"
 
 #include "cc/ccsd_integrals.hpp"
-#include "cc/ccsd_scratch.hpp"
 #include "cc/ccsd_triples.hpp"
 #include "common/array_size.hpp"
+#include "common/scratch.hpp"
 #include "correlation/correlation_space.hpp"
 #include "runtime/execution.hpp"
 
@@ -732,7 +732,7 @@ void water_triples(const fs::path& test_directory) {
 void scratch_offsets(const fs::path& path) {
   namespace detail = tscf::detail;
   const detail::ScratchDirectory scratch(path, 0);
-  detail::ScratchLayout layout(detail::ccsd_volume_bytes);
+  detail::ScratchLayout layout(detail::scratch_volume_bytes);
   const std::size_t gib = std::size_t{1} << 30;
   layout.append(3 * gib);
   const auto large_offset = layout.append(sizeof(double));

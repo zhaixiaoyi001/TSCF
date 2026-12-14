@@ -144,7 +144,7 @@ set(tscf_basis_install_dir "${CMAKE_INSTALL_DATADIR}/tscf/basis")
 add_library(tscf_objects OBJECT
     src/cc/ccsd.cpp
     src/cc/ccsd_integrals.cpp
-    src/cc/ccsd_scratch.cpp
+    src/common/scratch.cpp
     src/cc/ccsd_triples.cpp
     src/common/linalg.cpp
     src/common/progress_report.cpp
@@ -155,8 +155,12 @@ add_library(tscf_objects OBJECT
     src/dlpno/pno.cpp
     src/dlpno/iterations.cpp
     src/dlpno/mp2.cpp
+    src/dlpno/cc_integrals.cpp
+    src/dlpno/cc_residual.cpp
+    src/dlpno/ccsd.cpp
     src/integrals/ao2mo.cpp
     src/integrals/correlation_integrals.cpp
+    src/integrals/ri_integrals.cpp
     src/integrals/fit_metric.cpp
     src/integrals/grid.cpp
     src/integrals/ao_integrals.cpp
@@ -167,6 +171,7 @@ add_library(tscf_objects OBJECT
     src/integrals/sad.cpp
     src/mp2/mp2.cpp
     src/orbitals/orbitals.cpp
+    src/rhf/fock.cpp
     src/rhf/rhf.cpp
     src/runtime/execution.cpp
 )
@@ -220,7 +225,7 @@ endif()
 
 install(TARGETS TSCF RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY "${MP2_BASIS_DIR}/" DESTINATION "${tscf_basis_install_dir}"
-    FILES_MATCHING PATTERN "*.g94" PATTERN "LICENSE")
+    FILES_MATCHING PATTERN "*.g94" PATTERN "LICENSE" PATTERN "PYSCF-*")
 install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 
 include(CTest)
@@ -234,6 +239,15 @@ if(BUILD_TESTING)
     target_link_libraries(tscf_libint2_test PRIVATE ${LIBINT2_CXX_TARGET})
     add_test(NAME libint2_${tscf_libint2_shell}_derivatives COMMAND tscf_libint2_test)
 
+    add_executable(tscf_scf_ri_test test/scf_ri.cpp)
+    target_include_directories(tscf_scf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_definitions(tscf_scf_ri_test PRIVATE TSCF_RI_MAX_AM=${tscf_ri_am})
+    target_link_libraries(tscf_scf_ri_test PRIVATE tscf_objects)
+    add_test(NAME scf_ri COMMAND tscf_scf_ri_test)
+    add_test(NAME scf_ri_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
+        "-DRI_LIMIT=${tscf_ri_am}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/scf_ri_cli.cmake")
+
     add_executable(tscf_ri_test test/ri.cpp)
     target_include_directories(tscf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_ri_test PRIVATE tscf_objects)
@@ -243,6 +257,11 @@ if(BUILD_TESTING)
     target_include_directories(tscf_dlpno_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_dlpno_test PRIVATE tscf_objects)
     add_test(NAME dlpno_orbitals COMMAND tscf_dlpno_test)
+
+    add_executable(tscf_dlpno_ccsd_test test/dlpno_ccsd.cpp)
+    target_include_directories(tscf_dlpno_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_dlpno_ccsd_test PRIVATE tscf_objects)
+    add_test(NAME dlpno_ccsd COMMAND tscf_dlpno_ccsd_test)
 
     add_executable(tscf_ccsd_test test/ccsd.cpp)
     target_include_directories(tscf_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -256,7 +275,10 @@ if(BUILD_TESTING)
         "-DRI_LIMIT=${tscf_ri_am}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/ri_cli.cmake")
     add_test(NAME scf_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/scf_cli.cmake")
-    set_tests_properties(scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
+    add_test(NAME dlpno_ccsd_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_ccsd_cli.cmake")
+    set_tests_properties(scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
         ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)

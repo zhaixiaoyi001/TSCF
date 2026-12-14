@@ -1,0 +1,186 @@
+// Closed-shell local CCSD driver. MP2 preparation and CC iteration have
+// separate histories, storage lifetimes and convergence tests.
+#include "cc.hpp"
+#include "runtime/execution.hpp"
+
+#include <cassert>
+#include <libint2/diis.h>
+#include <cmath>
+#include <stdexcept>
+
+namespace tscf {
+namespace {
+
+using namespace detail;
+
+// Validates CC-specific settings before the expensive MP2 preparation.
+void validate_cc(const DlpnoCcsdOptions& o) {
+  if (o.max_iterations < 1 || o.diis_history < 0 || o.volume_bytes < sizeof(double))
+    throw std::invalid_argument("Invalid local CC iteration, DIIS or volume limit");
+  for (double x : {o.energy_convergence, o.r1_convergence, o.r2_convergence, o.denominator_threshold})
+    if (!std::isfinite(x) || x <= 0)
+      throw std::invalid_argument("Local CC tolerances must be finite and positive");
+}
+
+// Initializes T1 and T2 and builds denominators in fixed singles-then-strong
+// order. The weak doubles are never packed into either DIIS vector.
+Vector initialize(const PairGraph& graph, DlpnoCcsdResult& state, double threshold) {
+  const auto& f = state.mp2.occupied_fock;
+  state.singles.resize(f.rows());
+  Index size = 0;
+  for (const auto& p : graph.pairs) {
+    if (p.i == p.j) {
+      state.singles[p.i] = Vector::Zero(p.energies.size());
+      size += p.energies.size();
+    }
+    state.doubles.push_back(p.amplitudes);
+    if (!p.weak) size += p.amplitudes.size();
+  }
+  Vector gaps(size);
+  Index pos = 0;
+  for (Index i = 0; i < f.rows(); ++i) {
+    const auto& e = graph.get(i, i).energies;
+    gaps.segment(pos, e.size()).array() = f(i, i) - e.array();
+    pos += e.size();
+  }
+  for (const auto& p : graph.pairs) {
+    if (p.weak) continue;
+    for (double a : p.energies)
+      for (double b : p.energies)
+        gaps[pos++] = f(p.i, p.i) + f(p.j, p.j) - a - b;
+  }
+  if (!gaps.allFinite() || gaps.maxCoeff() >= -threshold)
+    throw std::runtime_error("Unsafe DLPNO-CCSD denominator");
+  return gaps;
+}
+
+// Collects the raw residuals and the energy before preconditioning. Project
+// each single separately, including for pairs with frozen MP2 doubles.
+void evaluate(const PairGraph& g, const LocalResidual& residual, DlpnoCcsdResult& state,
+              Vector& x, Vector& error) {
+  state.r1_norm = state.r2_norm = state.strong_energy = state.weak_energy = 0;
+  Index pos = 0;
+  for (size_t i = 0; i < state.singles.size(); ++i) {
+    const auto& s = state.singles[i];
+    state.r1_norm += residual.singles[i].squaredNorm();
+    x.segment(pos, s.size()) = s;
+    error.segment(pos, s.size()) = residual.singles[i];
+    pos += s.size();
+  }
+  for (const auto& p : g.pairs) {
+    const auto& t = state.doubles[p.id];
+    const Vector a = g.overlap(p, g.get(p.i, p.i)) * state.singles[p.i];
+    const Vector b = g.overlap(p, g.get(p.j, p.j)) * state.singles[p.j];
+    const double weight = p.i == p.j ? 1 : 2;
+    const double energy = weight * pair_energy(p.integrals, t + a * b.transpose());
+    if (p.weak) {
+      state.weak_energy += energy;
+      continue;
+    }
+    state.strong_energy += energy;
+    const auto& r = residual.doubles[p.id];
+    state.r2_norm += weight * r.squaredNorm();
+    x.segment(pos, t.size()) = Eigen::Map<const Vector>(t.data(), t.size());
+    error.segment(pos, t.size()) = Eigen::Map<const Vector>(r.data(), r.size());
+    pos += t.size();
+  }
+  state.r1_norm = std::sqrt(state.r1_norm);
+  state.r2_norm = std::sqrt(state.r2_norm);
+}
+
+// Installs the next Jacobi or DIIS trial without touching weak doubles.
+void install(const Vector& x, DlpnoCcsdResult& state) {
+  Index pos = 0;
+  for (auto& s : state.singles) {
+    s = x.segment(pos, s.size());
+    pos += s.size();
+  }
+  for (const auto& p : state.mp2.cc_pairs) {
+    if (p.weak) continue;
+    auto& t = state.doubles[p.id];
+    Eigen::Map<Vector>(t.data(), t.size()) = x.segment(pos, t.size());
+    pos += t.size();
+  }
+}
+
+// Evaluates convergence at the returned amplitudes. DIIS uses the Jacobi
+// displacement, scaled uniformly to avoid the small Gram-matrix floor.
+void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps,
+             const DlpnoCcsdOptions& o, DlpnoCcsdResult& state, const ProgressCallback& progress) {
+  const int history = std::min(o.diis_history, o.max_iterations);
+  std::optional<libint2::DIIS<Vector>> diis;
+  if (history > 1) diis.emplace(1, history);
+  double previous = state.mp2.energy;
+  Vector x(gaps.size()), error(gaps.size());
+  while (state.iterations < o.max_iterations) {
+    const double start = omp_get_wtime();
+    evaluate(graph, cc_residual(graph, store, state, state.timing.workers), state, x, error);
+    const double energy = state.strong_energy + state.weak_energy;
+    const double change = energy - previous;
+    if (!std::isfinite(change) || !std::isfinite(state.r1_norm) || !std::isfinite(state.r2_norm))
+      throw std::runtime_error("Nonfinite DLPNO-CCSD energy or residual");
+    ++state.iterations;
+    if (progress) progress(DlpnoCcsdIteration{state.iterations, energy, change, state.r1_norm,
+                                              state.r2_norm, omp_get_wtime() - start});
+    if (std::abs(change) < o.energy_convergence && state.r1_norm < o.r1_convergence &&
+        state.r2_norm < o.r2_convergence) {
+      const auto& d = state.mp2.domains;
+      state.corrected_energy = energy + d.eliminated_energy + d.dipole_energy + d.pno_correction;
+      if (!std::isfinite(*state.corrected_energy))
+        throw std::runtime_error("Nonfinite corrected DLPNO-CCSD energy");
+      state.converged = true;
+      return;
+    }
+    if (state.iterations == o.max_iterations) return;
+    previous = energy;
+    error.array() /= gaps.array();
+    x += error;
+    if (!x.allFinite()) throw std::runtime_error("Nonfinite DLPNO-CCSD Jacobi trial");
+    if (diis) {
+      Vector trial = x;
+      error *= 1e9;
+      try {
+        diis->extrapolate(trial, error);
+        if (trial.allFinite()) x.swap(trial);
+        else diis.emplace(1, history);
+      } catch (const std::domain_error&) {
+        diis.emplace(1, history);
+      }
+    }
+    install(x, state);
+  }
+}
+
+}  // namespace
+
+DlpnoCcsdResult run_dlpno_ccsd(const AoIntegrals& ao, const RhfResult& ref,
+                              const DlpnoCcsdOptions& options, const ProgressCallback& progress) {
+  validate_cc(options);
+  DlpnoCcsdResult result;
+  auto& timing = result.timing;
+  auto mp2 = options.mp2;
+  mp2.prepare_cc = true;
+  const double start = omp_get_wtime();
+  result.mp2 = run_dlpno_mp2(ao, ref, mp2, progress);
+  const double prepared = omp_get_wtime();
+  timing.mp2_seconds = prepared - start;
+  if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
+    const detail::ScopedThreads threads(ao.threads());
+    detail::PairGraph graph(result.mp2);
+    detail::LocalStore store(ao, ref, options, graph, result, progress);
+    const detail::ScopedThreads team(timing.workers);
+    const double built = omp_get_wtime();
+    timing.integral_seconds = built - prepared;
+    const auto gaps = initialize(graph, result, options.denominator_threshold);
+    iterate(graph, store, gaps, options, result, progress);
+    timing.iteration_seconds = omp_get_wtime() - built;
+    store.report(timing);
+  } else if (result.mp2.converged) {
+    result.converged = true;
+    result.corrected_energy = 0;
+  }
+  if (progress) progress(timing);
+  return result;
+}
+
+}  // namespace tscf

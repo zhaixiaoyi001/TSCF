@@ -15,7 +15,8 @@
 
 namespace tscf::cli {
 
-enum class Method { rhf, mp2, ri_mp2, dlpno_mp2, ri_dlpno_mp2, ccsd, ccsd_t };
+enum class Method { rhf, mp2, ri_mp2, dlpno_mp2, ri_dlpno_mp2, ccsd, ccsd_t,
+                    dlpno_ccsd, ri_dlpno_ccsd };
 
 // Folds directive and keyword text for case-insensitive matching.
 inline std::string lowercase(std::string text) {
@@ -121,6 +122,8 @@ inline std::optional<Method> parse_method(const std::string& token) {
   if (method == "ri-mp2") return Method::ri_mp2;
   if (method == "dlpno-mp2") return Method::dlpno_mp2;
   if (method == "ri-dlpno-mp2") return Method::ri_dlpno_mp2;
+  if (method == "dlpno-ccsd") return Method::dlpno_ccsd;
+  if (method == "ri-dlpno-ccsd") return Method::ri_dlpno_ccsd;
   if (method == "ccsd") return Method::ccsd;
   if (method == "ccsd(t)") return Method::ccsd_t;
   return std::nullopt;
@@ -131,11 +134,16 @@ inline bool has_scf_suffix(std::string_view key) {
   return key.size() > 3 && key.substr(key.size() - 3) == "scf";
 }
 
-// Separates the method, orbital basis and optional /C basis in any order.
+// Keeps SCF fitting separate from the correlation keyword in both processes.
+struct ScfHeader {
+  std::string keyword, auxiliary;
+};
+
+// Separates the method, SCF controls and purpose-specific bases in any order.
 // Returns an optional SCF preset token for the calculation process.
 // The launcher consumes the same record without needing to load any basis.
 inline std::string read_method_and_basis(Input& input, Method& method, std::string& basis,
-                                         std::string& auxiliary) {
+                                         std::string& auxiliary, ScfHeader& scf) {
   input.require("a method line starting with !");
   if (input.line.empty() || input.line.front() != '!')
     input.fail("expected ! followed by a method and an optional basis");
@@ -152,14 +160,25 @@ inline std::string read_method_and_basis(Input& input, Method& method, std::stri
         preset = key;
         continue;
       }
-      auto& field = key.size() >= 2 && key.substr(key.size() - 2) == "/c" ? auxiliary : basis;
+      if (key == "ri-j" || key == "ri-jk") {
+        if (!scf.keyword.empty()) input.fail("duplicate or conflicting RI-J and RI-JK options");
+        scf.keyword = key;
+        continue;
+      }
+      const auto slash = key.rfind('/');
+      const auto suffix = slash == std::string::npos ? "" : key.substr(slash);
+      auto& field = suffix == "/c" ? auxiliary :
+                    (suffix == "/j" || suffix == "/jk") ? scf.auxiliary : basis;
       if (!field.empty()) input.fail("duplicate basis or unknown method '" + token + "'");
       field = token;
     }
   }
   if (!found) input.fail("unknown method or missing method");
   method = *found;
-  if (!auxiliary.empty() && method != Method::ri_mp2 && method != Method::ri_dlpno_mp2)
+  if (!scf.auxiliary.empty() && scf.keyword.empty())
+    input.fail("SCF auxiliary basis requires RI-J or RI-JK");
+  if (!auxiliary.empty() && method != Method::ri_mp2 && method != Method::ri_dlpno_mp2 &&
+      method != Method::ri_dlpno_ccsd)
     input.fail("Auxiliary basis requires an RI- method");
   return preset;
 }

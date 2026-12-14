@@ -3,6 +3,7 @@
 
 #include "tscf/integrals.hpp"
 
+#include <filesystem>
 #include <optional>
 
 namespace tscf {
@@ -23,6 +24,11 @@ struct RhfOptions {
   int max_iterations = 100;
   double convergence = 1e-9;
   std::optional<ScfCriteria> criteria;
+  ScfIntegralOptions integrals;
+  // Fitted RHF workspace budget excludes retained AO data. Disk caches
+  // use a private directory below scratch_directory, removed on return.
+  std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
+  std::filesystem::path scratch_directory = "tmp";
 };
 
 // Owns the last SCF energy, orbitals, and density.
@@ -35,6 +41,8 @@ struct RhfResult {
   Eigen::Index occupied = 0;
   int iterations = 0;
   bool converged = false;
+  // Fitted references provide canonical orbitals and diagonal Fock energies.
+  ScfIntegralMode integral_mode = ScfIntegralMode::four_center;
 };
 
 // Solves closed-shell RHF for a singlet with an even electron count. Returns

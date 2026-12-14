@@ -43,16 +43,24 @@ void Report::usage(std::string_view program) const {
           << "Then give %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
-          << "Methods: HF (RHF), MP2, RI-MP2, DLPNO-MP2, RI-DLPNO-MP2, CCSD, CCSD(T).\n"
-          << "RI methods require a /C basis on ! or NewAuxCGTO assignments.\n"
-          << "Use %SCF Convergence Tight MaxIter 125 %end to override NormalSCF.\n"
+          << "Methods: HF (RHF), MP2, RI-MP2, DLPNO-MP2, RI-DLPNO-MP2, CCSD, CCSD(T),\n"
+          << "         DLPNO-CCSD, RI-DLPNO-CCSD.\n"
+          << "SCF defaults to four-center. Add RI-J with /J or RI-JK with /JK, e.g.\n"
+          << "! HF RI-J def2-SVP def2/J or ! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C\n"
+          << "RI correlation methods require a separate /C basis. Auxiliary keywords\n"
+          << "are NewAuxJGTO, NewAuxJKGTO and NewAuxCGTO. In %basis, write one\n"
+          << "KEYWORD ELEMENT NAME per line without 'end'. On a coordinate line,\n"
+          << "append KEYWORD NAME end for each atom-specific override.\n"
+          << "HF defaults to NormalSCF, post-HF to VeryTightSCF (MaxIter 125).\n"
           << "SCF requires TolE, TolRMSP, TolMaxP, TolErr, TolG and TolX (ConvCheckMode 0).\n"
           << "Local methods accept %DLPNO with LoosePNO, NormalPNO or TightPNO.\n"
+          << "Local CC accepts TCutPairs, TCutPairsMP2, MaxIter (MP2), CCMaxIter,\n"
+          << "CCEnergyTol, CCR1Tol and CCR2Tol in %DLPNO. TCutMKN requires RI.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
-          << "In %basis, write one comma-separated element list and one basis name\n"
-          << "per line. Every element in the geometry requires an assignment.\n"
+          << "For orbital bases in %basis, write one comma-separated element list\n"
+          << "and one basis name per line. Cover every element in the geometry.\n"
           << "Put %mp2 on its own line, followed by full or frozen-core (default)\n"
-          << "and optionally natural-orbitals. For CCSD and CCSD(T), the %ccsd block\n"
+          << "and optionally natural-orbitals. For all CC methods, the %ccsd block\n"
           << "accepts full or frozen-core (default). Use %ecp for ELEMENT=FILE entries.\n";
 }
 
@@ -111,6 +119,39 @@ void Report::ccsd_started(const CcsdOptions& options, bool with_triples) const {
   write_threshold(output_, "CCSD energy change", options.energy_convergence, " hartree");
   write_threshold(output_, "CCSD amplitude residual", options.amplitude_convergence);
   output_ << std::flush;
+}
+
+void Report::local_cc_started(const DlpnoCcsdOptions& cc) const {
+  const auto& m = cc.mp2;
+  const auto flags = output_.flags();
+  output_ << "=== " << (m.integrals.ri ? "RI-" : "") << "DLPNO-CCSD ===\n"
+          << "Core mode = " << (m.orbitals.frozen_core ? "Frozen core" : "Full")
+          << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
+          << std::defaultfloat << "LocTol = " << m.orbitals.loc_tol
+          << ", LocTolRel = " << m.orbitals.loc_tol_rel << ", LocMaxIter = " << m.orbitals.loc_max_iter
+          << "\nPAONormThresh = " << m.orbitals.pao_norm_thresh
+          << ", PAOOverlapThresh = " << m.orbitals.pao_overlap_thresh
+          << "\nTCutPairs = " << m.t_cut_pairs
+          << ", TCutPairsMP2 = " << m.t_cut_pairs_mp2 << ", TCutPNO = " << m.t_cut_pno
+          << ", TCutDO = " << m.t_cut_do;
+  if (m.integrals.ri) output_ << ", TCutMKN = " << m.t_cut_mkn;
+  output_ << "\nTCutDOij = " << m.t_cut_do_ij << ", TCutPre = " << m.t_cut_pre
+          << ", TCutDOPre = " << m.t_cut_do_pre << "\nMaxIter = " << m.max_iterations
+          << ", CCMaxIter = " << cc.max_iterations << ", CCEnergyTol = " << cc.energy_convergence
+          << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence << '\n';
+  output_.flags(flags);
+}
+
+void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdResult& r) const {
+  const auto& d = r.mp2.domains;
+  output_ << "** Frozen occupied orbitals = " << r.mp2.frozen << '\n'
+          << "** Strong pair energy = " << r.strong_energy << '\n'
+          << "** Weak pair energy = " << r.weak_energy << '\n'
+          << "** Eliminated pair energy = " << d.eliminated_energy << '\n'
+          << "** Dipole correction = " << d.dipole_energy << '\n'
+          << "** PNO correction = " << d.pno_correction << '\n'
+          << "** DLPNO-CCSD correlation energy = " << r.corrected_energy.value() << '\n'
+          << "** Total energy = " << hf.energy + r.corrected_energy.value() << '\n';
 }
 
 void Report::rhf_result(const RhfResult& result) const {

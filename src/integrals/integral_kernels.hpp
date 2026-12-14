@@ -50,10 +50,10 @@ Matrix compute_do_ints(const BasisSet& basis, const BasisSet& second_basis,
 Matrix compute_2body_2index_ints(const BasisSet& basis, int threads);
 // Contracts screened AO Coulomb integrals with a per-spin density or density
 // increment. The shell partners, preprocessing data, and bounds must match
-// the basis. Returns the symmetric AO contribution 2J - K.
+// the basis. Returns symmetric 2J - K, or -K for exchange_only.
 Matrix compute_2body_fock(const BasisSet& basis, const Matrix& density,
                           const shellpair_list_t& pairs, const shellpair_data_t& pair_data,
                           double precision, const Matrix& schwarz, int threads,
-                          const ProgressCallback& progress = {});
+                          const ProgressCallback& progress = {}, bool exchange_only = false);
 
 }  // namespace tscf::detail

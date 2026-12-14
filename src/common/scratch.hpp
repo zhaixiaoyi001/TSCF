@@ -1,5 +1,5 @@
 // Byte layouts and job-owned scratch directories and volumes for
-// CCSD integral storage.
+// integral storage.
 #pragma once
 
 #include <cstddef>
@@ -10,8 +10,8 @@
 
 namespace tscf::detail {
 
-inline constexpr std::size_t ccsd_io_block_bytes = 32 * 1024 * 1024;
-inline constexpr std::size_t ccsd_volume_bytes = std::size_t{4} * 1024 * 1024 * 1024;
+inline constexpr std::size_t scratch_io_block_bytes = 32 * 1024 * 1024;
+inline constexpr std::size_t scratch_volume_bytes = std::size_t{4} * 1024 * 1024 * 1024;
 
 // A byte range wholly contained in one numbered volume.
 struct ScratchBlock {

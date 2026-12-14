@@ -1,5 +1,5 @@
 // Rank-revealing Coulomb metric decomposition in the selected auxiliary space.
-#include "tscf/correlation_integrals.hpp"
+#include "tscf/ri.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <stdexcept>

@@ -5,6 +5,7 @@
 // guess, and DIIS.
 
 #include "tscf/rhf.hpp"
+#include "fock.hpp"
 
 #include "common/array_size.hpp"
 #include "common/linalg.hpp"
@@ -102,7 +103,10 @@ std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& 
   const auto history = std::min<unsigned>(diis_history, options.max_iterations);
   const auto persistent = checked_product(6 + 2 * history, square);
   const auto shells = integrals.basis().size();
-  const auto fock = checked_sum(checked_product(integrals.threads() + 1, square),
+  // The fitted builder budgets its own worker matrices (including direct K).
+  const int direct_workers = options.integrals.mode == ScfIntegralMode::four_center
+                                 ? integrals.threads() : 0;
+  const auto fock = checked_sum(checked_product(direct_workers + 1, square),
                                detail::matrix_bytes(shells, shells));
   // The orbital diagnostics also need temporary occupied blocks and a
   // small Gram eigensolve, bounded by two additional AO matrices.
@@ -118,8 +122,14 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     throw std::invalid_argument("RHF requires a positive even electron count and singlet multiplicity");
   validate_options(options);
 
-  if (progress) progress(MemoryEstimate{MemoryStage::rhf, integrals.retained_memory_bytes(),
-                                        rhf_workspace_bytes(integrals, options)});
+  const auto mode = options.integrals.mode;
+  const bool full_occupied = mode == ScfIntegralMode::ri_jk;
+  const auto base = progress || mode != ScfIntegralMode::four_center
+                        ? rhf_workspace_bytes(integrals, options) : 0;
+  if (mode != ScfIntegralMode::four_center && options.memory_bytes < base)
+    throw std::runtime_error("SCF RI memory budget too small for RHF workspace");
+  if (progress && mode == ScfIntegralMode::four_center)
+    progress(MemoryEstimate{MemoryStage::rhf, integrals.retained_memory_bytes(), base});
   const detail::ScopedThreads scope(integrals.threads());
   const Matrix& S = integrals.overlap();
   const Matrix& H = integrals.core_hamiltonian();
@@ -130,11 +140,14 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   auto [X, previous_orbitals, conditioned_overlap] =
       detail::conditioning_orthogonalizer(S, 1.0 / epsilon, progress);
   RhfResult result;
+  result.integral_mode = mode;
   result.occupied = integrals.electron_count() / 2;
   if (result.occupied > X.cols())
     throw std::invalid_argument("Orbital basis cannot accommodate " +
                                 std::to_string(result.occupied) + " occupied orbitals");
 
+  detail::RhfFock builder(integrals, options, base, progress);
+  Matrix current_occupied;
   if (progress) progress(ScfStage::sad_started);
   Matrix D = integrals.sad_guess(progress);
   if (progress) progress(ScfStage::sad_completed);
@@ -160,8 +173,9 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
       changes.max_density = 2 * D_diff.cwiseAbs().maxCoeff();
     }
     // Near convergence, apply 2J - K to the density change. Periodic full
-    // rebuilds limit the accumulation of integral screening errors.
-    if (!incremental_started && rms_error < 1e-5) {
+    // rebuilds limit the accumulation of integral screening errors. RI-JK
+    // always uses the full occupied space since a density change can be indefinite.
+    if (!full_occupied && !incremental_started && rms_error < 1e-5) {
       incremental_started = true;
       reset_incremental = false;
       last_reset_iteration = iter - 1;
@@ -170,7 +184,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     }
     if (reset_incremental || !incremental_started) {
       F = H;
-      D_diff = D;
+      if (!full_occupied) D_diff = D;
     }
     if (reset_incremental && incremental_started) {
       reset_incremental = false;
@@ -181,7 +195,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
 
     const double precision = std::min(std::min(1e-3 / conditioned_overlap, 1e-7),
                                       std::max(rms_error / 1e4, epsilon));
-    F += integrals.rhf_fock_contribution(D_diff, precision, progress);
+    F += builder.contribution(full_occupied ? D : D_diff, current_occupied, precision, progress);
     // D is per spin, so the electronic energy contracts D with H + F.
     ehf = D.cwiseProduct(H + F).sum();
     const double energy_change = ehf == 0.0 ? std::abs(last_energy)
@@ -226,6 +240,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     Matrix density = occupied * occupied.transpose();
     D_diff = density - D;
     D.swap(density);
+    if (full_occupied && !final_iteration) current_occupied.swap(coefficients);
 
     result.energy = ehf + enuc;
     if (progress) {
@@ -242,6 +257,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     }
   }
 
+  if (progress) progress(builder.timing());
   result.density = std::move(D);
   return result;
 }
