@@ -1,4 +1,6 @@
 /build/
-/deps/*
-!/deps/archives/
-!/deps/licenses/
+
+# Keep bundled dependencies visible to Git. Ignore only local CMake caches.
+/deps/src/
+/deps/build/
+/deps/install/
