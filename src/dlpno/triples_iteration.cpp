@@ -154,40 +154,38 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     // returning diagnostics, re-evaluate every skipped equation against the
     // very same old amplitudes. Resume unrestricted sweeps if necessary.
     const auto sweep = [&](bool skipped) {
-      parallel_ranges(count, workers, [&](size_t begin, size_t end, int) {
-        for (auto z = begin; z < end; ++z) {
-          const auto& p = triples[z];
-          const auto& e = p.energies;
-          const Index r = e.size();
-          auto& s = state[z];
-          if (skipped && !frozen[z]) continue;
-          Matrix buffer;
-          const auto& t = store.get(s.amplitudes[current], buffer, r, r * r);
-          if (!skipped) {
-            Matrix v;
-            energies[z] = triple_energy(p.key, t, store.get(s.v, v, r, r * r));
-          }
-          if (!skipped && frozen[z]) {
-            rms[z] = 0;
-            if (!last) store.put(s.amplitudes[1 - current], t);
-            continue;
-          }
-          Matrix update = triple_residual(z, fock, triples, state, store, current, t, o.f_cut_t);
-          rms[z] = std::sqrt(update.squaredNorm() / update.size());
-          if (!std::isfinite(rms[z])) throw std::runtime_error("Nonfinite local triples residual");
-          if (last) continue;
-          for (Index a = 0; a < r; ++a)
-            for (Index b = 0; b < r; ++b)
-              for (Index c = 0; c < r; ++c)
-                update(a, b * r + c) = t(a, b * r + c) - acceleration.step * update(a, b * r + c) /
-                                                             (e[a] + e[b] + e[c] - p.occupied_sum);
-          if (acceleration.momentum) {
-            Matrix older;
-            const auto& old = store.get(s.amplitudes[1 - current], older, r, r * r);
-            update += acceleration.momentum * (t - old);
-          }
-          store.put(s.amplitudes[1 - current], std::move(update));
+      parallel_triples(count, workers, [&](size_t z, int) {
+        const auto& p = triples[z];
+        const auto& e = p.energies;
+        const Index r = e.size();
+        auto& s = state[z];
+        if (skipped && !frozen[z]) return;
+        Matrix buffer;
+        const auto& t = store.get(s.amplitudes[current], buffer, r, r * r);
+        if (!skipped) {
+          Matrix v;
+          energies[z] = triple_energy(p.key, t, store.get(s.v, v, r, r * r));
         }
+        if (!skipped && frozen[z]) {
+          rms[z] = 0;
+          if (!last) store.put(s.amplitudes[1 - current], t);
+          return;
+        }
+        Matrix update = triple_residual(z, fock, triples, state, store, current, t, o.f_cut_t);
+        rms[z] = std::sqrt(update.squaredNorm() / update.size());
+        if (!std::isfinite(rms[z])) throw std::runtime_error("Nonfinite local triples residual");
+        if (last) return;
+        for (Index a = 0; a < r; ++a)
+          for (Index b = 0; b < r; ++b)
+            for (Index c = 0; c < r; ++c)
+              update(a, b * r + c) = t(a, b * r + c) - acceleration.step * update(a, b * r + c) /
+                                                           (e[a] + e[b] + e[c] - p.occupied_sum);
+        if (acceleration.momentum) {
+          Matrix older;
+          const auto& old = store.get(s.amplitudes[1 - current], older, r, r * r);
+          update += acceleration.momentum * (t - old);
+        }
+        store.put(s.amplitudes[1 - current], std::move(update));
       });
     };
     sweep(false);

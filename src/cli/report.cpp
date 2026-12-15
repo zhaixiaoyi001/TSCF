@@ -46,11 +46,14 @@ void write_threshold(std::ostream& output, std::string_view label, double value,
 
 }  // namespace
 
-ProgressCallback Report::progress_callback() const { return detail::stream_progress(&output_); }
+ProgressCallback Report::progress_callback(bool debug) const {
+  return detail::stream_progress(&output_, debug);
+}
 
 void Report::usage(std::string_view program) const {
   output_ << "Usage: " << program << " job.inp\n\n"
           << "Start with ! METHOD BASIS (either order) or ! METHOD with a %basis block.\n"
+          << "Add debug anywhere on the ! line for detailed integral and grid diagnostics.\n"
           << "Then give %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
@@ -161,7 +164,8 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
             << "\nTCutDOTriplesPre = " << t.t_cut_do_pre << ", TCutDOTriples = " << t.t_cut_do;
     if (m.integrals.ri)
       output_ << ", TCutMKNTriplesPre = " << t.t_cut_mkn_pre << ", TCutMKNTriples = " << t.t_cut_mkn;
-    output_ << "\nTCutTriplesWeak = " << t.t_cut_triples_weak << '\n';
+    output_ << "\nTCutTriplesWeak = " << t.t_cut_triples_weak
+            << ", AutoTriplesPre = " << t.auto_triples_pre << '\n';
     if (iterative)
       output_ << "TCutTNOStrongScale = " << t.t_cut_tno_strong_scale
               << ", TCutTNOWeakScale = " << t.t_cut_tno_weak_scale

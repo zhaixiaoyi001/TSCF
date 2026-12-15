@@ -67,6 +67,7 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
   const Triple* largest = nullptr;
   for (const auto& p : triples) {
     const size_t rank = p.energies.size();
+    if (!rank) continue;
     r = std::max(r, rank);
     n = std::max(n, p.neighbors.size());
     const auto rows = fit.select(p.fit);
@@ -95,11 +96,11 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
       // Account for the block descriptors, volume map, and split I/O ranges.
       size_t blocks = 0;
       for (const auto& p : triples)
-        blocks = checked_sum(blocks, 4 + (p.energies.size() + tile - 1) / tile);
+        if (p.energies.size()) blocks = checked_sum(blocks, 4 + (p.energies.size() + tile - 1) / tile);
       fixed = checked_sum(fixed, checked_product(192, blocks));
       if (disk) fixed = checked_sum(fixed, checked_product(128, payload / sizeof(double) / chunk));
       const auto transform =
-          aux ? checked_product(2, matrix_bytes(aux, checked_product(tile, 3 + r + n)))
+          aux ? matrix_bytes(aux, checked_sum(checked_product(3 + r, n + r), 6 * r))
               : ovov_workspace_bytes(ao, 3, r, tile, 1);
       // Include both the packed doubles and the largest local contraction.
       // Projecting three axes simultaneously requires at most two temporaries.
@@ -112,6 +113,14 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
         worker = std::max(worker, checked_sum(checked_product(8, cube), matrix_bytes(a, a)));
       plan.bytes = checked_sum(
           fixed, checked_sum(fit.fit_bytes(plan.workers), checked_product(plan.workers, worker)));
+      // A dispatch batch holds at most one independent metric per worker.
+      if (aux) {
+        plan.bytes = checked_sum(plan.bytes, checked_product(plan.workers,
+            matrix_bytes(aux, aux)));
+        if (plan.bytes > o.mp2.memory_bytes)
+          throw std::runtime_error("RI local triples require " + std::to_string(plan.bytes) +
+                                   " bytes, available " + std::to_string(o.mp2.memory_bytes));
+      }
       if (plan.bytes <= o.mp2.memory_bytes) return plan;
       if (tile > 1)
         plan.tile = (tile + 1) / 2;

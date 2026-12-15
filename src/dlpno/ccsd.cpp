@@ -168,14 +168,16 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
   auto mp2 = options.mp2;
   mp2.prepare_cc = true;
   const double start = omp_get_wtime();
-  result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples);
+  std::unique_ptr<CorrelationIntegrals> fit;
+  result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples, &fit);
   const double prepared = omp_get_wtime();
   timing.mp2_seconds = prepared - start;
   if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
     const detail::ScopedThreads threads(ao.threads());
     detail::PairGraph graph(result.mp2);
     detail::LocalStore store(ao, ref, options, graph, result, progress,
-                             triples ? triples->bytes() : 0);
+                             triples ? triples->bytes() : 0, fit.get());
+    if (triples) triples->fit = std::move(fit);
     const detail::ScopedThreads team(timing.workers);
     const double built = omp_get_wtime();
     timing.integral_seconds = built - prepared;

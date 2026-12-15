@@ -139,16 +139,17 @@ inline bool has_scf_suffix(std::string_view key) {
   return key.size() > 3 && key.substr(key.size() - 3) == "scf";
 }
 
-// Keeps SCF fitting separate from the correlation keyword in both processes.
-struct ScfHeader {
-  std::string keyword, auxiliary;
+// Options shared by the launcher and worker when parsing the method line.
+struct JobHeader {
+  std::string scf_keyword, scf_auxiliary;
+  bool debug = false;
 };
 
 // Separates the method, SCF controls and purpose-specific bases in any order.
 // Returns an optional SCF preset token for the calculation process.
 // The launcher consumes the same record without needing to load any basis.
 inline std::string read_method_and_basis(Input& input, Method& method, std::string& basis,
-                                         std::string& auxiliary, ScfHeader& scf) {
+                                         std::string& auxiliary, JobHeader& header) {
   input.require("a method line starting with !");
   if (input.line.empty() || input.line.front() != '!')
     input.fail("expected ! followed by a method and an optional basis");
@@ -160,27 +161,32 @@ inline std::string read_method_and_basis(Input& input, Method& method, std::stri
       found = value;
     } else {
       const auto key = lowercase(token);
+      if (key == "debug") {
+        if (header.debug) input.fail("duplicate debug keyword on ! line");
+        header.debug = true;
+        continue;
+      }
       if (has_scf_suffix(key)) {
         if (!preset.empty()) input.fail("duplicate SCF convergence preset on ! line");
         preset = key;
         continue;
       }
       if (key == "ri-j" || key == "ri-jk") {
-        if (!scf.keyword.empty()) input.fail("duplicate or conflicting RI-J and RI-JK options");
-        scf.keyword = key;
+        if (!header.scf_keyword.empty()) input.fail("duplicate or conflicting RI-J and RI-JK options");
+        header.scf_keyword = key;
         continue;
       }
       const auto slash = key.rfind('/');
       const auto suffix = slash == std::string::npos ? "" : key.substr(slash);
       auto& field = suffix == "/c" ? auxiliary :
-                    (suffix == "/j" || suffix == "/jk") ? scf.auxiliary : basis;
+                    (suffix == "/j" || suffix == "/jk") ? header.scf_auxiliary : basis;
       if (!field.empty()) input.fail("duplicate basis or unknown method '" + token + "'");
       field = token;
     }
   }
   if (!found) input.fail("unknown method or missing method");
   method = *found;
-  if (!scf.auxiliary.empty() && scf.keyword.empty())
+  if (!header.scf_auxiliary.empty() && header.scf_keyword.empty())
     input.fail("SCF auxiliary basis requires RI-J or RI-JK");
   if (!auxiliary.empty() && method != Method::ri_mp2 && method != Method::ri_dlpno_mp2 &&
       method != Method::ri_dlpno_ccsd && method != Method::ri_dlpno_t0 && method != Method::ri_dlpno_t)

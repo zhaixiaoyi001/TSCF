@@ -85,6 +85,10 @@ struct Preparation {
           timing.pno_bytes = std::max(timing.pno_bytes, build);
           break;
         }
+        if (aux)
+          throw std::runtime_error("RI-DLPNO-MP2 requires " +
+                                   std::to_string(std::max(transform, build)) +
+                                   " bytes, available " + std::to_string(options.memory_bytes));
         if (batch > 1) batch = (batch + 1) / 2;
         else if (workers > 1) --workers;
         else if (width > 1 && build <= options.memory_bytes) width = (width + 1) / 2;
@@ -158,7 +162,9 @@ struct Preparation {
       retained = checked_sum(retained, checked_sum(checked_product(copies, domain),
                                                    array_bytes<size_t>(entry.second.size())));
     }
-    if (retained > options.memory_bytes) throw std::runtime_error("Insufficient pair metadata memory");
+    if (retained > options.memory_bytes)
+      throw std::runtime_error("Pair metadata and cache require " + std::to_string(retained) +
+                               " bytes, available " + std::to_string(options.memory_bytes));
     std::vector<PnoPair> pairs(candidates.size());
     for (const auto& [key, slots] : groups) {
       if (!coarse) {
@@ -173,7 +179,7 @@ struct Preparation {
 };
 
 // Counts packed Jacobi and DIIS storage using the actual truncated ranks.
-int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, int workers,
+int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, size_t cached, int workers,
                       const DlpnoMp2Options& opts, DlpnoTiming& timing) {
   size_t packed = 0, largest = 0, stored = checked_sum(base, array_bytes<PnoPair>(pairs.size()));
   for (const auto& p : pairs) {
@@ -194,8 +200,12 @@ int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, int worker
     timing.iteration_bytes = checked_sum(fixed, checked_product(4 * workers, largest));
     if (opts.prepare_cc)
       timing.iteration_bytes = std::max(timing.iteration_bytes,
-          checked_sum(checked_product(2, stored), checked_product(12, largest)));
+          checked_sum(checked_sum(stored, stored - cached), checked_product(12, largest)));
     if (timing.iteration_bytes <= opts.memory_bytes) return workers;
+    if (opts.integrals.ri)
+      throw std::runtime_error("RI-DLPNO-MP2 iterations require " +
+                               std::to_string(timing.iteration_bytes) +
+                               " bytes, available " + std::to_string(opts.memory_bytes));
     if (--workers == 0) throw std::runtime_error("Insufficient PNO-MP2 iteration workspace");
   }
 }
@@ -247,7 +257,7 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
 
 DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoMp2Options& options, const ProgressCallback& progress,
-    TriplesPreparation* triples) {
+    TriplesPreparation* triples, std::unique_ptr<CorrelationIntegrals>* handoff) {
   validate(options);
   const detail::ScopedThreads threads(ao.threads());
   DlpnoMp2Result result;
@@ -269,20 +279,22 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
       ref.orbital_energies.tail(v).minCoeff())
     throw std::runtime_error("PNO-MP2 requires a positive RHF gap");
   const auto a = ao.overlap().rows();
-  const auto base = checked_product(20, matrix_bytes(a, a));
+  auto base = checked_product(20, matrix_bytes(a, a));
   if (base > options.memory_bytes)
     throw std::runtime_error("PNO-MP2 preparation requires at least " + std::to_string(base) +
-                             " workspace bytes");
+                             " workspace bytes, available " + std::to_string(options.memory_bytes));
   auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals);
   if (!o.paos.cols()) throw std::runtime_error("Empty PAO space");
   DlpnoTiming timing;
   auto& stats = result.domains;
   std::vector<PnoPair> pairs;
   {
-    CorrelationIntegrals provider(ao, options.integrals, progress);
+    auto provider = std::make_unique<CorrelationIntegrals>(ao, options.integrals, progress);
     auto data = measure_locality(ao, ref, o, options, timing, triples && triples->need_doi);
     auto candidates = prescreen(ao, ref, o, data, options, stats);
-    Preparation prep{ao, ref, o, options, progress, provider, timing, stats, base};
+    provider->cache_ao(ao.threads(), options.memory_bytes - base, timing);
+    base = checked_sum(base, timing.cache_bytes);
+    Preparation prep{ao, ref, o, options, progress, *provider, timing, stats, base};
     if (options.prepare_cc && options.t_cut_pairs_mp2 > 0) {
       const auto coarse = prep.pass(data, candidates, true);
       candidates.clear();
@@ -295,6 +307,8 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
       }
     }
     pairs = prep.pass(data, candidates, false);
+    if (handoff) *handoff = std::move(provider);
+    else base -= timing.cache_bytes;
     if (triples) {
       data.occupied_doi.resize(0, 0);
       triples->locality = std::move(data);
@@ -310,7 +324,8 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     result.initial_energy += energy;
     result.pno_correction += weight(p.i, p.j) * (p.before - p.after);
   }
-  const int workers = iteration_workers(pairs, base, ao.threads(), options, timing);
+  const int workers = iteration_workers(pairs, base, handoff ? timing.cache_bytes : 0,
+                                        ao.threads(), options, timing);
   if (progress) {
     const auto peak = std::max({timing.grid_bytes, timing.transform_bytes, timing.pno_bytes,
                                 timing.iteration_bytes});

@@ -268,6 +268,9 @@ void read_local(Input& input, Job& job) {
         if (n < 0 || n > 3) input.fail("TriplesMaxWeakPairs must be between 0 and 3");
         triples.max_weak_pairs = n;
       }
+    } else if (job.local_triples && key == "autotriplespre") {
+      if (value != "true" && value != "false") input.fail("expected true or false");
+      triples.auto_triples_pre = value == "true";
     } else if (key == "localize" || key == "finegrid") {
       if (value != "true" && value != "false") input.fail("expected true or false");
       (key == "localize" ? loc.localize : o.fine_grid) = value == "true";
@@ -496,13 +499,14 @@ Job read_job(const std::filesystem::path& filename) {
   Input input(filename);
   Job job{};
   auto& integrals = job.mp2.integrals;
-  ScfHeader header;
+  JobHeader header;
   const auto preset = read_method_and_basis(input, job.method, job.basis.name,
                                             integrals.auxiliary.name, header);
+  job.debug = header.debug;
   auto& scf = job.rhf.integrals;
-  if (header.keyword == "ri-j") scf.mode = ScfIntegralMode::ri_j;
-  if (header.keyword == "ri-jk") scf.mode = ScfIntegralMode::ri_jk;
-  scf.auxiliary.name = std::move(header.auxiliary);
+  if (header.scf_keyword == "ri-j") scf.mode = ScfIntegralMode::ri_j;
+  if (header.scf_keyword == "ri-jk") scf.mode = ScfIntegralMode::ri_jk;
+  scf.auxiliary.name = std::move(header.scf_auxiliary);
   job.rhf.max_iterations = 125;
   const auto default_scf = job.method == Method::rhf ? "normal" : "verytight";
   set_scf_preset(input, job, preset.empty() ? default_scf : preset);

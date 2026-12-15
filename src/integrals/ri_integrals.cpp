@@ -97,8 +97,21 @@ std::size_t RiIntegrals::fit_bytes(int workers) const {
       checked_product(workers, checked_product(2 * basis.max_l() + 4, matrix_bytes(a, a))));
 }
 
+std::vector<Index> RiIntegrals::rows() const {
+  std::vector<Index> result;
+  result.reserve(dimension());
+  for (auto s : shells)
+    for (size_t i = 0; i < basis[s].size(); ++i)
+      result.push_back(basis.shell2bf()[s] + i);
+  return result;
+}
+
 Matrix RiIntegrals::metric(int workers) const {
   validate_threads(workers);
+  if (full_metric.size()) {
+    const auto selected = rows();
+    return full_metric(selected, selected);
+  }
   Matrix v = Matrix::Zero(offsets.back(), offsets.back());
   // The auxiliary angular momentum can grow Libint's shared Boys table.
   // Initialize it on the caller, then copy a private engine for each worker.
@@ -141,6 +154,31 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     throw std::invalid_argument("Invalid RI coefficient matrices");
   validate_threads(workers);
   Matrix b(offsets.back(), checked_product(occ.cols(), virt.cols()));
+  if (packed_ao.size()) {
+    const auto selected = rows();
+    // CCSD requests a half transform to reuse its AO leg across pair spaces.
+    const bool keep_ao = virt.cols() == virt.rows() && virt.isIdentity(0);
+    // Restore one symmetric AO slice per worker. The same packed rows serve
+    // all fitting domains, including noncontiguous auxiliary shell lists.
+    parallel_ranges(selected.size(), workers, [&](auto begin, auto end, int) {
+      const Index n = occ.rows();
+      Matrix slice(n, n), half(occ.cols(), n);
+      for (auto q = begin; q < end; ++q) {
+        const double* data = packed_ao.row(selected[q]).data();
+        for (Index i = 0; i < n; ++i) {
+          slice.row(i).head(i + 1) = Eigen::Map<const Eigen::RowVectorXd>(data, i + 1);
+          slice.col(i).head(i) = slice.row(i).head(i).transpose();
+          data += i + 1;
+        }
+        half.noalias() = occ.transpose() * slice;
+        Eigen::Map<Matrix> out(b.row(q).data(), occ.cols(), virt.cols());
+        if (keep_ao) out = half;
+        else out.noalias() = half * virt;
+      }
+    });
+    if (!b.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
+    return b;
+  }
   const auto& bf = ao.shell2bf();
   visit_shells(ao, basis, shells, workers, [&](auto s, const auto& p, auto visit) {
     Matrix half = Matrix::Zero(p.size() * occ.cols(), ao.nbf());

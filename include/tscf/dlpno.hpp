@@ -180,6 +180,8 @@ struct DlpnoCcsdTOptions {
   int min_tnos = 9, max_weak_pairs = 3;
   double t_cut_do_pre = 0, t_cut_do = 0, t_cut_mkn_pre = 0, t_cut_mkn = 0;
   double t_cut_triples_weak = 0;
+  // Probe a deterministic subset before committing to a full preliminary pass.
+  bool auto_triples_pre = false;
   double t_cut_tno_strong_scale = 10, t_cut_tno_weak_scale = 100;
   double f_cut_t = 0, t_cut_iter = 0;
   int max_iterations = 100;

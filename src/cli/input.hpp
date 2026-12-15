@@ -16,6 +16,7 @@ struct Job {
   Method method;
   Molecule molecule;
   BasisOptions basis;
+  bool debug = false;
   int threads;
   std::size_t memory_limit;
   RhfOptions rhf;

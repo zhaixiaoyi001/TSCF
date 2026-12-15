@@ -43,7 +43,9 @@ def benchmark(executable):
     with tempfile.TemporaryDirectory() as directory:
         for method in ("MP2", "RI-MP2", "DLPNO-MP2", "RI-DLPNO-MP2"):
             auxiliary = " cc-pVDZ/C" if method.startswith("RI-") else ""
-            Path(directory, "job.inp").write_text(f"! {method} cc-pVDZ{auxiliary}\n{geometry}")
+            # Conventional RI-MP2 reports fitting time only in the metric diagnostic.
+            debug = " debug" if method == "RI-MP2" else ""
+            Path(directory, "job.inp").write_text(f"! {method} cc-pVDZ{auxiliary}{debug}\n{geometry}")
             sample(executable, directory, method)
             samples = [sample(executable, directory, method) for _ in range(7)]
             print(method, *(round(median(column), 12) for column in zip(*samples)))

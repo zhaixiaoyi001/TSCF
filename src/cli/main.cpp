@@ -28,7 +28,7 @@ namespace {
 int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
             const tscf::cli::Report& errors) {
   report.resources(job.threads, job.memory_limit);
-  const auto progress = report.progress_callback();
+  const auto progress = report.progress_callback(job.debug);
   // Adds the AO count once the basis size is known.
   const tscf::ProgressCallback ao_progress = [&](const tscf::ProgressEvent& event) {
     if (const auto* started = std::get_if<tscf::ShellPairsStarted>(&event))

@@ -14,7 +14,8 @@ job(t "${t}" 0 "TriplesMaxIter = 100" "TCutTNOStrongScale = 10" "TCutTNOWeakScal
     "FCutT = 0[.]001" "TCutIter = 1e-05" "TriplesEnergyTol = 1e-09" "TriplesResidualTol = 1e-07"
     "Iteration-space [(]T0[)]" "max RMS" "[(]T[)] correction = -0[.]0030315"
     "Triples bytes read / written" "Total energy = -76[.]24100")
-job(ri "${ri}" 0 "RI-DLPNO-CCSD[(]T[)]" "[(]T[)] correction = -0[.]0030437")
+job(ri "${ri}" 0 "RI-DLPNO-CCSD[(]T[)]" "AO three-center" "LMO/PAO RI cache bytes"
+    "Refined [(]T0[)] starting" "integral transform .* worker-s, contraction" "[(]T[)] correction = -0[.]0030437")
 string(REPLACE "0 1" "%ccsd\nfull\n%end\n%DLPNO\nTCutTNO 2e-9\nTCutDOTriples 0\nLoosePNO\nTriplesMaxWeakPairs 3\nTriplesMaxIter 120\nTCutIter 0\n%end\n0 1" full "${t}")
 job(full "${full}" 0 "TCutTNO = 2e-09" "Frozen occupied orbitals = 0" "TriplesMaxIter = 120"
     "TriplesMaxWeakPairs = 3" "TCutDOTriples = 0" "TCutIter = 0")
@@ -33,6 +34,11 @@ function(check_preset level pre coarse counts)
         "TCutPairsMP2 = ${coarse}" "Iterative TNO cutoffs [(]strong / weak[)] = 1e-08 / 1e-07"
         "Triples candidates / excluded / screened / strong / weak = ${counts} /")
 endfunction()
+# Exercise both deterministic sample decisions on the same occupied graph.
+string(REPLACE "LEVEL" "AutoTriplesPre true\nTCutTriplesWeak 1e-30" probe "${dimer}")
+job(probe "${probe}" 0 "AutoTriplesPre hits 0 / 8, refine all" "for 32 triples")
+string(REPLACE "1e-30" "1" screen "${probe}")
+job(screen "${screen}" 0 "AutoTriplesPre hits 8 / 8, continue screening" "84 / 52 / 32 /")
 check_preset(LoosePNO 1e-06 1e-06 "84 / 80")
 check_preset(NormalPNO 1e-06 1e-06 "84 / 52")
 check_preset(TightPNO 1e-07 1e-06 "84 / 36")

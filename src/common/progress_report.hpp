@@ -13,7 +13,8 @@ inline constexpr double bytes_per_gb = 1024.0 * 1024 * 1024;
 
 // Binds the progress formatter to a stream that must outlive the callback.
 // Returns an empty callback for a null stream.
-ProgressCallback stream_progress(std::ostream* output);
+// Stream API callers retain detailed output. The CLI passes its debug flag.
+ProgressCallback stream_progress(std::ostream* output, bool debug = true);
 
 // Writes a timing in seconds and restores the stream's numeric formatting.
 void write_timing(std::ostream& output, std::string_view label, double seconds);

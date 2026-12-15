@@ -3,6 +3,7 @@
 #include "triples.hpp"
 
 #include <cmath>
+#include <omp.h>
 
 namespace tscf::detail {
 namespace {
@@ -10,28 +11,54 @@ namespace {
 // Rows enumerate (i,a) for the three positions and one virtual tile.
 // Each row stores (ia|xy), x in [i,j,k,TNOs], y in [neighbors,TNOs].
 Matrix transform(const Matrix& occ, const Matrix& part, const Matrix& x, const Matrix& y,
-                 const AoPairSource* source, const CorrelationIntegrals& fit, Index tile) {
+                 const AoPairSource& source) {
   const Index m = x.cols(), n = y.cols();
   Matrix g(3 * part.cols(), m * n);
-  if (source) {
-    const Matrix half = source->half_transform(occ, part, 1);
-    Matrix ao(x.rows(), x.rows());
-    for (Index u = 0; u < half.cols(); ++u) {
-      for (Index z = 0; z < half.rows(); ++z) {
-        const auto [mu, nu] = source->ao_pairs()[z];
-        ao(mu, nu) = half(z, u);
-      }
-      Eigen::Map<Matrix>(g.row(u).data(), m, n) = transform_ao_pair(ao, x, y);
+  const Matrix half = source.half_transform(occ, part, 1);
+  Matrix ao(x.rows(), x.rows());
+  for (Index u = 0; u < half.cols(); ++u) {
+    for (Index z = 0; z < half.rows(); ++z) {
+      const auto [mu, nu] = source.ao_pairs()[z];
+      ao(mu, nu) = half(z, u);
     }
-  } else {
-    const Matrix left = fit.factors(occ, part, 1);
-    for (Index first = 0; first < m; first += tile) {
-      const auto width = std::min(m - first, tile);
-      g.middleCols(first * n, width * n).noalias() =
-          left.transpose() * fit.factors(x.middleCols(first, width), y, 1);
-    }
+    Eigen::Map<Matrix>(g.row(u).data(), m, n) = transform_ao_pair(ao, x, y);
   }
   return g;
+}
+
+// Extracts only the selected LMO/PAO blocks for a triple. Apply W^T W
+// to the narrow (ia) leg so the large (xy) block needs no whitening.
+Matrix project_ri(const Triple& p, const std::vector<OrbitalBlock>& cache, const Matrix& w) {
+  const Index r = p.energies.size(), n = p.neighbors.size(), aux = w.cols();
+  Matrix left(aux, 3 * r), right(aux, (3 + r) * (n + r));
+  const auto& t = p.rotation;
+  Matrix vv(t.rows(), t.rows()), half(t.rows(), r);
+  Indices cols(t.rows());
+  Index q = 0;
+  // select() concatenates shells in fitting-atom order. Preserve that order
+  // exactly when gathering the right-hand side of the metric solve.
+  for (auto atom : p.fit) {
+    const auto& data = cache[atom];
+    for (size_t i = 0; i < cols.size(); ++i) {
+      cols[i] = data.pao_column[p.paos[i]];
+      if (cols[i] < 0) throw std::logic_error("Missing triples PAO cache column");
+    }
+    for (Index j = 0; j < data.rows.rows(); ++j, ++q) {
+      Eigen::Map<const Matrix> raw(data.rows.row(j).data(), data.width, data.width);
+      Eigen::Map<Matrix> block(right.row(q).data(), 3 + r, n + r);
+      block.topLeftCorner(3, n) = raw(p.key, p.neighbors);
+      block.topRightCorner(3, r).noalias() = raw(p.key, cols) * t;
+      Eigen::Map<Matrix>(left.row(q).data(), 3, r) = block.topRightCorner(3, r);
+      block.bottomLeftCorner(r, n).noalias() = t.transpose() * raw(cols, p.neighbors);
+      vv = raw(cols, cols);
+      half.noalias() = vv * t;
+      block.bottomRightCorner(r, r).noalias() = t.transpose() * half;
+    }
+  }
+  if (q != aux) throw std::logic_error("Inconsistent triples fitting domain");
+  const Matrix whitened = w * left;
+  left.noalias() = w.transpose() * whitened;
+  return left.transpose() * right;
 }
 
 // Returns projected final doubles in the requested occupied orientation.
@@ -83,19 +110,28 @@ double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
 
 void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
-                  const CorrelationIntegrals& fit, Index tile, TripleStore& store,
+                  const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
+                  TriplesProfile& profile, Index tile, TripleStore& store,
                   std::vector<TripleBlock>& blocks, TripleState* state) {
   const Index r = p.energies.size(), n = p.neighbors.size(), a = occupied.rows();
-  Matrix x(a, 3 + r), y(a, n + r);
-  for (int u = 0; u < 3; ++u) x.col(u) = occupied.col(p.key[u]);
-  for (Index u = 0; u < n; ++u) y.col(u) = occupied.col(p.neighbors[u]);
-  x.rightCols(r).noalias() = virtuals * p.coefficients;
-  y.rightCols(r) = x.rightCols(r);
-  for (Index first = 0; first < r; first += tile) {
-    const auto width = std::min(tile, r - first);
-    store.put(blocks[first / tile],
-              transform(x.leftCols(3), y.middleCols(n + first, width), x, y, source, fit, tile));
+  const double start = omp_get_wtime();
+  if (!source) {
+    if (tile < r) throw std::logic_error("RI triples require a complete integral block");
+    store.put(blocks.front(), project_ri(p, cache, whitening));
+  } else {
+    Matrix x(a, 3 + r), y(a, n + r);
+    for (int u = 0; u < 3; ++u) x.col(u) = occupied.col(p.key[u]);
+    for (Index u = 0; u < n; ++u) y.col(u) = occupied.col(p.neighbors[u]);
+    x.rightCols(r).noalias() = virtuals * p.coefficients;
+    y.rightCols(r) = x.rightCols(r);
+    for (Index first = 0; first < r; first += tile) {
+      const auto width = std::min(tile, r - first);
+      store.put(blocks[first / tile],
+                transform(x.leftCols(3), y.middleCols(n + first, width), x, y, *source));
+    }
   }
+  const double transformed = omp_get_wtime();
+  profile.transform_worker_seconds += transformed - start;
 
   Matrix w = Matrix::Zero(r, r * r), v = w;
   for (int k = 0; k < 3; ++k) {
@@ -112,7 +148,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
       Matrix buffer;
       for (Index first = 0; first < r; first += tile) {
         const auto width = std::min(tile, r - first);
-        const auto& g = store.get(blocks[first / tile], buffer, 3 * width, x.cols() * y.cols());
+        const auto& g = store.get(blocks[first / tile], buffer, 3 * width, (3 + r) * (n + r));
         add_terms(p, g, first, 3 - j - k, j, k, tjk, tmk, tk, w, v);
       }
     }
@@ -130,6 +166,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
     store.put(state->v, std::move(v));
     store.put(state->amplitudes[0], std::move(t));
   }
+  profile.contraction_worker_seconds += omp_get_wtime() - transformed;
 }
 
 }  // namespace tscf::detail

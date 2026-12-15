@@ -6,15 +6,35 @@
 #include "domains.hpp"
 #include "tscf/correlation_integrals.hpp"
 
+#include "runtime/execution.hpp"
+
 #include <array>
+#include <atomic>
 
 namespace tscf::detail {
+
+// Claim individual triples dynamically. The callback owns its indexed output
+// and may accumulate diagnostics in the slot for its worker. Reductions stay
+// in occupied order on the caller, independent of the actual schedule.
+template<class Work>
+void parallel_triples(size_t count, int workers, Work&& work) {
+  std::atomic<size_t> next{0};
+  parallel_do(std::min<size_t>(count, workers), [&](int id, int) {
+    for (;;) {
+      const auto index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= count) break;
+      work(index, id);
+    }
+  });
+}
 
 using TripleKey = std::array<Index, 3>;
 
 struct Triple {
   TripleKey key;
   Indices neighbors, fit;
+  Indices paos;  // Global PAO indices in the order used by the rotation.
+  Matrix rotation;  // Domain PAOs to TNOs for cached RI projections.
   Matrix coefficients;  // TNOs in retained RHF virtual coordinates.
   Vector energies;
   double occupied_sum = 0, energy = 0;
@@ -76,7 +96,8 @@ double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v);
 // state is supplied, saves both numerators and the starting amplitudes.
 void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
-                  const CorrelationIntegrals& fit, Index tile, TripleStore& store,
+                  const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
+                  TriplesProfile& profile, Index tile, TripleStore& store,
                   std::vector<TripleBlock>& blocks, TripleState* state);
 
 // Marks the leading absolute contributions through 90% as strong. Input

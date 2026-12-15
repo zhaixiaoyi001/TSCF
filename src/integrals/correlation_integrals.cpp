@@ -17,6 +17,37 @@ CorrelationIntegrals::CorrelationIntegrals(const AoIntegrals& ao,
 
 CorrelationIntegrals::~CorrelationIntegrals() = default;
 
+void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& timing) {
+  if (!fit_) return;
+  const auto q = select(), pairs = detail::triangular_size(ao_.overlap().rows());
+  const auto bytes = detail::checked_sum(detail::matrix_bytes(q, q), detail::matrix_bytes(q, pairs));
+  const auto required = detail::checked_sum(bytes, fit_->shell_bytes());
+  if (required > available)
+    throw std::runtime_error("DLPNO RI cache requires " + std::to_string(required) +
+                             " bytes, available " + std::to_string(available));
+  const double start = omp_get_wtime();
+  fit_->full_metric = metric(workers);
+  const double built = omp_get_wtime();
+  fit_->packed_ao = fit_->packed(0, pairs, workers);
+  timing.cache_metric_seconds = built - start;
+  timing.cache_three_center_seconds = omp_get_wtime() - built;
+  timing.cache_bytes = bytes;
+}
+
+void CorrelationIntegrals::release_ao() {
+  if (fit_) fit_->packed_ao.resize(0, 0);
+}
+
+std::size_t CorrelationIntegrals::cache_bytes() const {
+  return fit_ ? detail::array_bytes<double>(detail::checked_sum(
+                    fit_->packed_ao.size(), fit_->full_metric.size())) : 0;
+}
+
+Matrix CorrelationIntegrals::take_factor() {
+  if (!fit_ || !fit_->inverse_root().size()) throw std::logic_error("Missing RI factor");
+  return fit_->take_factor();
+}
+
 std::size_t CorrelationIntegrals::select(const std::vector<Index>& atoms) {
   if (fit_) return fit_->select(atoms);
   if (!atoms.empty()) throw std::invalid_argument("Fitting atoms require RI");

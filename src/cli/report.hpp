@@ -16,8 +16,8 @@ class Report {
   // Borrows `output` for the lifetime of this report.
   explicit Report(std::ostream& output) : output_(output) {}
 
-  // Returns a progress formatter that can be used while `output` is alive.
-  ProgressCallback progress_callback() const;
+  // Borrows the output stream. Enable debug for per-domain diagnostics.
+  ProgressCallback progress_callback(bool debug) const;
 
   // Writes the command syntax and supported input directives.
   void usage(std::string_view program) const;

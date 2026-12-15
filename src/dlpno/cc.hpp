@@ -3,6 +3,7 @@
 #pragma once
 
 #include "pairs.hpp"
+#include "tscf/correlation_integrals.hpp"
 #include "common/scratch.hpp"
 #include "integrals/ao2mo.hpp"
 
@@ -47,7 +48,7 @@ class LocalStore {
   // Include any orbital data held for a later triples calculation in the peak.
   LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& options,
              PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
-             size_t retained_bytes = 0);
+             size_t retained_bytes = 0, CorrelationIntegrals* shared = nullptr);
   // Returns the retained factor rows or loads them into a worker's buffer.
   const Matrix& factors(const Pair& p, Matrix& buffer) const;
   // Borrows exact mixed-domain J,K terms for a strong target.

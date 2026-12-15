@@ -1,6 +1,7 @@
 // Orbital locality measures, atom-complete PAO domains and dipole screening.
 #pragma once
 #include "tscf/dlpno.hpp"
+#include "tscf/correlation_integrals.hpp"
 
 namespace tscf::detail {
 
@@ -17,10 +18,20 @@ struct Selection {
   std::vector<Indices> pao_occupied, atom_occupied;  // Reverse maps.
 };
 
+// For each auxiliary atom, keep active LMOs followed by only the PAOs
+// requested by triples using that atom. Negative entries mark unused PAOs.
+struct OrbitalBlock {
+  Indices pao_column;
+  Eigen::Index width = 0;
+  Matrix rows;
+};
+
 // Optional handoff from MP2 to triples. Only a triples job retains these
 // objects across CC iteration. The DOI flag can enable an otherwise idle grid.
 struct TriplesPreparation {
   bool need_doi = false;
+  std::unique_ptr<CorrelationIntegrals> fit;
+  std::vector<OrbitalBlock> orbital_cache;
   DlpnoOrbitals orbitals;
   Locality locality;
   // Returns the retained orbital, DOI and atom-map payload during CCSD.
@@ -30,7 +41,8 @@ struct TriplesPreparation {
 // Runs the MP2 driver and transfers the prepared domains on success.
 DlpnoMp2Result local_mp2(const AoIntegrals& ao, const RhfResult& ref,
                         const DlpnoMp2Options& options, const ProgressCallback& progress,
-                        TriplesPreparation* triples);
+                        TriplesPreparation* triples,
+                        std::unique_ptr<CorrelationIntegrals>* handoff = nullptr);
 
 // Runs the CC driver with an optional handoff for the subsequent triples stage.
 DlpnoCcsdResult local_ccsd(const AoIntegrals& ao, const RhfResult& ref,

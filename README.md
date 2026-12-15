@@ -95,6 +95,12 @@ H  -0.86681   0.60144  0.00000
    Give one element symbol and three coordinates in **ångströms** per atom.
    The closing `%xyz` ends the input.
 
+Add `debug` anywhere on the `!` line to print each atom’s auxiliary basis,
+each RI metric factorization, incremental Fock updates, SCF cache block sizes
+and detailed grid and workspace statistics. For example, use
+`! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C debug`. The default report
+keeps convergence tables, stage timings, memory estimates and warnings.
+
 ### Core correlation and orbital export
 
 Use `full` to correlate all explicitly treated electrons. Electrons replaced by
@@ -434,12 +440,22 @@ The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
 | `TriplesMaxWeakPairs` | 1 | Maximum weak edges among ij, ik, jk (0–3), counting repetitions |
 | `TCutDOTriplesPre`, `TCutDOTriples` | 2e-2, 1e-2 | PAO differential overlap cutoffs |
 | `TCutMKNTriplesPre`, `TCutMKNTriples` | 1e-1, 1e-2 | RI-only fitting population cutoffs |
+| `AutoTriplesPre` | false | With nonzero `TCutTriplesWeak`, sample the preliminary pass to decide whether to finish screening. |
 | `TCutTriplesWeak` | 1e-8 Eh | Keep only the preliminary contribution below this magnitude. Zero skips the preliminary pass. |
 | `TCutTNOStrongScale`, `TCutTNOWeakScale` | 10, 100 | Positive multipliers on `TCutTNO` for iterative strong and weak spaces |
 | `FCutT` | 1e-3 Eh | Minimum absolute off-diagonal occupied Fock coupling |
 | `TCutIter` | 1e-5 | Pause individual updates below this residual RMS and recheck before convergence |
 | `TriplesMaxIter` | 100 | Maximum residual evaluations |
 | `TriplesEnergyTol`, `TriplesResidualTol` | 1e-9 Eh, 1e-7 | Absolute energy change and maximum triple residual RMS |
+
+For N > 16 eligible triples, `AutoTriplesPre true` samples
+k = min(32, floor(N / 4)) positions in lexicographic order.
+The zero-based sample indices are floor(i × N / k) for i from 0 to k − 1. If fewer than 25% of the
+sample fall below `TCutTriplesWeak`, all N triples enter the refined pass.
+Otherwise screening continues on the unsampled triples and retains the
+sample results. This deterministic heuristic can change the energy relative
+to fixed screening. Disable it for direct comparisons with the default
+presets. A zero energy threshold skips even the sample.
 
 Only `(T)` accepts the last five rows. Strong triples are the leading
 contributors through the first cumulative absolute contribution exceeding
@@ -488,7 +504,12 @@ The chosen quadrature and AO tolerance stay fixed.
 libraries and thread stacks and cannot exceed an inherited system limit.
 If a job runs out of memory, try fewer threads or a larger `%mem`.
 
-TSCF reports stage timings, estimated memory use and scratch I/O. When
+TSCF reports stage timings, estimated memory use and scratch I/O.
+Local triples report the number of triples and fitting groups before each
+dispatch. TNO construction and metric times are wall seconds. Integral
+transforms and contractions sum elapsed seconds across workers, including
+their block I/O. Do not add worker seconds to wall times. The initial
+LMO/PAO projection is shared across passes and timed separately. When
 fitted SCF or coupled cluster data exceed the available memory, the solver
 can use private scratch files under `tmp/` **beside the input file**.
 Ensure that location is writable and has enough free space. TSCF removes
@@ -497,14 +518,15 @@ the job's scratch directory on normal exit and on handled calculation errors.
 <details>
 <summary>Integral algorithms and memory requirements by method</summary>
 
-- **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number.
+- **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number in `debug` mode.
 - **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
 - **RI-JK** caches whitened factors Bₚ. The first exchange build sums Bₚ D Bₚᵀ for the fractional SAD density. Subsequent builds sum (Bₚ Cocc)(Bₚ Cocc)ᵀ over the full occupied space.
 - **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes and worker counts. It releases the cache before measuring the correlation budget.
 - **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
-- **Local triples** plan each pass separately. Smaller tiles and worker teams precede disk storage of integral blocks, numerators and both amplitude generations. Orbital data and one worker’s contraction buffers must fit in memory.
-- **DLPNO-CCSD** reduces transformation tiles and worker count before moving local factors to disk. Amplitudes, DIIS history, overlaps, mixed-domain Coulomb and exchange blocks, and at least one local factor block must fit in memory.
+- **RI-DLPNO** stores a full auxiliary Coulomb metric and packed AO three-center integrals in memory across local MP2 and CCSD. For N AO functions and Q auxiliary functions these arrays require 8 × Q × [Q + N(N + 1)/2] bytes. Triples project the AO cache once onto active LMOs and the union of PAOs needed at each fitting atom across both selections. Each atom with q auxiliary functions and frame width M adds 8 × q × M² bytes plus its index map during projection. The AO rows are then released. All passes gather their own domains from the shared arrays and factor the local metric. Insufficient RI cache or local CC workspace raises an error. Only explicitly requested scratch storage is used for RI local CC blocks.
+- **Four-center local triples** plan each pass separately. Smaller tiles and worker teams precede disk storage of integral blocks, numerators and both amplitude generations. Orbital data and one worker’s contraction buffers must fit in memory.
+- **Four-center DLPNO-CCSD** reduces transformation tiles and worker count before moving local factors to disk. Amplitudes, DIIS history, overlaps, mixed-domain Coulomb and exchange blocks, and at least one local factor block must fit in memory.
 
 </details>
 

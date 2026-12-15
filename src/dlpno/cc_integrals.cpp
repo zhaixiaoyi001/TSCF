@@ -90,6 +90,7 @@ bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& gra
         ovov_workspace_bytes(ao, t.tile, max_m, max_m, t.workers);
     t.workspace_bytes = checked_sum(base, std::max(iteration, checked_sum(transform, disk ? largest : 0)));
     if (t.workspace_bytes <= o.mp2.memory_bytes) return true;
+    if (biggest) return false;
     if (t.tile > 1) t.tile = (t.tile + 1) / 2;
     else if (t.workers > 1) --t.workers;
     else return false;
@@ -144,11 +145,17 @@ Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
 
 LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& o,
                        PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
-                       size_t retained_bytes)
+                       size_t retained_bytes, CorrelationIntegrals* shared)
     : blocks_(graph.pairs.size()), coefficients_(graph.pairs.size()) {
-  CorrelationIntegrals fit(ao, o.mp2.integrals);
+  std::unique_ptr<CorrelationIntegrals> owned;
+  if (!shared) owned = std::make_unique<CorrelationIntegrals>(ao, o.mp2.integrals);
+  auto& fit = shared ? *shared : *owned;
+  retained_bytes = checked_sum(retained_bytes, fit.cache_bytes());
   auto& t = result.timing;
   if (o.force_disk || !plan(ao, o, graph, fit, false, t, retained_bytes)) {
+    if (o.mp2.integrals.ri && !o.force_disk)
+      throw std::runtime_error("RI-DLPNO-CCSD requires " + std::to_string(t.workspace_bytes) +
+                               " bytes, available " + std::to_string(o.mp2.memory_bytes));
     if (!plan(ao, o, graph, fit, true, t, retained_bytes))
       throw std::runtime_error("DLPNO-CCSD requires at least " + std::to_string(t.workspace_bytes) +
                                " workspace bytes");

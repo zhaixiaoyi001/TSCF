@@ -1,4 +1,5 @@
 # Runs a generated job and requires the given status and combined-output patterns.
+# Exposes stdout as job_output for checks that a diagnostic was omitted.
 function(job name input expected)
     set(dir "${CMAKE_CURRENT_BINARY_DIR}/${suite}/${name}")
     file(MAKE_DIRECTORY "${dir}")
@@ -16,4 +17,5 @@ function(job name input expected)
     if(status EQUAL 0 AND NOT EXISTS "${dir}/hf.molden")
         message(FATAL_ERROR "${name} missing HF orbitals")
     endif()
+    set(job_output "${output}" PARENT_SCOPE)
 endfunction()

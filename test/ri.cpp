@@ -125,6 +125,19 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const Matrix direct = b.leftCols(19).transpose() * sub.ldlt().solve(b.rightCols(19));
   check(blocks.front().isApprox(direct, 1e-10), "local direct solve");
 
+  // Cached AO slices must preserve the shell order of a disjoint domain.
+  DlpnoTiming cache;
+  rejects([&] { ri.cache_ao(2, 1, cache); });
+  ri.cache_ao(2, 10000000, cache);
+  check(ri.cache_bytes() == cache.cache_bytes && ri.select({0, 2}) == 70 &&
+        ri.metric(2).isApprox(sub) && ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
+        "packed AO and metric cache");
+  ri.factor(2);
+  const auto domain = ri.take_factor();
+  check(domain.cols() == 70 && (domain * sub * domain.transpose()).isIdentity(1e-9), "detached domain whitening");
+  ri.release_ao();
+  check(ri.cache_bytes() == 84 * 84 * sizeof(double), "retain only the full metric");
+
   CorrelationIntegrals exact(ao, {});
   const auto conventional = transform_ovov(ao, occ, virt);
   const Eigen::Map<const Matrix> k(conventional.data(), 76, 76);

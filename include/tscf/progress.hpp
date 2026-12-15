@@ -170,6 +170,8 @@ struct DlpnoIteration {
 // Wall times and estimated workspace peaks. Projection is a subset of
 // iteration time, measured as the sum of per-sweep maximum worker times.
 struct DlpnoTiming {
+  double cache_metric_seconds = 0, cache_three_center_seconds = 0;
+  std::size_t cache_bytes = 0;
   double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
   double iteration_seconds = 0, grid_seconds = 0, fitting_seconds = 0;
   std::size_t grid_bytes = 0;
@@ -209,8 +211,26 @@ struct DlpnoTriplesIteration {
   double energy, energy_change, residual, elapsed_seconds;
 };
 
+// Caller wall times and summed worker times for one triples pass.
+struct TriplesProfile {
+  double tno_seconds = 0, metric_seconds = 0;
+  double transform_worker_seconds = 0, contraction_worker_seconds = 0;
+  std::size_t groups = 0;
+};
+
+// Emitted before dispatch so streamed metric counts have a denominator.
+struct TriplesDispatch {
+  enum class Stage { preliminary, refined, coupled };
+  Stage stage;
+  std::size_t triples, groups;
+};
+
 // Peak estimated workspace across passes and cumulative scratch traffic.
 struct DlpnoTriplesTiming {
+  TriplesProfile preliminary, refined, coupled;
+  double orbital_cache_seconds = 0;
+  std::size_t orbital_cache_bytes = 0, sampled = 0, sample_hits = 0;
+  bool stopped_early = false;
   double pre_seconds = 0, refined_seconds = 0, setup_seconds = 0, iteration_seconds = 0;
   double io_seconds = 0;
   std::size_t workspace_bytes = 0, volumes = 0, bytes_read = 0, bytes_written = 0;
@@ -228,7 +248,7 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
                                    DlpnoSpace, DlpnoIteration, DlpnoTiming,
                                    DlpnoCcsdIteration, DlpnoCcsdTiming,
-                                   DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
+                                   TriplesDispatch, DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
                                    CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;
 
 // Solvers deliver each event synchronously on the calling thread. The event

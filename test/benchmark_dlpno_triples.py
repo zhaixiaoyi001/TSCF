@@ -32,6 +32,8 @@ def run(binary, directory, atoms, ri, full):
     t0 = field("** Screened (T0) = ") + field("** Refined (T0) = ")
     times = sum(field(stage + " = ") for stage in
                 ("Preliminary (T0)", "Refined (T0)", "Local (T) setup", "Local (T) iterations"))
+    if ri:
+        times += field(", projection ")
     workspace = re.search(r"Triples workers .*?workspace bytes (\d+)", job.stdout)[1]
     io = re.search(r"Triples bytes read / written = (\d+) / (\d+)", job.stdout)
     return (t0, field("** (T) correction = "), field("DLPNO-CCSD(T) correlation energy = "),

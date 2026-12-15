@@ -334,18 +334,15 @@ void storage(const Molecule& water, const RhfResult& hf) {
   DlpnoCcsdTOptions o;
   o.ccsd.scratch_directory = root.path();
   o.ccsd.force_disk = true;
-  // In RI the CC store fits a smaller budget than the full TNO cubes.
-  // Exercise automatic spill end to end, including a partial transform tile.
+  // RI cache and triples workspaces must fail explicitly without spilling.
   DlpnoCcsdTOptions limited;
   limited.ccsd.scratch_directory = root.path();
   limited.ccsd.mp2.integrals = {true, {"cc-pvdz/C"}};
+  limited.ccsd.mp2.memory_bytes = 150000;
+  rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "RI cache requires");
   limited.ccsd.mp2.memory_bytes = 4200000;
-  const auto blocked = run_dlpno_ccsd_t(ao, hf, limited);
-  check(blocked.converged && blocked.timing.volumes && blocked.timing.tile < 19 &&
-            blocked.timing.workspace_bytes <= limited.ccsd.mp2.memory_bytes &&
-            fs::is_empty(root.path()),
-        "limited RI triples workspace");
-  near(*blocked.triples_energy, -0.00303674840706, 1e-8, "blocked RI transformation");
+  rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "available");
+  check(fs::is_empty(root.path()), "no automatic RI scratch");
 
   for (bool write : {true, false}) {
     rejects(

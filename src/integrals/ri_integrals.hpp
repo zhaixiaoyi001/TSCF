@@ -3,6 +3,7 @@
 
 #include "tscf/integrals.hpp"
 #include <libint2/basis.h>
+#include <utility>
 
 namespace tscf::detail {
 
@@ -34,6 +35,13 @@ class RiIntegrals {
   Matrix three_center(const Matrix& occ, const Matrix& virt, int workers) const;
   // Returns raw (P|ij) for [first, first+width) in i*(i+1)/2+j order, i >= j.
   Matrix packed(std::size_t first, std::size_t width, int workers) const;
+
+  // The local correlation driver owns cache construction and release.
+  Matrix full_metric, packed_ao;
+  // Lists global auxiliary rows for the selected shells in contraction order.
+  std::vector<Eigen::Index> rows() const;
+  // Removes the local factor without changing the selected shells.
+  Matrix take_factor() { return std::exchange(whitening, Matrix{}); }
 
  private:
   const AoIntegrals& ao_;

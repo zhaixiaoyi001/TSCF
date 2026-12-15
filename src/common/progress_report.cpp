@@ -27,6 +27,7 @@ std::string_view memory_stage_name(MemoryStage stage) {
 // Maps each typed progress event to the CLI format on a borrowed stream.
 struct FormatProgress {
   std::ostream& output;
+  bool debug;
 
   // Reports estimated peak and its components in the units used by %mem.
   void operator()(const MemoryEstimate& event) const {
@@ -83,10 +84,10 @@ struct FormatProgress {
         output << "SAD initial guess complete\n\n";
         break;
       case ScfStage::incremental_fock_started:
-        output << "== started incremental fock build\n";
+        if (debug) output << "== started incremental fock build\n";
         break;
       case ScfStage::incremental_fock_reset:
-        output << "== reset incremental fock build\n";
+        if (debug) output << "== reset incremental fock build\n";
         break;
     }
   }
@@ -200,8 +201,10 @@ struct FormatProgress {
   // Shows the actual cache layout selected under the SCF memory limit.
   void operator()(const ScfFitPlan& e) const {
     output << "SCF RI cache = " << (e.disk ? "disk" : "memory") << ", " << e.cache_bytes
-           << " bytes, workers = " << e.workers << ", " << e.pair_columns << " AO pairs/block, "
-           << e.factor_rows << " rows/block, setup " << e.setup_seconds << " s\n";
+           << " bytes, workers = " << e.workers;
+    if (debug)
+      output << ", " << e.pair_columns << " AO pairs/block, " << e.factor_rows << " rows/block";
+    output << ", setup " << e.setup_seconds << " s\n";
   }
 
   // Reports cumulative wall times and physical scratch transfers.
@@ -217,12 +220,14 @@ struct FormatProgress {
 
   // Shows the resolved basis for each individual atom.
   void operator()(const AuxiliaryAssignment& e) const {
+    if (!debug) return;
     output << "Auxiliary atom " << e.atom << " " << e.element << " " << e.name
            << " (" << e.functions << " functions)\n";
   }
 
   // Reports the retained spectrum of one fitting domain.
   void operator()(const FitMetric& e) const {
+    if (!debug) return;
     output << "RI metric dimension " << e.dimension << ", rank " << e.rank
            << ", dropped " << e.dimension - e.rank << ", condition " << e.condition
            << ", fitting " << e.seconds << " s\n";
@@ -251,15 +256,21 @@ struct FormatProgress {
 
   // Reports elapsed wall times in seconds.
   void operator()(const DlpnoTiming& e) const {
-    if (e.grid_points)
+    if (debug && e.grid_points)
       output << "Grid points " << e.grid_points << ", blocks " << e.grid_blocks
              << ", screened AO values " << 100 * e.grid_screened_fraction
              << "%, generation " << e.grid_generation_seconds << " s, partition / AO and DOI "
              << e.grid_partition_worker_seconds << " / " << e.grid_contraction_worker_seconds
              << " worker-s\n";
     output << "Grid " << e.grid_seconds << " s, fitting " << e.fitting_seconds
-           << " s, grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
-           << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';
+           << " s";
+    if (debug)
+      output << ", grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
+             << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes;
+    output << '\n';
+    if (e.cache_bytes)
+      output << "RI cache bytes " << e.cache_bytes << ", metric " << e.cache_metric_seconds
+             << " s, AO three-center " << e.cache_three_center_seconds << " s\n";
     output << "PNO-MP2 transform " << e.transform_seconds << " s, PNO construction "
            << e.pno_seconds << " s, iterations " << e.iteration_seconds << " s\n";
   }
@@ -281,6 +292,14 @@ struct FormatProgress {
     write_timing(output, "Local MP2 preparation", e.mp2_seconds);
     write_timing(output, "Local CC integral transformation", e.integral_seconds);
     write_timing(output, "Local CC iterations", e.iteration_seconds);
+  }
+
+  // Identifies each pass before its local metric reports.
+  void operator()(const TriplesDispatch& e) const {
+    using Stage = TriplesDispatch::Stage;
+    const char* name = e.stage == Stage::preliminary ? "Preliminary (T0)" :
+                       e.stage == Stage::refined ? "Refined (T0)" : "Local (T) setup";
+    output << name << " starting, " << e.triples << " triples, " << e.groups << " groups\n";
   }
 
   // Prints each actual domain population and its rank range.
@@ -310,6 +329,23 @@ struct FormatProgress {
            << ", workspace bytes " << e.workspace_bytes << ", scratch volumes " << e.volumes
            << "\nTriples bytes read / written = " << e.bytes_read << " / "
            << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
+    if (e.orbital_cache_bytes)
+      output << "LMO/PAO RI cache bytes " << e.orbital_cache_bytes << ", projection "
+             << e.orbital_cache_seconds << " s\n";
+    if (e.sampled)
+      output << "AutoTriplesPre hits " << e.sample_hits << " / " << e.sampled
+             << (e.stopped_early ? ", refine all" : ", continue screening") << '\n';
+    // Projection and contraction counters sum across workers, unlike stage times.
+    const auto profile = [&](const char* name, const TriplesProfile& p) {
+      if (p.groups)
+        output << name << " groups " << p.groups << ", TNO " << p.tno_seconds
+               << " s, metric " << p.metric_seconds << " s, integral transform "
+               << p.transform_worker_seconds << " worker-s, contraction "
+               << p.contraction_worker_seconds << " worker-s\n";
+    };
+    profile("Preliminary", e.preliminary);
+    profile("Refined", e.refined);
+    profile("Iterative", e.coupled);
     write_timing(output, "Preliminary (T0)", e.pre_seconds);
     write_timing(output, "Refined (T0)", e.refined_seconds);
     write_timing(output, "Local (T) setup", e.setup_seconds);
@@ -339,9 +375,11 @@ struct FormatProgress {
 
 }  // namespace
 
-ProgressCallback stream_progress(std::ostream* output) {
+ProgressCallback stream_progress(std::ostream* output, bool debug) {
   if (!output) return {};
-  return [output](const ProgressEvent& event) { std::visit(FormatProgress{*output}, event); };
+  return [formatter = FormatProgress{*output, debug}](const ProgressEvent& event) {
+    std::visit(formatter, event);
+  };
 }
 
 void write_timing(std::ostream& output, std::string_view label, double seconds) {

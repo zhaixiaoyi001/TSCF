@@ -34,8 +34,8 @@ int startup_threads(int argc, char* argv[]) {
       tscf::cli::Input input(argv[1]);
       tscf::cli::Method method;
       std::string basis, auxiliary;
-      tscf::cli::ScfHeader scf;
-      tscf::cli::read_method_and_basis(input, method, basis, auxiliary, scf);
+      tscf::cli::JobHeader header;
+      tscf::cli::read_method_and_basis(input, method, basis, auxiliary, header);
       return tscf::cli::read_threads(input);
     } catch (const std::exception&) {
       return 1;

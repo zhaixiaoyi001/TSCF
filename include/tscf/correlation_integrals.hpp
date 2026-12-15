@@ -17,6 +17,16 @@ class CorrelationIntegrals {
   // Releases all fitting data.
   ~CorrelationIntegrals();
 
+  // Builds the full Coulomb metric and packed AO three-center cache for a
+  // local RI job. Requires a full domain. Throws if the budget is insufficient.
+  void cache_ao(int workers, std::size_t available, DlpnoTiming& timing);
+  // Releases packed AO rows after projection, retaining the full metric.
+  void release_ao();
+  // Returns current dense cache storage, excluding the active local factor.
+  std::size_t cache_bytes() const;
+  // Transfers the local whitening matrix in selected shell order. Throws
+  // before factor(). A subsequent factors() call requires a new factor().
+  Matrix take_factor();
   // Selects distinct zero-based fitting atoms in increasing order, or all
   // atoms for an empty list. Returns the domain dimension (zero if non-RI).
   std::size_t select(const std::vector<Eigen::Index>& atoms = {});
