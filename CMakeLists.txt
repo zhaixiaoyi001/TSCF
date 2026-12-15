@@ -120,6 +120,7 @@ tscf_report_version("C++ compiler (${CMAKE_CXX_COMPILER_ID})" "${CMAKE_CXX_COMPI
 tscf_report_version("Eigen" "${Eigen3_VERSION}")
 tscf_report_version("Libint2 (${LIBINT2_CXX_TARGET})" "${tscf_libint2_version}")
 tscf_report_version("Libecpint" "${ecpint_VERSION}")
+tscf_report_version("IntegratorXX" "${IntegratorXX_VERSION}")
 tscf_report_version("OpenMP C++ standard" "${OpenMP_CXX_VERSION}")
 message(STATUS "  BLAS/LAPACK = ${tscf_backend_description}")
 if(TSCF_USE_LAPACK)
@@ -189,7 +190,7 @@ target_compile_definitions(tscf_objects PRIVATE
     TSCF_INSTALL_BASIS_DIR="${CMAKE_INSTALL_FULL_DATADIR}/tscf/basis")
 target_link_libraries(tscf_objects
     PUBLIC ${LIBINT2_CXX_TARGET} ${Eigen3_TARGET} OpenMP::OpenMP_CXX
-    PRIVATE ${ecpint_TARGET} Threads::Threads)
+    PRIVATE ${IntegratorXX_TARGET} ${ecpint_TARGET} Threads::Threads)
 if(TSCF_USE_MKL)
     add_custom_target(tscf_check_oneapi_environment
         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OneApiEnvironment.cmake"
@@ -230,7 +231,8 @@ endif()
 install(TARGETS TSCF RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY "${MP2_BASIS_DIR}/" DESTINATION "${tscf_basis_install_dir}"
     FILES_MATCHING PATTERN "*.g94" PATTERN "LICENSE" PATTERN "PYSCF-*")
-install(FILES LICENSE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(FILES LICENSE IntegratorXX-LICENSE.txt THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
+install(DIRECTORY deps/licenses DESTINATION "${CMAKE_INSTALL_DOCDIR}/deps")
 
 include(CTest)
 if(BUILD_TESTING)

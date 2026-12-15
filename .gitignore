@@ -1,2 +1,4 @@
 /build/
-/deps/
+/deps/*
+!/deps/archives/
+!/deps/licenses/

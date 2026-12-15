@@ -13,17 +13,16 @@ optional triples, effective core potentials (ECPs) and Molden orbital export.
 ## Quick start
 
 On Linux, install a C++17 compiler with OpenMP support and CMake 3.18 or newer.
-CMake can download and build missing [dependencies](#installation) during
+CMake can build missing [dependencies](#installation) during
 configuration. For this automatic build, use CMake 3.19 or newer and install
 a C compiler, Boost headers, GMP with C++ support and Python. The first
 Libint2 build can take considerable time and disk space.
 
-Run these commands from the repository root. The smaller f-shell build is sufficient
-for the [water example](test/h2o.inp).
+Run the standard build and the [water example](test/h2o.inp) from the repository root.
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build -DTSCF_LIBINT2_F_SHELLS=ON
-cmake --build build --parallel 1
+cmake -S . -B build
+cmake --build build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 ./build/TSCF test/h2o.inp
 ```
 
@@ -256,10 +255,10 @@ build. Limits 4, 5 and 6 enable g, h and i auxiliary shells. Higher values
 require corresponding Libint2 support.
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-ri \
+cmake -S . -B build-ri \
     -DTSCF_LIBINT2_F_SHELLS=ON -DTSCF_LIBINT2_RI_MAX_AM=6
-cmake --build build-ri --parallel 1
-ctest --test-dir build-ri --parallel 1 --output-on-failure
+cmake --build build-ri --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+ctest --test-dir build-ri --output-on-failure
 ```
 
 </details>
@@ -495,14 +494,18 @@ the job's scratch directory on normal exit and on handled calculation errors.
 ## Installation
 
 To install the standard build under `$HOME/.local`, use a fresh build directory.
-This profile checks Libint2 through g shells and second derivatives. The
-[quick start](#quick-start) checks through f shells and first derivatives.
-These checks exercise integral kernels only.
+The default profile checks Libint2 through g shells and second derivatives.
+For a smaller build, pass `-DTSCF_LIBINT2_F_SHELLS=ON` to check through f
+shells and first derivatives. These checks exercise integral kernels only.
+
+The build commands use all available processors by default. To set a custom
+job count for both dependency compilation and TSCF, export
+`CMAKE_BUILD_PARALLEL_LEVEL` before configuring.
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-standard \
+cmake -S . -B build-standard \
     -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build build-standard --parallel 1
+cmake --build build-standard --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 ctest --test-dir build-standard --output-on-failure
 cmake --install build-standard
 "$HOME/.local/bin/TSCF" test/h2o.inp
@@ -526,7 +529,12 @@ requires a Python interpreter with its standard library.
 | --- | --- | --- | --- |
 | Eigen | 5.0.1 | `Eigen_ROOT` | `Eigen_DIR` |
 | Libecpint ≥ 1.1 | 1.1.0 | `ecpint_ROOT` | `ecpint_DIR` |
+| IntegratorXX | [2620fbf3](https://github.com/wavefunction91/IntegratorXX/commit/2620fbf3ec6c1556e28f90113e82017c63e6eafb) | `IntegratorXX_ROOT` | `IntegratorXX_DIR` |
 | Libint2 with C++ API | 2.14.1 | `Libint2_ROOT` | `Libint2_DIR` |
+
+The IntegratorXX recipe builds the compiled C++17 runtime with upstream
+tests disabled. Configuration checks the factory and batching interfaces
+against `IntegratorXX::IntegratorXX`.
 
 CMake checks explicit paths (including `CMAKE_PREFIX_PATH`), then
 `deps/install/`, then system installations. An explicit `Eigen_DIR` must
@@ -542,8 +550,13 @@ The [dependency recipes](cmake/Dependencies.cmake) check Libint2 support
 for overlap, kinetic, nuclear attraction and two-, three- and four-center
 Coulomb integrals. If no suitable installation is available, CMake builds
 the dependency during configuration. Compatible builds share installations
-and verified source archives in `deps/`. A populated cache supports offline
-builds. Downloading and building the release archives requires no Git checkout.
+in `deps/install/`. The four source archives in [deps/archives/](deps/archives/)
+allow a first build offline once the system prerequisites above are installed.
+CMake reuses extracted sources in `deps/src/` and verifies each archive against
+the recipe's SHA-256 before extraction. A corrupt bundled archive stops
+configuration. If an archive is absent, CMake checks the download cache in
+`deps/src/` before fetching it from upstream. To clear the build cache, remove
+only `deps/src/`, `deps/build/` and `deps/install/`.
 
 </details>
 
@@ -571,8 +584,8 @@ script sets `MKLROOT` and updates `PATH` and `LD_LIBRARY_PATH`.
 
 ```bash
 source "$HOME/intel/oneapi/setvars.sh"
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
-cmake --build build-mkl --parallel 1
+cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
+cmake --build build-mkl --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 ./build-mkl/TSCF test/h2o.inp
 ```
 
@@ -582,9 +595,9 @@ Load AOCC and configure a fresh build with the multithreaded AOCL prefix.
 
 ```bash
 source /path/to/setenv_AOCC.sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build-aocl \
+cmake -S . -B build-aocl \
     -DTSCF_USE_AOCL=ON -DAOCL_ROOT=/path/to/aocl/aocc/MT
-cmake --build build-aocl --parallel 1
+cmake --build build-aocl --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
 ```
 
 CMake also reads `AOCL_ROOT` from the environment. Load the AOCL environment
@@ -764,6 +777,8 @@ TSCF is distributed under the [GNU General Public License, version 3](LICENSE)
 (`GPL-3.0-only`), without warranty. Separate terms apply to the
 [orbital basis library](basis/LICENSE), [Basis Set Exchange data](basis/aux/LICENSE)
 and [PySCF data](basis/aux/PYSCF-LICENSE). See also the [PySCF notice](basis/aux/PYSCF-NOTICE).
+
+See [third-party notices](THIRD_PARTY_NOTICES.md) for the bundled source archives and their licenses.
 
 Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed
 it into TSCF in November 2026. The original example is copyright © 2004–2026

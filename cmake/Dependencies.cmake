@@ -102,3 +102,11 @@ tscf_resolve_dependency(Libint2
     BUILD_CMAKE_VERSION 3.19
     OPTIONS ${tscf_libint2_options})
 set(LIBINT2_CXX_TARGET "${Libint2_TARGET}")
+
+tscf_resolve_dependency(IntegratorXX
+    TARGETS IntegratorXX::IntegratorXX
+    CHECK_SOURCE "${tscf_probe_source}/integratorxx.cpp"
+    SOURCE_URL https://codeload.github.com/wavefunction91/IntegratorXX/tar.gz/2620fbf3ec6c1556e28f90113e82017c63e6eafb
+    SHA256 7b45dd632837b9c7f0e585168b007200c0dcd18055d118b12bc0056e85a67b9c
+    SOURCE_SUBDIR IntegratorXX-2620fbf3ec6c1556e28f90113e82017c63e6eafb
+    OPTIONS -DINTEGRATORXX_HEADER_ONLY=OFF -DINTEGRATORXX_ENABLE_TESTS=OFF)
