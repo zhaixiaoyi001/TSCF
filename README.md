@@ -348,7 +348,7 @@ For standalone MP2, place individual overrides after the preset.
 | VeryTightPNO | 5e-3 | 1e-10 | 1e-8 | 1e-6 | 1e-4 |
 
 - `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`.
-- `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid true` increases the grid from 60 × 18 × 36 to 80 × 28 × 56 points per atom.
+- `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
 - `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
@@ -463,6 +463,23 @@ The result retains the CCSD solution and diagnostics.
 `triples_energy` and `corrected_energy` are present only on convergence.
 
 </details>
+
+#### Differential overlap grids
+
+The default grid uses Treutler–Ahlrichs radial scaling, Lebedev–Laikov
+directions, Robust pruning and Becke partitioning with the Treutler radius
+correction. IntegratorXX groups nearby points into blocks of at most 512.
+TSCF omits a shell from a block when every AO in it is guaranteed to be smaller than 1e-10
+in absolute value. The log reports point and block counts, the fraction
+of AO values skipped, wall time, accumulated worker time and estimated bytes.
+
+The [C++ grid interface](include/tscf/grid.hpp) also supports Mura–Knowles
+radial grids, Treutler pruning, unpruned grids, equal-radius Becke and
+Stratmann partitioning. Set `DlpnoMp2Options::grid` to override the preset.
+Each traversal shares spatial batches among atoms of the same element.
+Under a tight `%mem` limit, the planner reduces template storage, falls back
+to streamed radial and angular products, then reduces workers and tile size.
+The chosen quadrature and AO tolerance stay fixed.
 
 ## Memory and scratch files
 
@@ -641,6 +658,7 @@ before interpreting an energy difference.
 - [CLI regressions](test/ccsd_cli.cmake) check RHF, MP2, CCSD and CCSD(T) energies, ECPs, input diagnostics and Molden files.
 - [Fitted SCF tests](test/scf_ri.cpp) check H₂ and water reference energies to 1e-9 Eh, subject to the compiled auxiliary limit. They also exercise scratch storage and post-HF calculations.
 - [RI-MP2 tests](test/ri.cpp) compare frozen-core and full correlation energies with PySCF to 1e-9 Eh for cc-pVDZ, aug-cc-pVDZ and def2-SVP. They also cover mixed fitting bases and local metric solves.
+- [Grid tests](test/grid.cpp) check Gaussian moments, partition normalization, rotation, AO screening, low-memory traversal and DOI convergence. See the [grid benchmark](GRID-BENCHMARK.md) for system-by-system comparisons.
 - [Local orbital tests](test/dlpno.cpp) and [DLPNO-CCSD tests](test/dlpno_ccsd.cpp) check the domain construction and full-domain limits.
 - [Local triples tests](test/dlpno_triples.cpp) compare four-center and fitted corrections to PySCF within 1e-8 Eh for canonical, Boys and rotated occupied orbitals. They exercise repeated indices, cross-domain projections, screening and scratch I/O.
 
@@ -779,6 +797,9 @@ TSCF is distributed under the [GNU General Public License, version 3](LICENSE)
 and [PySCF data](basis/aux/PYSCF-LICENSE). See also the [PySCF notice](basis/aux/PYSCF-NOTICE).
 
 See [third-party notices](THIRD_PARTY_NOTICES.md) for the bundled source archives and their licenses.
+The [atomic grid data](src/integrals/grid_scales.hpp) use PySCF 2.15.1
+Treutler scales in bohr and ratios of Bragg radii tabulated in angstrom.
+For Z > 103, TSCF extends the last tabulated Treutler scale of 1.5 bohr.
 
 Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed
 it into TSCF in November 2026. The original example is copyright © 2004–2026

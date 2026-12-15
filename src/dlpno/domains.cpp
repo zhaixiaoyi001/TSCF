@@ -3,7 +3,7 @@
 #include "domains.hpp"
 #include "common/array_size.hpp"
 #include "runtime/execution.hpp"
-#include "tscf/grid.hpp"
+#include "integrals/quadrature.hpp"
 
 #include <libint2/basis.h>
 #include <cmath>
@@ -99,26 +99,37 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   if (!triples_doi && !opts.t_cut_do && !(opts.t_cut_do_ij && opts.t_cut_pre)) return data;
 
   const auto start = omp_get_wtime();
-  int workers = ao.threads();
-  size_t tile = 512;
-  const auto workspace = [&] {
-    return checked_sum(checked_product(10, matrix_bytes(a, a)),
-        checked_product(workers, checked_sum(matrix_bytes(n, n + p),
-            matrix_bytes(tile, 32 + 3 * a + 2 * n + p))));
-  };
-  while (workspace() > opts.memory_bytes && workers > 1) --workers;
-  while (workspace() > opts.memory_bytes && tile > 1) tile /= 2;
-  timing.grid_bytes = workspace();
-  if (timing.grid_bytes > opts.memory_bytes) throw std::runtime_error("Insufficient grid workspace");
+  const auto options = opts.grid.value_or(grid_options(opts.fine_grid));
+  // Allow for packed coefficients, shell and AO indices, accumulated products
+  // and the largest Cartesian/pure polynomial scratch in each worker.
+  const auto fixed = checked_sum(checked_product(10, matrix_bytes(a, a)), matrix_bytes(a, 2));
+  const auto local = checked_sum(matrix_bytes(n + a, n + p), matrix_bytes(a, 4));
+  const auto plan = plan_grid(ao.molecule(), options, ao.threads(), opts.memory_bytes,
+                              fixed, local, matrix_bytes(1, 64 + 3 * a + 2 * n + p));
+  const int workers = plan.workers;
+  timing.grid_bytes = plan.bytes;
+  const GridEvaluator evaluator(ao, options);
+  std::vector<double> contraction(workers), active_values(workers);
   Matrix coefficients(a, n + p);
   coefficients.leftCols(n) = o.occupied;
   coefficients.rightCols(p).noalias() = ref.coefficients.rightCols(o.paos.rows()) * o.paos;
   std::vector<Matrix> partial(workers, Matrix::Zero(n, n + p));
-  visit_grid(ao.molecule(), opts.fine_grid, workers, tile, [&](int id, const GridBlock& b) {
-    Matrix square = evaluate_aos(ao, b.points) * coefficients;
+  const auto stats = traverse_grid(ao.molecule(), plan, [&](int id, const GridBlock& b) {
+    const double tick = omp_get_wtime();
+    size_t active;
+    Matrix square = evaluator.orbitals(b.points, coefficients, &active);
+    active_values[id] += active * b.points.rows();
     square.array() *= square.array();
     partial[id].noalias() += square.leftCols(n).transpose() * b.weights.asDiagonal() * square;
+    contraction[id] += omp_get_wtime() - tick;
   });
+  timing.grid_points = stats.points;
+  timing.grid_blocks = stats.blocks;
+  timing.grid_generation_seconds = stats.generation_seconds;
+  timing.grid_partition_worker_seconds = stats.partition_worker_seconds;
+  timing.grid_contraction_worker_seconds = std::accumulate(contraction.begin(), contraction.end(), 0.);
+  timing.grid_screened_fraction = 1 - std::accumulate(active_values.begin(), active_values.end(), 0.) /
+                                         (double(stats.points) * a);
   for (int i = 1; i < workers; ++i) partial.front() += partial[i];
   const auto& sums = partial.front();
   if (!sums.allFinite()) throw std::runtime_error("Nonfinite differential overlap");

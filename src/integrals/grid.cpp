@@ -1,7 +1,5 @@
-// Gauss–Legendre radial and angular quadrature with Becke partitioning.
+// Contracted Gaussian values and conservative shell screening on grid blocks.
 #include "tscf/grid.hpp"
-#include "runtime/execution.hpp"
-#include "common/array_size.hpp"
 
 #include <libint2/basis.h>
 #include <libint2/cgshell_ordering.h>
@@ -10,105 +8,67 @@
 
 namespace tscf {
 namespace {
-
-constexpr double pi = 3.14159265358979323846;
 using Eigen::Index;
 
-struct Node { double x, weight; };
-
-// Finds Legendre roots by Newton iteration using the three-term recurrence.
-std::vector<Node> legendre(int n) {
-  std::vector<Node> nodes(n);
-  for (int i = 0; i < n / 2; ++i) {
-    double x = std::cos(pi * (i + 0.75) / (n + 0.5));
-    for (int iter = 0; ; ++iter) {
-      if (iter == 32) throw std::runtime_error("Grid root did not converge");
-      double p = x, q = 1;
-      for (int k = 2; k <= n; ++k) {
-        const double next = ((2 * k - 1) * x * p - (k - 1) * q) / k;
-        q = p;
-        p = next;
-      }
-      const double derivative = n * (q - x * p) / (1 - x * x);
-      const double delta = p / derivative;
-      if (std::abs(delta) < 1e-15) {
-        const double w = 2 / ((1 - x * x) * derivative * derivative);
-        nodes[i] = {-x, w};
-        nodes[n - 1 - i] = {x, w};
-        break;
-      }
-      x -= delta;
+// Beyond the maximum of r^l exp(-alpha_min r²), this envelope decreases
+// monotonically. Bound cancellations and pure-shell transforms by row sums.
+double extent2(const libint2::Shell& shell, double tolerance) {
+  if (!tolerance) return std::numeric_limits<double>::infinity();
+  const auto& c = shell.contr.front();
+  double sum = 0, transform = 1;
+  for (double v : c.coeff) sum += std::abs(v);
+  if (c.pure) {
+    const auto& t = libint2::solidharmonics::SolidHarmonicsCoefficients<double>::instance(c.l);
+    for (size_t i = 0; i < c.size(); ++i) {
+      double norm = 0;
+      for (size_t j = 0; j < t.nnz(i); ++j) norm += std::abs(t.row_values(i)[j]);
+      transform = std::max(transform, norm);
     }
   }
-  return nodes;
-}
-
-// Forms normalized fuzzy-cell weights with three Becke smoothing steps.
-// Complementary pair factors share the same distance difference.
-double partition(Index center, const Eigen::VectorXd& distances, const Matrix& inverse,
-                 Eigen::VectorXd& product) {
-  product.setOnes();
-  for (Index i = 0; i < distances.size(); ++i)
-    for (Index j = 0; j < i; ++j) {
-      double x = (distances[i] - distances[j]) * inverse(i, j);
-      for (int k = 0; k < 3; ++k) x *= 1.5 - 0.5 * x * x;
-      product[i] *= 0.5 * (1 - x);
-      product[j] *= 0.5 * (1 + x);
-    }
-  return product[center] / product.sum();
-}
-
-}  // namespace
-
-void visit_grid(const Molecule& mol, bool fine, int workers, size_t block_size,
-                const std::function<void(int, const GridBlock&)>& visit) {
-  detail::validate_threads(workers);
-  if (!block_size || mol.atoms.empty() || !visit) throw std::invalid_argument("Invalid grid");
-  const auto radial = legendre(fine ? 80 : 60), polar = legendre(fine ? 28 : 18);
-  const size_t azimuth = 2 * polar.size(), sphere = azimuth * polar.size();
-  const size_t per_atom = radial.size() * sphere, n = mol.atoms.size();
-  Matrix centers(n, 3), inverse(n, n);
-  for (size_t i = 0; i < n; ++i) {
-    const auto& a = mol.atoms[i];
-    centers.row(i) << a.x, a.y, a.z;
-    for (size_t j = 0; j < i; ++j) {
-      const double r = (centers.row(i) - centers.row(j)).norm();
-      if (!(r > 0)) throw std::invalid_argument("Invalid grid centers");
-      inverse(i, j) = 1 / r;
-    }
+  const double alpha = *std::min_element(shell.alpha.begin(), shell.alpha.end());
+  const double log_ratio = std::log(sum * transform) - std::log(tolerance);
+  const auto outside = [&](double r2) {
+    return log_ratio + 0.5 * c.l * std::log(r2) < alpha * r2;
+  };
+  double low = 0.5 * c.l / alpha, high = std::max(1., low);
+  while (!outside(high)) {
+    high *= 2;
+    if (!std::isfinite(high)) return high;
   }
-  const size_t points = detail::checked_product(n, per_atom);
-  detail::parallel_ranges(1 + (points - 1) / block_size, workers, [&](auto first, auto end, int id) {
-    Eigen::VectorXd distances(n), product(n);
-    GridBlock b;
-    for (auto block = first; block < end; ++block) {
-      const auto count = std::min(block_size, points - block * block_size);
-      b.points.resize(count, 3);
-      b.weights.resize(count);
-      for (size_t k = 0; k < count; ++k) {
-        const auto p = block * block_size + k, i = p / per_atom;
-        const auto [x, wx] = radial[(p % per_atom) / sphere];
-        const auto [z, wz] = polar[(p % sphere) / azimuth];
-        // r = (1+x)/(1-x), dr/dx = 2/(1-x)².
-        const double r = (1 + x) / (1 - x), xy = r * std::sqrt(1 - z * z);
-        const double phi = (2 * pi / azimuth) * (p % azimuth);
-        b.points.row(k) << xy * std::cos(phi), xy * std::sin(phi), r * z;
-        b.points.row(k) += centers.row(i);
-        distances = (centers.rowwise() - b.points.row(k)).rowwise().norm();
-        b.weights[k] = partition(i, distances, inverse, product) *
-                       wx * wz * (2 * pi / azimuth) * r * r * 2 / ((1 - x) * (1 - x));
-      }
-      visit(id, b);
-    }
-  });
+  for (int i = 0; i < 32; ++i) {
+    const double mid = (low + high) / 2;
+    if (outside(mid)) high = mid;
+    else low = mid;
+  }
+  return high;
 }
 
-Matrix evaluate_aos(const AoIntegrals& ao, const Matrix& points) {
+// Packs whole shells whose support intersects the point bounding box.
+// When requested, indices map packed columns back into the full AO basis.
+Matrix evaluate(const AoIntegrals& ao, const Matrix& points,
+                const std::vector<double>* limits, std::vector<Index>* indices) {
   if (points.cols() != 3 || !points.allFinite()) throw std::invalid_argument("Invalid AO grid");
   const auto& basis = ao.basis();
-  Matrix values(points.rows(), basis.nbf());
+  std::vector<size_t> shells;
+  Index columns = 0, source = 0;
+  if (points.rows() == 0) return Matrix(0, indices ? 0 : basis.nbf());
+  const Eigen::RowVector3d lo = points.colwise().minCoeff(), hi = points.colwise().maxCoeff();
+  for (size_t i = 0; i < basis.size(); ++i) {
+    const auto& shell = basis[i];
+    const Eigen::Map<const Eigen::RowVector3d> center(shell.O.data());
+    const double d2 = (center - center.cwiseMax(lo).cwiseMin(hi)).squaredNorm();
+    if (!limits || d2 <= (*limits)[i]) {
+      shells.push_back(i);
+      columns += shell.size();
+      if (indices)
+        for (size_t j = 0; j < shell.size(); ++j) indices->push_back(source + j);
+    }
+    source += shell.size();
+  }
+  Matrix values(points.rows(), columns);
   Index first = 0;
-  for (const auto& shell : basis) {
+  for (auto i : shells) {
+    const auto& shell = basis[i];
     const auto& c = shell.contr.front();
     const Index cart = c.cartesian_size();
     Matrix polynomial(points.rows(), cart);
@@ -135,6 +95,32 @@ Matrix evaluate_aos(const AoIntegrals& ao, const Matrix& points) {
     first += c.size();
   }
   return values;
+}
+
+}  // namespace
+
+Matrix evaluate_aos(const AoIntegrals& ao, const Matrix& points) {
+  return evaluate(ao, points, nullptr, nullptr);
+}
+
+GridEvaluator::GridEvaluator(const AoIntegrals& ao, const GridOptions& options) : ao_(ao) {
+  if (!(options.ao_screening >= 0 && std::isfinite(options.ao_screening)))
+    throw std::invalid_argument("Invalid grid AO threshold");
+  for (const auto& shell : ao.basis()) extent2_.push_back(extent2(shell, options.ao_screening));
+}
+
+Matrix GridEvaluator::orbitals(const Matrix& points, const Matrix& coefficients,
+                               size_t* active) const {
+  if (coefficients.rows() != ao_.basis().nbf())
+    throw std::invalid_argument("Invalid grid coefficient dimensions");
+  std::vector<Index> indices;
+  indices.reserve(coefficients.rows());
+  const Matrix values = evaluate(ao_, points, &extent2_, &indices);
+  if (active) *active = indices.size();
+  if (values.cols() == coefficients.rows()) return values * coefficients;
+  Matrix local(values.cols(), coefficients.cols());
+  for (Index i = 0; i < values.cols(); ++i) local.row(i) = coefficients.row(indices[i]);
+  return values * local;
 }
 
 }  // namespace tscf

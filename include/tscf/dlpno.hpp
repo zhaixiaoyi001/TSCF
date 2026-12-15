@@ -3,6 +3,7 @@
 #pragma once
 
 #include "tscf/rhf.hpp"
+#include "tscf/grid.hpp"
 
 #include <filesystem>
 #include <optional>
@@ -80,6 +81,7 @@ struct DlpnoMp2Options {
   double t_cut_do = 0, t_cut_mkn = 0, t_cut_do_ij = 0, t_cut_pre = 0;
   double t_cut_do_pre = 0.03;
   bool fine_grid = false;
+  std::optional<GridOptions> grid;  // Explicit quadrature overrides fine_grid.
   bool prepare_cc = false;
   PnoPreset preset = PnoPreset::normal;
   double t_cut_pairs_mp2 = 1e-6, t_cut_pairs = 1e-4;

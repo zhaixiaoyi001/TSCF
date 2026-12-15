@@ -173,6 +173,9 @@ struct DlpnoTiming {
   double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
   double iteration_seconds = 0, grid_seconds = 0, fitting_seconds = 0;
   std::size_t grid_bytes = 0;
+  std::size_t grid_points = 0, grid_blocks = 0;
+  double grid_screened_fraction = 0, grid_generation_seconds = 0;
+  double grid_partition_worker_seconds = 0, grid_contraction_worker_seconds = 0;
   std::size_t transform_bytes = 0, pno_bytes = 0, projection_bytes = 0, iteration_bytes = 0;
 };
 

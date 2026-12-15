@@ -251,6 +251,12 @@ struct FormatProgress {
 
   // Reports elapsed wall times in seconds.
   void operator()(const DlpnoTiming& e) const {
+    if (e.grid_points)
+      output << "Grid points " << e.grid_points << ", blocks " << e.grid_blocks
+             << ", screened AO values " << 100 * e.grid_screened_fraction
+             << "%, generation " << e.grid_generation_seconds << " s, partition / AO and DOI "
+             << e.grid_partition_worker_seconds << " / " << e.grid_contraction_worker_seconds
+             << " worker-s\n";
     output << "Grid " << e.grid_seconds << " s, fitting " << e.fitting_seconds
            << " s, grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
            << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';

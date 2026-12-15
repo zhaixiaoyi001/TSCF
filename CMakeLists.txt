@@ -168,6 +168,7 @@ add_library(tscf_objects OBJECT
     src/integrals/ri_integrals.cpp
     src/integrals/fit_metric.cpp
     src/integrals/grid.cpp
+    src/integrals/quadrature.cpp
     src/integrals/ao_integrals.cpp
     src/integrals/basis_data.cpp
     src/integrals/ecp.cpp
@@ -254,6 +255,11 @@ if(BUILD_TESTING)
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         "-DRI_LIMIT=${tscf_ri_am}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/scf_ri_cli.cmake")
 
+    add_executable(tscf_grid_test test/grid.cpp test/legacy_grid.cpp)
+    target_include_directories(tscf_grid_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_grid_test PRIVATE tscf_objects)
+    add_test(NAME grid COMMAND tscf_grid_test)
+
     add_executable(tscf_ri_test test/ri.cpp)
     target_include_directories(tscf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_ri_test PRIVATE tscf_objects)
@@ -292,7 +298,7 @@ if(BUILD_TESTING)
     add_test(NAME dlpno_triples_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_triples_cli.cmake")
-    set_tests_properties(dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
+    set_tests_properties(grid dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
         ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)
