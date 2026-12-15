@@ -42,18 +42,21 @@ struct Triple {
 };
 
 struct TripleBlock {
+  bool amplitude = false;
   Matrix data;
   std::vector<ScratchBlock> locations;
 };
 
-// Serializes shared volume access. The planning thread reserves all ranges
+// Owns separate static and dynamic streams. The planning thread reserves all ranges
 // before workers start, and a block has only one writer per pass.
 class TripleStore {
  public:
   // Creates a private scratch directory only when disk_bytes is nonzero.
-  TripleStore(const DlpnoCcsdOptions& options, size_t disk_bytes);
+  TripleStore(const DlpnoCcsdOptions& options, size_t disk_bytes, bool spill_t = true);
   // Reserves a split disk block or defers RAM allocation to the first write.
-  void reserve(TripleBlock& block, size_t bytes);
+  void reserve(TripleBlock& block, size_t bytes, bool amplitude = false);
+  // True when the Jacobi generations have disk backing.
+  bool disk_amplitudes() const { return bool(dynamic_); }
   // Replaces the block contents, consuming a temporary matrix.
   void put(TripleBlock& block, Matrix data);
   // Borrows the resident block or loads the specified shape into buffer.
@@ -62,21 +65,30 @@ class TripleStore {
   void report(DlpnoTriplesTiming& timing) const;
 
  private:
-  ScratchLayout layout_;
+  ScratchLayout layout_, generations_;
   size_t chunk_;
   std::unique_ptr<ScratchDirectory> directory_;
-  std::unique_ptr<ScratchVolumes> volumes_;
-  std::mutex io_;
+  std::unique_ptr<ScratchVolumes> volumes_, dynamic_;
+  std::atomic<size_t> hits_{0}, misses_{0};
+};
+
+// A surviving occupied substitution and its virtual-axis permutation.
+struct TripleNeighbor {
+  size_t index;
+  TripleKey order;
+  double fock;
 };
 
 // Retained only for the coupled solve. The last two blocks alternate roles.
 struct TripleState {
   TripleBlock w, v, amplitudes[2];
+  std::vector<TripleNeighbor> accesses;  // Populated only for disk T3.
 };
 
 struct TriplesPlan {
   int workers;
-  size_t tile, bytes, disk_bytes;
+  size_t tile, bytes, disk_bytes, persistent, hot_bytes;
+  bool spill_t, reuse;
 };
 
 // Returns the packed integral size for a tile of a given triple.
@@ -98,7 +110,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
                   const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
                   TriplesProfile& profile, Index tile, TripleStore& store,
-                  std::vector<TripleBlock>& blocks, TripleState* state);
+                  bool reuse, TripleState* state);
 
 // Marks the leading absolute contributions through 90% as strong. Input
 // must be lexicographic. An all-zero list remains entirely strong.

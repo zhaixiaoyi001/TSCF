@@ -1,6 +1,7 @@
 // Independent water references, numerical quadrature, local spaces and RI.
 #include "tscf/correlation_integrals.hpp"
 #include "tscf/grid.hpp"
+#include "common/scratch.hpp"
 #include "tscf/dlpno.hpp"
 #include "tscf/mp2.hpp"
 #include "dlpno/domains.hpp"
@@ -137,6 +138,60 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   check(domain.cols() == 70 && (domain * sub * domain.transpose()).isIdentity(1e-9), "detached domain whitening");
   ri.release_ao();
   check(ri.cache_bytes() == 84 * 84 * sizeof(double), "retain only the full metric");
+
+  // A single packed row crosses several volumes. A second domain visit
+  // should need no reads once its hot blocks are pinned.
+  const detail::ScratchDirectory root(std::filesystem::temp_directory_path(), 0);
+  DlpnoMp2Options storage;
+  storage.storage = DlpnoStorageMode::disk;
+  storage.volume_bytes = 1024;
+  storage.scratch_directory = root.path();
+  ri.cache_ao(2, 10000000, cache, storage, false);
+  ri.grow_ao(1000000);
+  ri.select({0, 2});
+  check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "disk shell order");
+  const auto first_read = ri.ao_stats().read;
+  check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12) &&
+        ri.ao_stats().hits && ri.ao_stats().read == first_read, "packed AO hits");
+  while (ri.shrink_ao()) {}
+  check(ri.ao_stats().block_rows == 1 && ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
+        "single-row eviction across volumes");
+  ri.release_ao();
+  check(std::filesystem::is_empty(root.path()), "AO directory cleanup");
+  storage.storage = DlpnoStorageMode::automatic;
+  ri.cache_ao(2, 10000000, cache, storage, false);
+  check(!ri.ao_stats().disk && ri.shrink_ao() && ri.ao_stats().disk, "late AO migration");
+  ri.select({0, 2});
+  check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "migrated AO rows");
+  ri.release_ao();
+
+  storage.storage = DlpnoStorageMode::memory;
+  ri.cache_ao(2, 500000, cache, storage, true);
+  const auto oxygen = ri.atom_bytes(0);
+  check(oxygen == 56 * 300 * sizeof(double) && !ri.shrink_ao(), "releasable RAM blocks");
+  ri.select({0, 2});
+  check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "segmented shell order");
+  ri.release_atom(0);
+  check(ri.cache_bytes() + oxygen == cache.cache_bytes, "incremental projection release");
+  ri.release_ao();
+  check(detail::matrix_bytes(6000, detail::triangular_size(2000)) == 96048000000ULL,
+        "large packed AO sizing");
+  rejects([&] { detail::matrix_bytes(SIZE_MAX, 2); });
+
+  auto limited = local;
+  limited.memory_bytes = 690000;
+  limited.scratch_directory = root.path();
+  DlpnoTiming report;
+  const auto reduced = run_dlpno_mp2(ao, hf, limited, [&](const ProgressEvent& event) {
+    if (const auto* t = std::get_if<DlpnoTiming>(&event)) report = *t;
+  });
+  check(reduced.converged && report.ao.disk && report.ao.written &&
+        report.transform_bytes <= limited.memory_bytes &&
+        std::abs(*reduced.corrected_energy - *result.corrected_energy) < 1e-10,
+        "automatic RI local MP2 spill");
+  limited.storage = DlpnoStorageMode::memory;
+  rejects([&] { run_dlpno_mp2(ao, hf, limited); });
+  check(std::filesystem::is_empty(root.path()), "limited MP2 cleanup");
 
   CorrelationIntegrals exact(ao, {});
   const auto conventional = transform_ovov(ao, occ, virt);

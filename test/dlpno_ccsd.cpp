@@ -285,9 +285,9 @@ void storage(const Molecule& water, const fs::path& root) {
   rejects([&] { run_dlpno_ccsd(ao, ref, o); }, "requires at least");
   o.mp2.memory_bytes = 5200000;
   const auto small = run_dlpno_ccsd(ao, ref, o);
-  check(small.converged && small.timing.volumes && small.timing.workers < 4 &&
-        small.timing.tile < 23 && small.timing.workspace_bytes <= o.mp2.memory_bytes,
-        "automatic spill and reduced concurrency");
+  check(small.converged && small.timing.volumes && small.timing.factors.block_rows < 300 &&
+        small.timing.workspace_bytes <= o.mp2.memory_bytes,
+        "automatic spill and bounded row buffer");
   near(*small.corrected_energy, -0.21117537183546, 1e-8, "blocked transform");
   o.mp2.memory_bytes = 100000000;
   o.force_disk = true;

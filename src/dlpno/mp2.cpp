@@ -19,6 +19,10 @@ using Eigen::Index;
 
 // Checks solver controls before orbital preparation.
 void validate(const DlpnoMp2Options& o) {
+  if (o.volume_bytes < sizeof(double) ||
+      (o.storage != DlpnoStorageMode::automatic && o.storage != DlpnoStorageMode::memory &&
+       o.storage != DlpnoStorageMode::disk))
+    throw std::invalid_argument("Invalid DLPNO storage mode or volume limit");
   if (o.min_pnos < 1 || o.max_iterations < 1 || o.diis_history < 0)
     throw std::invalid_argument("Invalid PNO-MP2 rank, iteration or history setting");
   for (double t : {o.energy_convergence, o.amplitude_convergence, o.denominator_threshold})
@@ -53,6 +57,15 @@ struct Preparation {
   LocalDomains& stats;
   size_t base;
 
+  // Replace the cache reservation in both the current and next pass.
+  bool shrink(size_t& retained) {
+    const auto before = provider.cache_bytes();
+    if (!provider.shrink_ao()) return false;
+    base = checked_sum(base - before, provider.cache_bytes());
+    retained = checked_sum(retained - before, provider.cache_bytes());
+    return true;
+  }
+
   // Processes all pairs sharing one fitting and PAO domain in affordable
   // batches. Shrinks the batch and worker team before rejecting the budget.
   void group(const Indices& fit, const Indices& paos, const std::vector<size_t>& slots,
@@ -81,18 +94,30 @@ struct Preparation {
             checked_sum(coarse ? 0 : checked_product(batch, pair_bytes(v, r)),
                         checked_product(12 * std::min<size_t>(workers, batch), matrix_bytes(r, r)))));
         if (std::max(transform, build) <= options.memory_bytes) {
-          timing.transform_bytes = std::max(timing.transform_bytes, transform);
-          timing.pno_bytes = std::max(timing.pno_bytes, build);
+          const auto extra = provider.grow_ao(options.memory_bytes - std::max(transform, build));
+          base += extra;
+          retained += extra;
+          timing.workers = workers;
+          timing.batch = batch;
+          timing.tile = width;
+          timing.transform_bytes = std::max(timing.transform_bytes, transform + extra);
+          timing.pno_bytes = std::max(timing.pno_bytes, build + extra);
           break;
         }
-        if (aux)
-          throw std::runtime_error("RI-DLPNO-MP2 requires " +
-                                   std::to_string(std::max(transform, build)) +
-                                   " bytes, available " + std::to_string(options.memory_bytes));
+        if (provider.ao_stats().disk && shrink(retained)) continue;
         if (batch > 1) batch = (batch + 1) / 2;
-        else if (workers > 1) --workers;
         else if (width > 1 && build <= options.memory_bytes) width = (width + 1) / 2;
-        else throw std::runtime_error("Insufficient PNO-MP2 workspace for one pair");
+        else if (workers > 1) {
+          --workers;
+          width = r;
+          batch = slots.size() - first;
+        } else if (shrink(retained)) {
+          workers = ao.threads();
+          width = r;
+          batch = slots.size() - first;
+        } else throw std::runtime_error("PNO-MP2 requires at least " +
+            std::to_string(std::max(transform, build)) + " bytes for one pair, available " +
+            std::to_string(options.memory_bytes));
       }
       std::vector<CorrelationIntegrals::Pair> requests;
       for (size_t k = first; k < first + batch; ++k) {
@@ -162,6 +187,7 @@ struct Preparation {
       retained = checked_sum(retained, checked_sum(checked_product(copies, domain),
                                                    array_bytes<size_t>(entry.second.size())));
     }
+    while (retained > options.memory_bytes && shrink(retained)) {}
     if (retained > options.memory_bytes)
       throw std::runtime_error("Pair metadata and cache require " + std::to_string(retained) +
                                " bytes, available " + std::to_string(options.memory_bytes));
@@ -202,12 +228,15 @@ int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, size_t cac
       timing.iteration_bytes = std::max(timing.iteration_bytes,
           checked_sum(checked_sum(stored, stored - cached), checked_product(12, largest)));
     if (timing.iteration_bytes <= opts.memory_bytes) return workers;
-    if (opts.integrals.ri)
-      throw std::runtime_error("RI-DLPNO-MP2 iterations require " +
+    if (--workers == 0) return 0;
+  }
+}
+
+// Reports the minimum retained solution size when no team fits.
+void iteration_error(const DlpnoMp2Options& opts, const DlpnoTiming& timing) {
+  throw std::runtime_error("DLPNO-MP2 iterations require " +
                                std::to_string(timing.iteration_bytes) +
                                " bytes, available " + std::to_string(opts.memory_bytes));
-    if (--workers == 0) throw std::runtime_error("Insufficient PNO-MP2 iteration workspace");
-  }
 }
 
 // Adds one retained dimension to the summary.
@@ -292,7 +321,7 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     auto provider = std::make_unique<CorrelationIntegrals>(ao, options.integrals, progress);
     auto data = measure_locality(ao, ref, o, options, timing, triples && triples->need_doi);
     auto candidates = prescreen(ao, ref, o, data, options, stats);
-    provider->cache_ao(ao.threads(), options.memory_bytes - base, timing);
+    provider->cache_ao(ao.threads(), options.memory_bytes - base, timing, options, triples != nullptr);
     base = checked_sum(base, timing.cache_bytes);
     Preparation prep{ao, ref, o, options, progress, *provider, timing, stats, base};
     if (options.prepare_cc && options.t_cut_pairs_mp2 > 0) {
@@ -307,6 +336,9 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
       }
     }
     pairs = prep.pass(data, candidates, false);
+    timing.ao = provider->ao_stats();
+    timing.cache_bytes = provider->cache_bytes();
+    base = prep.base;
     if (handoff) *handoff = std::move(provider);
     else base -= timing.cache_bytes;
     if (triples) {
@@ -324,8 +356,15 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     result.initial_energy += energy;
     result.pno_correction += weight(p.i, p.j) * (p.before - p.after);
   }
-  const int workers = iteration_workers(pairs, base, handoff ? timing.cache_bytes : 0,
-                                        ao.threads(), options, timing);
+  int workers;
+  while (!(workers = iteration_workers(pairs, base, handoff ? timing.cache_bytes : 0,
+                                       ao.threads(), options, timing))) {
+    if (!handoff || !(*handoff)->shrink_ao()) iteration_error(options, timing);
+    base -= timing.cache_bytes;
+    timing.cache_bytes = (*handoff)->cache_bytes();
+    base = checked_sum(base, timing.cache_bytes);
+    timing.ao = (*handoff)->ao_stats();
+  }
   if (progress) {
     const auto peak = std::max({timing.grid_bytes, timing.transform_bytes, timing.pno_bytes,
                                 timing.iteration_bytes});

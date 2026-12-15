@@ -324,6 +324,13 @@ void storage(const Molecule& water, const RhfResult& hf) {
         check(r.converged && fs::is_empty(root.path()), "storage convergence and cleanup");
         if (!disk && workers == 1) reference = *r.corrected_energy;
         near(*r.corrected_energy, reference, 1e-10, "storage equivalence");
+        if (disk) {
+          check(r.timing.amplitudes.hits && r.timing.amplitudes.disk &&
+                r.timing.numerators.disk, "cached Jacobi generations");
+          check(r.timing.amplitudes.read + r.timing.numerators.read == r.timing.bytes_read &&
+                r.timing.amplitudes.written + r.timing.numerators.written == r.timing.bytes_written,
+                "only persistent triples traffic");
+        }
         check(disk ? (r.timing.volumes > 1 && r.timing.bytes_read && r.timing.bytes_written)
                    : (!r.timing.volumes && !r.timing.bytes_read && !r.timing.bytes_written),
               "triples scratch accounting");
@@ -334,15 +341,21 @@ void storage(const Molecule& water, const RhfResult& hf) {
   DlpnoCcsdTOptions o;
   o.ccsd.scratch_directory = root.path();
   o.ccsd.force_disk = true;
-  // RI cache and triples workspaces must fail explicitly without spilling.
+  // Auto can reduce the team and spill the CC store. Memory forbids it.
   DlpnoCcsdTOptions limited;
   limited.ccsd.scratch_directory = root.path();
   limited.ccsd.mp2.integrals = {true, {"cc-pvdz/C"}};
   limited.ccsd.mp2.memory_bytes = 150000;
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "RI cache requires");
   limited.ccsd.mp2.memory_bytes = 4200000;
+  const auto reduced = run_dlpno_ccsd_t(ao, hf, limited);
+  check(reduced.converged && reduced.ccsd.timing.volumes && fs::is_empty(root.path()),
+        "automatic RI spill and cleanup");
+  limited.ccsd.mp2.storage = DlpnoStorageMode::memory;
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "available");
-  check(fs::is_empty(root.path()), "no automatic RI scratch");
+  limited.ccsd.force_disk = true;
+  rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "conflicts");
+  check(fs::is_empty(root.path()), "no forced memory scratch");
 
   for (bool write : {true, false}) {
     rejects(
@@ -350,7 +363,7 @@ void storage(const Molecule& water, const RhfResult& hf) {
           run_dlpno_ccsd_t(ao, hf, o, [&](const ProgressEvent& event) {
             const auto* mem = std::get_if<MemoryEstimate>(&event);
             const auto* it = std::get_if<DlpnoTriplesIteration>(&event);
-            if (write && mem && mem->stage == MemoryStage::dlpno_triples)
+            if (write && mem && mem->stage == MemoryStage::dlpno_triples && !fs::is_empty(root.path()))
               fs::create_directory(fs::directory_iterator(root.path())->path() / "triples-0.bin");
             if (!write && it && it->iteration == 1)
               fs::resize_file(fs::directory_iterator(root.path())->path() / "triples-0.bin", 0);
@@ -373,6 +386,23 @@ void storage(const Molecule& water, const RhfResult& hf) {
   check(plan.disk_bytes && plan.tile < 19 && plan.workers == 1 &&
             plan.bytes <= o.ccsd.mp2.memory_bytes,
         "automatic triples spill");
+  o.ccsd.mp2.memory_bytes = 2600000;
+  const auto mixed = plan_triples(ao, o.ccsd, triples, 0, fit, true);
+  check(mixed.disk_bytes == mixed.persistent / 2 && !mixed.spill_t, "only W/V spill");
+  {
+    TripleStore store(o.ccsd, mixed.disk_bytes, mixed.spill_t);
+    TripleBlock w, t;
+    store.reserve(w, 8);
+    store.reserve(t, 8, true);
+    store.put(w, Matrix::Ones(1, 1));
+    store.put(t, Matrix::Ones(1, 1));
+    Matrix buffer;
+    check(store.get(w, buffer, 1, 1)(0, 0) == store.get(t, buffer, 1, 1)(0, 0), "mixed read");
+    DlpnoTriplesTiming stats;
+    store.report(stats);
+    check(stats.numerators.read == 8 && !stats.amplitudes.read && !stats.amplitudes.written,
+          "resident T3 has no traffic");
+  }
   o.ccsd.mp2.memory_bytes = 1;
   rejects([&] { plan_triples(ao, o.ccsd, triples, 0, fit, true); }, "require at least");
 }

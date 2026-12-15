@@ -25,6 +25,12 @@ PnoCutoffs cutoffs(PnoPreset preset) {
 
 }  // namespace
 
+DlpnoStorageMode DlpnoCcsdOptions::storage_mode() const {
+  if (force_disk && mp2.storage == DlpnoStorageMode::memory)
+    throw std::invalid_argument("force_disk conflicts with Storage Memory");
+  return force_disk ? DlpnoStorageMode::disk : mp2.storage;
+}
+
 DlpnoCcsdOptions::DlpnoCcsdOptions() {
   mp2.prepare_cc = true;
   mp2.t_cut_pairs = mp2.t_cut_pairs_mp2 = 0;

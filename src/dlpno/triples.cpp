@@ -41,7 +41,8 @@ void require_workspace(size_t bytes, size_t budget) {
 // Enumerates each retained triangle once. Count weak edges by position,
 // including both occurrences of ij in the triple iij.
 std::vector<Triple> triangles(const PairGraph& graph, int limit, DlpnoTriplesSpace& space,
-                              size_t& base, size_t budget, size_t atoms) {
+                              size_t& base, size_t budget, size_t atoms,
+                              CorrelationIntegrals* provider) {
   std::vector<Triple> triples;
   for (const auto& edge : graph.pairs) {
     const auto i = edge.i, j = edge.j;
@@ -56,6 +57,11 @@ std::vector<Triple> triangles(const PairGraph& graph, int limit, DlpnoTriplesSpa
       // the per-triple descriptors before materializing the occupied graph.
       const auto lists = array_bytes<Index>(2 * (edge.neighbors.size() + atoms));
       base = checked_sum(base, checked_sum(1024, lists));
+      while (base > budget && provider) {
+        const auto cached = provider->cache_bytes();
+        if (!provider->shrink_ao()) break;
+        base = checked_sum(base - cached, provider->cache_bytes());
+      }
       require_workspace(base, budget);
       Triple p;
       p.key = {i, j, k};
@@ -141,6 +147,7 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
   const size_t a = ref.coefficients.rows(), atoms = prep.locality.atom_paos.size();
   size_t bytes = checked_product(atoms, checked_sum(sizeof(OrbitalBlock),
                                                     array_bytes<Index>(o.paos.cols())));
+  while (checked_sum(base, checked_sum(fit.cache_bytes(), bytes)) > budget && fit.shrink_ao()) {}
   require_workspace(checked_sum(base, checked_sum(fit.cache_bytes(), bytes)), budget);
   cache.resize(atoms);
   for (auto& block : cache) block.pao_column.assign(o.paos.cols(), -1);
@@ -155,7 +162,7 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
   };
   if (options.t_cut_triples_weak) include(options.t_cut_do_pre, options.t_cut_mkn_pre);
   include(options.t_cut_do, options.t_cut_mkn);
-  size_t temporary = 0;
+  const auto metadata = bytes;
   for (Index atom = 0; atom < Index(atoms); ++atom) {
     auto& block = cache[atom];
     block.width = o.occupied.cols();
@@ -164,21 +171,43 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
     if (block.width == o.occupied.cols()) continue;
     const size_t rows = fit.select({atom});
     bytes = checked_sum(bytes, matrix_bytes(rows, checked_product(block.width, block.width)));
-    temporary = std::max(temporary, checked_sum(matrix_bytes(a, block.width), fit.fit_bytes(workers)));
   }
-  const auto peak = checked_sum(base, checked_sum(fit.cache_bytes(), checked_sum(bytes, temporary)));
-  require_workspace(peak, budget);
+  size_t peak = 0;
+  const int requested = workers;
+  for (;;) {
+    size_t live = checked_sum(base, checked_sum(fit.cache_bytes(), metadata));
+    peak = live;
+    for (Index atom = 0; atom < Index(atoms); ++atom) {
+      const auto width = cache[atom].width;
+      if (width != o.occupied.cols()) {
+        const auto count = fit.select({atom});
+        live = checked_sum(live, matrix_bytes(count, checked_product(width, width)));
+        peak = std::max(peak, checked_sum(live, checked_sum(matrix_bytes(a, width),
+                                                           fit.fit_bytes(workers))));
+      }
+      live -= fit.atom_bytes(atom);
+    }
+    if (peak <= budget) break;
+    if (workers > 1) --workers;
+    else if (fit.shrink_ao()) workers = requested;
+    else require_workspace(peak, budget);
+  }
   const Matrix paos = ref.coefficients.rightCols(o.paos.rows()) * o.paos;
   for (Index atom = 0; atom < Index(atoms); ++atom) {
     auto& block = cache[atom];
-    if (block.width == o.occupied.cols()) continue;
+    if (block.width == o.occupied.cols()) {
+      fit.release_atom(atom);
+      continue;
+    }
     Matrix frame(a, block.width);
     frame.leftCols(o.occupied.cols()) = o.occupied;
     for (Index u = 0; u < paos.cols(); ++u)
       if (block.pao_column[u] >= 0) frame.col(block.pao_column[u]) = paos.col(u);
     fit.select({atom});
     block.rows = fit.three_center(frame, frame, workers);
+    fit.release_atom(atom);
   }
+  timing.ao = fit.ao_stats();
   fit.release_ao();
   base = checked_sum(base, checked_sum(fit.cache_bytes(), bytes));
   timing.orbital_cache_bytes = bytes;
@@ -249,23 +278,27 @@ struct Pass {
       timing.workers = plan.workers;
       timing.tile = plan.tile;
     }
-    TripleStore store(o.ccsd, plan.disk_bytes);
+    profile.workers = plan.workers;
+    profile.tile = plan.tile;
+    TripleStore store(o.ccsd, plan.disk_bytes, plan.spill_t);
     if (progress)
       progress(
           MemoryEstimate{MemoryStage::dlpno_triples, rhf_reference_bytes(ao, ref), plan.bytes});
     std::vector<TripleState> state(coupled ? triples.size() : 0);
-    std::vector<std::vector<TripleBlock>> blocks(triples.size());
-    for (size_t z = first; z < limit; ++z) {
-      const auto& p = triples[z];
-      const size_t r = p.energies.size();
-      if (coupled) {
-        auto& s = state[z];
-        for (auto block : {&s.w, &s.v, &s.amplitudes[0], &s.amplitudes[1]})
-          store.reserve(*block, matrix_bytes(r, checked_product(r, r)));
+    if (coupled) {
+      for (auto* stats : {&timing.numerators, &timing.amplitudes}) {
+        stats->logical = plan.persistent / 2;
+        stats->automatic = o.ccsd.storage_mode() == DlpnoStorageMode::automatic;
       }
-      for (size_t first = 0; first < r; first += plan.tile) {
-        auto& block = blocks[z].emplace_back();
-        store.reserve(block, integral_bytes(r, p.neighbors.size(), std::min(plan.tile, r - first)));
+      timing.numerators.resident = plan.disk_bytes ? 0 : plan.persistent / 2;
+      timing.amplitudes.resident = plan.spill_t ? plan.hot_bytes : plan.persistent / 2;
+      for (size_t z = first; z < limit; ++z) {
+        const size_t r = triples[z].energies.size();
+        const auto bytes = matrix_bytes(r, checked_product(r, r));
+        auto& s = state[z];
+        store.reserve(s.w, bytes);
+        store.reserve(s.v, bytes);
+        for (auto& block : s.amplitudes) store.reserve(block, bytes, true);
       }
     }
     const Matrix virt = ri ? Matrix{} : Matrix(ref.coefficients.rightCols(orbitals.paos.rows()));
@@ -289,7 +322,7 @@ struct Pass {
         const auto [z, domain] = tasks[index];
         build_triple(triples[z], graph, cc, orbitals.occupied, virt, source.get(),
                      prep.orbital_cache, factors[domain], counters[id], plan.tile, store,
-                     blocks[z], coupled ? &state[z] : nullptr);
+                     plan.reuse, coupled ? &state[z] : nullptr);
       });
     }
     for (const auto& c : counters) {
@@ -331,9 +364,9 @@ DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& ref,
   const auto cache = prep.fit ? prep.fit->cache_bytes() : 0;
   base = checked_sum(base, cache);
   auto triples = triangles(graph, o.max_weak_pairs, result.space, base, o.ccsd.mp2.memory_bytes,
-                           ao.molecule().atoms.size());
+                           ao.molecule().atoms.size(), prep.fit.get());
   if (!triples.empty() && o.ccsd.mp2.integrals.ri) {
-    base -= cache;  // Projection replaces the AO payload with the orbital cache.
+    base -= prep.fit->cache_bytes();  // Projection replaces the AO payload with the orbital cache.
     cache_orbitals(prep, ref, ao.threads(), triples, o, base, result.timing);
     if (progress) progress(MemoryEstimate{MemoryStage::dlpno_triples, rhf_reference_bytes(ao, ref),
                                           result.timing.workspace_bytes});

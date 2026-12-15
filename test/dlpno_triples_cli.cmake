@@ -65,3 +65,13 @@ reject_triples(iterative "${t0}" "FCutT 0" "unknown DLPNO")
 reject_triples(mkn "${t}" "TCutMKNTriples 0" "requires an RI-")
 string(REPLACE "(T0)" "" cc "${t0}")
 reject_triples(cc "${cc}" "TCutTNO 0" "unknown DLPNO")
+
+string(REPLACE "TightPNO" "Storage DiSk\nTightPNO" spill "${ri}")
+job(spill "${spill}" 0 "Packed AO through MP2 = disk" "Local CC factors = disk"
+    "Triples W/V = disk" "Triples T3 = disk" "[(]T[)] correction = -0[.]0030437")
+string(REPLACE "0 1" "%DLPNO\nStorage Disk\n%end\n0 1" direct "${t0}")
+job(direct "${direct}" 0 "Triples bytes read / written = 0 / 0")
+reject_triples(storage "${t}" "Storage Distributed" "Storage expects")
+string(REPLACE "TightPNO" "Storage mEmOrY\nTightPNO" resident "${ri}")
+job(resident "${resident}" 0 "Packed AO through MP2 = memory" "Local CC factors = memory"
+    "Triples W/V = memory" "Triples T3 = memory" "Triples bytes read / written = 0 / 0")

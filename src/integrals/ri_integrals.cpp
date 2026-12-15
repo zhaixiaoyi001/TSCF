@@ -154,28 +154,41 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     throw std::invalid_argument("Invalid RI coefficient matrices");
   validate_threads(workers);
   Matrix b(offsets.back(), checked_product(occ.cols(), virt.cols()));
-  if (packed_ao.size()) {
+  if (packed_ao.size() || packed_rows) {
     const auto selected = rows();
     // CCSD requests a half transform to reuse its AO leg across pair spaces.
     const bool keep_ao = virt.cols() == virt.rows() && virt.isIdentity(0);
     // Restore one symmetric AO slice per worker. The same packed rows serve
     // all fitting domains, including noncontiguous auxiliary shell lists.
-    parallel_ranges(selected.size(), workers, [&](auto begin, auto end, int) {
-      const Index n = occ.rows();
-      Matrix slice(n, n), half(occ.cols(), n);
-      for (auto q = begin; q < end; ++q) {
-        const double* data = packed_ao.row(selected[q]).data();
-        for (Index i = 0; i < n; ++i) {
-          slice.row(i).head(i + 1) = Eigen::Map<const Eigen::RowVectorXd>(data, i + 1);
-          slice.col(i).head(i) = slice.row(i).head(i).transpose();
-          data += i + 1;
+    const auto contract = [&](size_t first, size_t count, const Matrix& packed, Index origin) {
+      parallel_ranges(count, workers, [&](auto begin, auto end, int) {
+        const Index n = occ.rows();
+        Matrix slice(n, n), half(occ.cols(), n);
+        for (auto q = first + begin; q < first + end; ++q) {
+          const double* data = packed.row(selected[q] - origin).data();
+          for (Index i = 0; i < n; ++i) {
+            slice.row(i).head(i + 1) = Eigen::Map<const Eigen::RowVectorXd>(data, i + 1);
+            slice.col(i).head(i) = slice.row(i).head(i).transpose();
+            data += i + 1;
+          }
+          half.noalias() = occ.transpose() * slice;
+          Eigen::Map<Matrix> out(b.row(q).data(), occ.cols(), virt.cols());
+          if (keep_ao) out = half;
+          else out.noalias() = half * virt;
         }
-        half.noalias() = occ.transpose() * slice;
-        Eigen::Map<Matrix> out(b.row(q).data(), occ.cols(), virt.cols());
-        if (keep_ao) out = half;
-        else out.noalias() = half * virt;
+      });
+    };
+    if (packed_ao.size()) {
+      contract(0, selected.size(), packed_ao, 0);
+    } else {
+      for (size_t first = 0; first < selected.size();) {
+        const auto& block = packed_rows->load(packed_rows->index.at(selected[first]));
+        size_t end = first + 1;
+        while (end < selected.size() && size_t(selected[end]) < block.first + block.count) ++end;
+        contract(first, end - first, block.data, block.first);
+        first = end;
       }
-    });
+    }
     if (!b.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
     return b;
   }
@@ -199,21 +212,33 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
 }
 
 Matrix RiIntegrals::packed(size_t first, size_t width, int workers) const {
+  return packed_range(first, width, workers, 0, dimension());
+}
+
+Matrix RiIntegrals::packed_range(size_t first, size_t width, int workers,
+                                 size_t begin, size_t count) const {
   validate_threads(workers);
   const auto& ao = ao_.basis();
   const auto& bf = ao.shell2bf();
   const auto end = checked_sum(first, width);
   if (!width || end > triangular_size(ao.nbf()))
     throw std::invalid_argument("Invalid RI AO pair interval");
-  Matrix result = Matrix::Zero(dimension(), width);
-  visit_shells(ao, basis, shells, workers, [&](auto s, const auto& p, auto visit) {
+  Matrix result = Matrix::Zero(count, width);
+  const auto stop_row = checked_sum(begin, count);
+  const auto lo = std::upper_bound(offsets.begin(), offsets.end(), Index(begin)) - offsets.begin() - 1;
+  const auto hi = std::lower_bound(offsets.begin(), offsets.end(), Index(stop_row)) - offsets.begin();
+  const std::vector<Index> subset(shells.begin() + lo, shells.begin() + hi);
+  visit_shells(ao, basis, subset, workers, [&](auto s, const auto& p, auto visit) {
+    const size_t origin = offsets[s + lo];
+    const size_t k0 = std::max(begin, origin) - origin;
+    const size_t k1 = std::min(stop_row - origin, p.size());
     visit(first, end, [&](auto i, auto j, auto ni, auto nj, auto data) {
       for (size_t u = 0; u < ni; ++u) {
         const auto start = triangular_size(bf[i] + u) + bf[j];
         const auto stop = start + (i == j ? u + 1 : nj);
         for (auto col = std::max(first, start); col < std::min(end, stop); ++col)
-          for (size_t k = 0; k < p.size(); ++k)
-            result(offsets[s] + k, col - first) = data[(k * ni + u) * nj + col - start];
+          for (size_t k = k0; k < k1; ++k)
+            result(origin + k - begin, col - first) = data[(k * ni + u) * nj + col - start];
       }
     });
   });

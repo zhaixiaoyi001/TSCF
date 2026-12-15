@@ -18,29 +18,147 @@ CorrelationIntegrals::CorrelationIntegrals(const AoIntegrals& ao,
 CorrelationIntegrals::~CorrelationIntegrals() = default;
 
 void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& timing) {
+  DlpnoMp2Options options;
+  options.storage = DlpnoStorageMode::memory;
+  cache_ao(workers, available, timing, options, false);
+}
+
+void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& timing,
+                                    const DlpnoMp2Options& options, bool triples) {
+  using namespace detail;
   if (!fit_) return;
-  const auto q = select(), pairs = detail::triangular_size(ao_.overlap().rows());
-  const auto bytes = detail::checked_sum(detail::matrix_bytes(q, q), detail::matrix_bytes(q, pairs));
-  const auto required = detail::checked_sum(bytes, fit_->shell_bytes());
+  if (options.volume_bytes < sizeof(double)) throw std::invalid_argument("Invalid AO volume limit");
+  const auto q = select(), pairs = triangular_size(ao_.overlap().rows());
+  const auto metric_bytes = matrix_bytes(q, q);
+  release_ao();
+  fit_->full_metric.resize(0, 0);
+  fit_->packed_rows = std::make_unique<PackedRows>();
+  auto& rows = *fit_->packed_rows;
+  rows.root = options.scratch_directory;
+  rows.volume = options.volume_bytes / sizeof(double) * sizeof(double);
+  rows.row = array_bytes<double>(pairs);
+  rows.stats.logical = matrix_bytes(q, pairs);
+  rows.stats.automatic = options.storage == DlpnoStorageMode::automatic;
+  // Reserve for the worst-case single-row index, including LRU nodes.
+  rows.metadata = checked_product(q, 2 * sizeof(PackedRows::Block) + 96);
+  const auto fixed = checked_sum(rows.metadata, checked_sum(metric_bytes, fit_->shell_bytes()));
+  const auto required = checked_sum(fixed, options.storage == DlpnoStorageMode::memory ?
+                                            rows.stats.logical : rows.row);
   if (required > available)
     throw std::runtime_error("DLPNO RI cache requires " + std::to_string(required) +
                              " bytes, available " + std::to_string(available));
+  const auto target = std::min(scratch_io_block_bytes, (available - fixed) / 16);
+  const auto limit = std::max<size_t>(1, target / rows.row);
+  // Keep the original shell order within each atom. A large shell may
+  // span more than one row block, and a row may span several files.
+  rows.offsets.push_back(0);
+  for (Index atom = 0; atom < Index(ao_.molecule().atoms.size()); ++atom)
+    rows.offsets.push_back(checked_sum(rows.offsets.back(), select({atom})));
+  rows.partition(limit);
+  if (rows.index.size() != q) throw std::logic_error("Incomplete auxiliary atom map");
+  select();
+  const bool disk = options.storage == DlpnoStorageMode::disk || rows.stats.logical > available - fixed;
+  // A projected atom may need roughly twice the packed AO storage.
+  const bool segmented = triples && rows.stats.logical > (available - fixed) / 4;
   const double start = omp_get_wtime();
   fit_->full_metric = metric(workers);
   const double built = omp_get_wtime();
-  fit_->packed_ao = fit_->packed(0, pairs, workers);
+  if (!disk && !segmented) {
+    fit_->packed_ao = fit_->packed(0, pairs, workers);
+  } else {
+    if (disk) rows.open();
+    for (auto& block : rows.blocks) {
+      auto data = fit_->packed_range(0, pairs, workers, block.first, block.count);
+      if (disk) rows.write(block, data.data());
+      else block.data = std::move(data);
+    }
+    if (!disk) rows.used = rows.stats.logical;
+  }
   timing.cache_metric_seconds = built - start;
   timing.cache_three_center_seconds = omp_get_wtime() - built;
-  timing.cache_bytes = bytes;
+  timing.cache_bytes = cache_bytes();
+  timing.ao = ao_stats();
+}
+
+bool CorrelationIntegrals::shrink_ao() {
+  if (!fit_ || !fit_->packed_rows) return false;
+  auto& rows = *fit_->packed_rows;
+  if (rows.volumes) {
+    const auto minimum = detail::checked_product(rows.row, rows.stats.block_rows);
+    if (rows.capacity <= minimum) {
+      if (rows.stats.block_rows == 1) return false;
+      rows.partition((rows.stats.block_rows + 1) / 2);
+      rows.capacity = detail::checked_product(rows.row, rows.stats.block_rows);
+      return true;
+    }
+    rows.capacity = minimum;
+    while (rows.used > minimum) rows.evict(rows.lru.back());
+    return true;
+  }
+  if (!rows.stats.automatic) return false;
+  rows.open();
+  for (auto& block : rows.blocks) {
+    rows.write(block, fit_->packed_ao.size() ? fit_->packed_ao.row(block.first).data()
+                                            : block.data.data());
+    block.data.resize(0, 0);
+  }
+  rows.used = 0;
+  fit_->packed_ao.resize(0, 0);
+  return true;
+}
+
+size_t CorrelationIntegrals::grow_ao(size_t surplus) {
+  if (!fit_ || !fit_->packed_rows || !fit_->packed_rows->volumes) return 0;
+  auto& rows = *fit_->packed_rows;
+  const auto extra = std::min(surplus, rows.stats.logical - rows.capacity);
+  rows.capacity += extra;
+  const auto target = std::min(rows.capacity, detail::scratch_io_block_bytes) / rows.row;
+  if (target > rows.stats.block_rows && rows.blocks.size() > rows.atoms.size() - 1)
+    rows.partition(target);
+  return extra;
+}
+
+DlpnoStorageStats CorrelationIntegrals::ao_stats() const {
+  if (!fit_ || !fit_->packed_rows) return {};
+  const auto& rows = *fit_->packed_rows;
+  auto stats = rows.stats;
+  stats.resident = rows.used + detail::array_bytes<double>(fit_->packed_ao.size());
+  if (rows.volumes) {
+    const auto& io = rows.volumes->io();
+    stats.read = io.bytes_read;
+    stats.written = io.bytes_written;
+    stats.seconds = io.seconds;
+  }
+  return stats;
+}
+
+size_t CorrelationIntegrals::atom_bytes(Index atom) const {
+  if (!fit_ || !fit_->packed_rows || fit_->packed_rows->volumes || fit_->packed_ao.size()) return 0;
+  const auto& rows = *fit_->packed_rows;
+  size_t bytes = 0;
+  for (size_t i = rows.atoms.at(atom); i < rows.atoms.at(atom + 1); ++i)
+    bytes = detail::checked_sum(bytes, detail::array_bytes<double>(rows.blocks[i].data.size()));
+  return bytes;
+}
+
+void CorrelationIntegrals::release_atom(Index atom) {
+  if (fit_ && fit_->packed_rows) fit_->packed_rows->release(atom);
 }
 
 void CorrelationIntegrals::release_ao() {
-  if (fit_) fit_->packed_ao.resize(0, 0);
+  if (!fit_) return;
+  fit_->packed_ao.resize(0, 0);
+  fit_->packed_rows.reset();
 }
 
 std::size_t CorrelationIntegrals::cache_bytes() const {
-  return fit_ ? detail::array_bytes<double>(detail::checked_sum(
-                    fit_->packed_ao.size(), fit_->full_metric.size())) : 0;
+  if (!fit_) return 0;
+  const auto dense = detail::array_bytes<double>(detail::checked_sum(
+                    fit_->packed_ao.size(), fit_->full_metric.size()));
+  if (!fit_->packed_rows) return dense;
+  const auto& rows = *fit_->packed_rows;
+  return detail::checked_sum(detail::checked_sum(dense, rows.metadata),
+                             rows.volumes ? rows.capacity : rows.used);
 }
 
 Matrix CorrelationIntegrals::take_factor() {
@@ -134,12 +252,14 @@ std::vector<Matrix> CorrelationIntegrals::pair_blocks(const Matrix& occ, const M
   for (Index c = 0; c < selected.cols(); ++c) selected.col(c) = occ.col(columns[c]);
   for (auto& k : result) k.resize(v, v);
   if (fit_) {
-    // Cache each distinct three-center block for this batch. When the
-    // entire domain fits, both sides borrow the same factor matrix.
+    // Each off-diagonal tile pair supplies both occupied orientations.
+    // Visit the adjacent tile last to reuse it as the next right factor.
+    Matrix right;
     for (Index b = 0; b < v; b += tile_width) {
       const Index nb = std::min(tile_width, v - b);
-      const Matrix right = factors(selected, virt.middleCols(b, nb), workers);
-      for (Index u = 0; u < v; u += tile_width) {
+      if (!b) right = factors(selected, virt.leftCols(nb), workers);
+      const Index last = (v - 1) / tile_width * tile_width;
+      for (Index u = b;; u = u == b ? last : u - tile_width) {
         const Index nu = std::min(tile_width, v - u);
         Matrix extra;
         if (u != b) extra = factors(selected, virt.middleCols(u, nu), workers);
@@ -149,8 +269,16 @@ std::vector<Matrix> CorrelationIntegrals::pair_blocks(const Matrix& occ, const M
             const auto [i, j] = requests[k];
             result[k].block(u, b, nu, nb).noalias() =
                 left.middleCols(slot[i] * nu, nu).transpose() * right.middleCols(slot[j] * nb, nb);
+            if (u != b)
+              result[k].block(b, u, nb, nu).noalias() =
+                  right.middleCols(slot[i] * nb, nb).transpose() * left.middleCols(slot[j] * nu, nu);
           }
         });
+        if (last == b) break;
+        if (u == b + tile_width) {
+          right = std::move(extra);
+          break;
+        }
       }
     }
     return result;

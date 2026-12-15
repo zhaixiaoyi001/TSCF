@@ -336,8 +336,24 @@ of an energy to domain and pair truncation, rerun the same input with
 ```text
 %DLPNO
     TightPNO
+    Storage Auto
 %end
 ```
+
+`Storage` is case-insensitive and applies to local MP2, CCSD, CCSD(T0) and
+CCSD(T), including RI variants. It leaves the SCF RI-J and RI-JK policy unchanged.
+
+| Setting | Local correlation storage |
+| --- | --- |
+| `Auto` (default) | Prefer memory. Reduce batches, tiles or worker counts as needed, then spill eligible data to scratch. |
+| `Memory` | Keep all data in memory. Fail the stage if its smallest workspace exceeds the remaining budget. |
+| `Disk` | Back packed RI rows, local CC factors and coupled triples state with scratch files. Four-center standalone local MP2 needs no scratch. |
+
+The C++ setting is `DlpnoMp2Options::storage` (also accessible through
+`ccsd.mp2.storage` for triples). Use `DlpnoStorageMode::automatic`,
+`memory` or `disk`. Standalone MP2 uses its own `scratch_directory` and
+`volume_bytes`. CC jobs use the enclosing CC settings throughout.
+The legacy CC `force_disk` flag selects `disk` and conflicts with `memory`.
 
 <details>
 <summary>DLPNO presets, localization and pair selection</summary>
@@ -524,9 +540,16 @@ the job's scratch directory on normal exit and on handled calculation errors.
 - **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes and worker counts. It releases the cache before measuring the correlation budget.
 - **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
-- **RI-DLPNO** stores a full auxiliary Coulomb metric and packed AO three-center integrals in memory across local MP2 and CCSD. For N AO functions and Q auxiliary functions these arrays require 8 × Q × [Q + N(N + 1)/2] bytes. Triples project the AO cache once onto active LMOs and the union of PAOs needed at each fitting atom across both selections. Each atom with q auxiliary functions and frame width M adds 8 × q × M² bytes plus its index map during projection. The AO rows are then released. All passes gather their own domains from the shared arrays and factor the local metric. Insufficient RI cache or local CC workspace raises an error. Only explicitly requested scratch storage is used for RI local CC blocks.
-- **Four-center local triples** plan each pass separately. Smaller tiles and worker teams precede disk storage of integral blocks, numerators and both amplitude generations. Orbital data and one worker’s contraction buffers must fit in memory.
-- **Four-center DLPNO-CCSD** reduces transformation tiles and worker count before moving local factors to disk. Amplitudes, DIIS history, overlaps, mixed-domain Coulomb and exchange blocks, and at least one local factor block must fit in memory.
+- **RI-DLPNO** keeps the full Coulomb metric (8 × Q² bytes for Q auxiliary functions) in memory. Packed three-center rows cost 8 × Q × N(N + 1)/2 bytes for N AOs. The disk path builds rows directly in atom order, targets 32 MiB transfers and uses a bounded least-recently-used cache. Local MP2 and CCSD share the rows and reuse the metric factor within each fitting domain. Auto can migrate rows to disk if later stages need more workspace.
+- **Local CCSD** stores half-transformed four-center integrals or whitened RI factors. Each iteration scans each pair once. Workers read consecutive rows into private buffers on disk. A single pair’s complete factors and transformation workspace must fit during construction. MP2 pair data, CC amplitudes, DIIS history, overlaps and mixed-domain terms stay in memory.
+- **Local triples** project RI rows onto active LMOs and the union of required PAOs at each fitting atom. Each atom with q auxiliary functions and frame width M needs 8 × q × M² bytes plus its index map. This orbital cache must fit in memory. Blocked AO storage can be released atom by atom. Each four-center tile or complete RI triple integral block is contracted immediately across the six permutations. Independent (T0) passes write no triples scratch.
+- **Coupled (T)** retains W, V and two generations of T₃. Auto moves W/V to disk first. If both generations must also move, the solver caches frequently used current-generation amplitudes and replaces that cache between synchronous sweeps. No storage setting changes precision or truncation thresholds.
+
+AO transfer counters are cumulative through the named stage. Use the last
+reported AO counters when totaling traffic. CC factors, W/V and T₃ have
+separate counters. Resident payload excludes temporary transformation and
+worker buffers, which enter the workspace estimate. A disk-backed store can
+have resident cache hits. I/O times sum individual transfers across workers.
 
 </details>
 
@@ -758,6 +781,23 @@ See the [DLPNO-CCSD implementation notes and benchmarks](docs/dlpno-ccsd-t.md#4-
 
 <details>
 <summary>Local triples screening errors and resource use</summary>
+
+To compare two builds, save a baseline executable and run the following
+command from the repository root. Keep the compiler, backend and CPU
+affinity fixed and run without competing jobs.
+
+```sh
+python3 test/benchmark_dlpno_triples.py build/TSCF --compare build/storage-base \
+    --systems water methane dimer --threads 4 --repeat 3
+```
+
+The benchmark alternates the binaries and reports median wall time and
+peak RSS. It rejects total energy differences above 1e−10 Eh. Full CLI
+logs in `build/storage-comparison` include stage timings, transfer counters
+and scratch size sampled every 20 ms. Sampling can miss short-lived files.
+Use `--ri 1 --full 0 --systems trimer` for a larger screened RI case.
+Use `--storage Disk` to compare forced scratch against the baseline.
+Choose a separate `--logs` directory to keep results from different runs.
 
 The [triples benchmark](test/benchmark_dlpno_triples.py) compares NormalPNO
 with full domains at fixed integral type and Boys orbitals. Each setting ran

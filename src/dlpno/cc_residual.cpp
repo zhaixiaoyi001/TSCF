@@ -80,7 +80,7 @@ struct Sweep {
   // Accumulates the occupied and virtual Fock dressing and local ladders.
   // For each factor row the transformed virtual bra is a - sum_k t_k^a k,
   // and the transformed occupied ket is i + sum_b t_i^b b.
-  void dress(const Pair& p, const LocalStore& store) {
+  void dress(const Pair& p, const LocalStore& store, std::vector<double>& buffer) {
     auto& z = data[p.id];
     const Index r = p.energies.size(), n = p.neighbors.size(), m = n + r;
     const Index u = row(p, p.i), v = row(p, p.j);
@@ -98,49 +98,56 @@ struct Sweep {
       d.a = Vector::Zero(r);
       d.b = Matrix::Zero(n, r);
     }
-    Matrix buffer;
-    const auto& factors = store.factors(p, buffer);
     const Matrix uik = spin(t2);
-    for (Index q = 0; q < factors.rows(); ++q) {
-      const Eigen::Map<const Matrix> right(factors.row(q).data(), m, m);
-      const Matrix left = store.ri() ? Matrix(right) : store.bra(p, q);
-      const auto lo = left.topLeftCorner(n, n);
-      const auto ro = right.topLeftCorner(n, n);
-      const auto lx = left.topRightCorner(n, r);
-      const auto rx = right.topRightCorner(n, r);
-      const auto lv = left.bottomRightCorner(r, r);
-      const auto rv = right.bottomRightCorner(r, r);
-      const double charge = rx.cwiseProduct(s).sum();
-      const Matrix sx = s.transpose() * rx;
-      const Matrix xs = lx * s.transpose();
-      if (!p.weak) {
-        const Matrix lvv = lv - s.transpose() * lx, rvv = rv - sx;
-        const Vector li = lo.col(u) + xs.col(u);
-        const Vector rj = ro.col(v) + rx * s.row(v).transpose();
-        const Vector ai = lx.row(u).transpose() + lv * s.row(u).transpose() - s.transpose() * li;
-        const Vector bj = rx.row(v).transpose() + rv * s.row(v).transpose() - s.transpose() * rj;
-        z.ladder.noalias() += ai * bj.transpose();
-        z.ladder.noalias() += lvv * t2 * rvv.transpose();
-        z.beta.noalias() += li * rj.transpose();
-        z.beta.noalias() += lx * t2 * rx.transpose();
-        z.fov.noalias() += 2 * charge * lx - xs * rx;
-        z.fvv.noalias() += 2 * charge * lv - lv * sx;
-        if (u == v)
-          z.fai.noalias() += 2 * charge * lx.row(u).transpose() - lv * (s.transpose() * ro.col(u));
+    // Shapes are fixed for this pair. Keep the dressing scratch across
+    // rows and borrow both RI legs directly from the same whitened row.
+    Matrix bra, sx(r, r), xs(n, n), correction(r, r), lvv, rvv;
+    if (!store.ri()) bra.resize(m, m);
+    Vector li, rj, ai, bj;
+    store.rows(p, buffer, [&](Index first, Index count, const double* data) {
+      for (Index q = 0; q < count; ++q) {
+        const Eigen::Map<const Matrix> right(data + q * m * m, m, m);
+        if (!store.ri()) store.bra(p, first + q, bra);
+        const Eigen::Map<const Matrix> left(store.ri() ? right.data() : bra.data(), m, m);
+        const auto lo = left.topLeftCorner(n, n);
+        const auto ro = right.topLeftCorner(n, n);
+        const auto lx = left.topRightCorner(n, r);
+        const auto rx = right.topRightCorner(n, r);
+        const auto lv = left.bottomRightCorner(r, r);
+        const auto rv = right.bottomRightCorner(r, r);
+        const double charge = rx.cwiseProduct(s).sum();
+        sx.noalias() = s.transpose() * rx;
+        xs.noalias() = lx * s.transpose();
+        if (!p.weak) {
+          lvv.noalias() = lv - s.transpose() * lx;
+          rvv = rv - sx;
+          li = lo.col(u) + xs.col(u);
+          rj = ro.col(v) + rx * s.row(v).transpose();
+          ai = lx.row(u).transpose() + lv * s.row(u).transpose() - s.transpose() * li;
+          bj = rx.row(v).transpose() + rv * s.row(v).transpose() - s.transpose() * rj;
+          z.ladder.noalias() += ai * bj.transpose();
+          z.ladder.noalias() += lvv * t2 * rvv.transpose();
+          z.beta.noalias() += li * rj.transpose();
+          z.beta.noalias() += lx * t2 * rx.transpose();
+          z.fov.noalias() += 2 * charge * lx - xs * rx;
+          z.fvv.noalias() += 2 * charge * lv - lv * sx;
+          if (u == v)
+            z.fai.noalias() += 2 * charge * lx.row(u).transpose() - lv * (s.transpose() * ro.col(u));
+        }
+        for (int rev = 0; rev <= (u != v); ++rev) {
+          auto& d = z.side[rev];
+          const Index i = rev ? v : u, k = rev ? u : v;
+          d.foo += 2 * charge * lo(i, k) - xs.row(i).dot(ro.col(k));
+          correction = xs(k, i) * rv - lo(i, k) * sx;
+          d.gamma += correction;
+          d.delta -= correction;
+          d.delta.noalias() += 2 * (lv * s.row(i).transpose() - s.transpose() * lo.col(i)) * rx.row(k);
+          d.b.noalias() += lo.col(i) * rx.row(k);
+          if (rev) d.a.noalias() += rv * (uik.transpose() * lx.row(k).transpose());
+          else d.a.noalias() += rv * (uik * lx.row(k).transpose());
+        }
       }
-      for (int rev = 0; rev <= (u != v); ++rev) {
-        auto& d = z.side[rev];
-        const Index i = rev ? v : u, k = rev ? u : v;
-        d.foo += 2 * charge * lo(i, k) - xs.row(i).dot(ro.col(k));
-        const Matrix correction = xs(k, i) * rv - lo(i, k) * sx;
-        d.gamma += correction;
-        d.delta -= correction;
-        d.delta.noalias() += 2 * (lv * s.row(i).transpose() - s.transpose() * lo.col(i)) * rx.row(k);
-        d.b.noalias() += lo.col(i) * rx.row(k);
-        if (rev) d.a.noalias() += rv * (uik.transpose() * lx.row(k).transpose());
-        else d.a.noalias() += rv * (uik * lx.row(k).transpose());
-      }
-    }
+    });
     // Singles already subtract T1 * Fov * T1 through occupied(). Use the
     // partially dressed virtual block here to count this term exactly once.
     if (u == v) z.fai.noalias() += z.fvv * s.row(u).transpose();
@@ -244,7 +251,8 @@ LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
   result.singles.resize(foo.rows());
   result.doubles.resize(count);
   parallel_ranges(count, workers, [&](auto begin, auto end, int) {
-    for (auto id = begin; id < end; ++id) sweep.dress(graph.pairs[id], store);
+    std::vector<double> buffer;
+    for (auto id = begin; id < end; ++id) sweep.dress(graph.pairs[id], store, buffer);
   });
   for (const auto& p : graph.pairs) {
     foo(p.i, p.j) = sweep.occupied(p.i, p.j);

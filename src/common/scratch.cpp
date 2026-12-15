@@ -90,15 +90,14 @@ ScratchDirectory::~ScratchDirectory() {
 ScratchVolumes::ScratchVolumes(const ScratchDirectory& directory, std::string prefix)
     : directory_(directory), prefix_(std::move(prefix)) {}
 
-ScratchVolumes::~ScratchVolumes() {
-  for (const auto& volume : open_volumes_) ::close(volume.fd);
-}
+ScratchVolumes::~ScratchVolumes() = default;
 
 std::filesystem::path ScratchVolumes::path(std::size_t volume) const {
   return directory_.path() / (prefix_ + "-" + std::to_string(volume) + ".bin");
 }
 
-int ScratchVolumes::open(std::size_t volume, bool writing) {
+std::shared_ptr<int> ScratchVolumes::open(std::size_t volume, bool writing) {
+  std::lock_guard<std::mutex> lock(descriptors_);
   // Keep recently used descriptors open across blocks and evict the oldest
   // entry when opening another volume would exceed the descriptor budget.
   const auto found = std::find_if(open_volumes_.begin(), open_volumes_.end(),
@@ -109,22 +108,25 @@ int ScratchVolumes::open(std::size_t volume, bool writing) {
     open_volumes_.splice(open_volumes_.begin(), open_volumes_, found);
   } else {
     if (open_volumes_.size() == max_open_volumes) {
-      ::close(open_volumes_.back().fd);
       open_volumes_.pop_back();
     }
     const auto file = path(volume);
-    open_volumes_.push_front({volume, -1, false});
+    auto descriptor = std::shared_ptr<int>(new int(-1), [](int* fd) {
+      if (*fd >= 0) ::close(*fd);
+      delete fd;
+    });
+    open_volumes_.push_front({volume, descriptor, false});
     const int fd = ::open(file.c_str(), O_RDWR | O_CLOEXEC | (writing ? O_CREAT : 0), 0600);
     if (fd < 0) {
       const int error = errno;
       open_volumes_.pop_front();
       io_error(writing ? "opening for write" : "opening for read", file, error);
     }
-    open_volumes_.front().fd = fd;
+    *descriptor = fd;
   }
   auto& entry = open_volumes_.front();
   if (!writing && !entry.advised_for_reads) {
-    ::posix_fadvise(entry.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
+    ::posix_fadvise(*entry.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
     entry.advised_for_reads = true;
   }
   return entry.fd;
@@ -137,11 +139,12 @@ void ScratchVolumes::write(ScratchBlock block, std::size_t offset, const double*
     throw std::out_of_range("scratch write exceeds its block");
   const auto start = Clock::now();
   const auto file = path(block.volume);
-  const int fd = open(block.volume, true);
+  const auto fd = open(block.volume, true);
   transfer_all(reinterpret_cast<const char*>(data), bytes, block.offset + offset,
                [fd](const char* buffer, std::size_t size, off_t position) {
-                 return ::pwrite(fd, buffer, size, position);
+                 return ::pwrite(*fd, buffer, size, position);
                }, "writing", file);
+  std::lock_guard<std::mutex> lock(counters_);
   io_.bytes_written = checked_sum(io_.bytes_written, bytes);
   io_.seconds += std::chrono::duration<double>(Clock::now() - start).count();
 }
@@ -149,11 +152,12 @@ void ScratchVolumes::write(ScratchBlock block, std::size_t offset, const double*
 void ScratchVolumes::read(ScratchBlock block, double* data) {
   const auto start = Clock::now();
   const auto file = path(block.volume);
-  const int fd = open(block.volume, false);
+  const auto fd = open(block.volume, false);
   transfer_all(reinterpret_cast<char*>(data), block.size, block.offset,
                [fd](char* buffer, std::size_t size, off_t position) {
-                 return ::pread(fd, buffer, size, position);
+                 return ::pread(*fd, buffer, size, position);
                }, "reading", file);
+  std::lock_guard<std::mutex> lock(counters_);
   io_.bytes_read = checked_sum(io_.bytes_read, block.size);
   io_.seconds += std::chrono::duration<double>(Clock::now() - start).count();
 }
@@ -161,7 +165,6 @@ void ScratchVolumes::read(ScratchBlock block, double* data) {
 void ScratchVolumes::release(std::size_t volume) {
   for (auto it = open_volumes_.begin(); it != open_volumes_.end(); ++it) {
     if (it->index == volume) {
-      ::close(it->fd);
       open_volumes_.erase(it);
       break;
     }

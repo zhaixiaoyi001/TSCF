@@ -29,6 +29,21 @@ struct FormatProgress {
   std::ostream& output;
   bool debug;
 
+  // AO counters are cumulative through the named stage, including migration.
+  void storage(const char* name, const DlpnoStorageStats& s) const {
+    if (!s.logical) return;
+    output << name << " = " << (s.disk ? "disk" : "memory");
+    if (s.disk && s.automatic) output << " (automatic, memory budget)";
+    output << ", logical / resident bytes " << s.logical << " / " << s.resident;
+    if (s.block_rows) output << ", block rows " << s.block_rows;
+    output << ", bytes read / written " << s.read << " / " << s.written
+           << ", I/O " << s.seconds << " s";
+    if (s.hits || s.misses)
+      output << ", cache hits " << s.hits << " / " << s.hits + s.misses << " ("
+             << 100.0 * s.hits / (s.hits + s.misses) << "%)";
+    output << '\n';
+  }
+
   // Reports estimated peak and its components in the units used by %mem.
   void operator()(const MemoryEstimate& event) const {
     const auto flags = output.flags();
@@ -271,6 +286,10 @@ struct FormatProgress {
     if (e.cache_bytes)
       output << "RI cache bytes " << e.cache_bytes << ", metric " << e.cache_metric_seconds
              << " s, AO three-center " << e.cache_three_center_seconds << " s\n";
+    storage("Packed AO through MP2", e.ao);
+    if (!e.ao.logical) output << "Local MP2 needs no scratch\n";
+    output << "MP2 transform workers " << e.workers << ", tile " << e.tile
+           << ", pair batch " << e.batch << '\n';
     output << "PNO-MP2 transform " << e.transform_seconds << " s, PNO construction "
            << e.pno_seconds << " s, iterations " << e.iteration_seconds << " s\n";
   }
@@ -284,6 +303,8 @@ struct FormatProgress {
 
   // Reports stage wall times and cumulative scratch transfers.
   void operator()(const DlpnoCcsdTiming& e) const {
+    storage("Packed AO through CCSD", e.ao);
+    storage("Local CC factors", e.factors);
     output << "Local CC workers " << e.workers << ", tile " << e.tile
            << ", workspace bytes " << e.workspace_bytes << ", integral bytes "
            << e.integral_bytes << ", scratch volumes " << e.volumes << '\n'
@@ -325,6 +346,9 @@ struct FormatProgress {
 
   // Reports the peak plan and total I/O over all triples passes.
   void operator()(const DlpnoTriplesTiming& e) const {
+    storage("Packed AO through projection", e.ao);
+    storage("Triples W/V", e.numerators);
+    storage("Triples T3", e.amplitudes);
     output << "Triples workers " << e.workers << ", tile " << e.tile
            << ", workspace bytes " << e.workspace_bytes << ", scratch volumes " << e.volumes
            << "\nTriples bytes read / written = " << e.bytes_read << " / "
@@ -341,7 +365,8 @@ struct FormatProgress {
         output << name << " groups " << p.groups << ", TNO " << p.tno_seconds
                << " s, metric " << p.metric_seconds << " s, integral transform "
                << p.transform_worker_seconds << " worker-s, contraction "
-               << p.contraction_worker_seconds << " worker-s\n";
+               << p.contraction_worker_seconds << " worker-s, workers " << p.workers
+               << ", tile " << p.tile << '\n';
     };
     profile("Preliminary", e.preliminary);
     profile("Refined", e.refined);

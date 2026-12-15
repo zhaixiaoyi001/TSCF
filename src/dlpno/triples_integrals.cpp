@@ -72,7 +72,7 @@ Matrix doubles(const PairGraph& graph, const DlpnoCcsdResult& cc, const Triple& 
 // (ia|jb) T(kc) / 2. The converged RHF occupied-virtual Fock block is zero.
 // Both orientations of ij occur in the permutation sum.
 void add_terms(const Triple& p, const Matrix& g, Index first, Index i, Index j, Index k,
-               const Matrix& tjk, const Matrix& tmk, const Vector& tk, Matrix& w, Matrix& v) {
+               const Eigen::Map<const Matrix>& tjk, const Matrix& tmk, const Vector& tk, Matrix& w, Matrix& v) {
   const Index r = tk.size(), n = p.neighbors.size(), width = g.rows() / 3;
   const TripleKey stride{r * r, r, 1};
   Matrix connected(r, r);
@@ -112,48 +112,57 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
                   const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
                   TriplesProfile& profile, Index tile, TripleStore& store,
-                  std::vector<TripleBlock>& blocks, TripleState* state) {
+                  bool reuse, TripleState* state) {
   const Index r = p.energies.size(), n = p.neighbors.size(), a = occupied.rows();
   const double start = omp_get_wtime();
-  if (!source) {
-    if (tile < r) throw std::logic_error("RI triples require a complete integral block");
-    store.put(blocks.front(), project_ri(p, cache, whitening));
-  } else {
-    Matrix x(a, 3 + r), y(a, n + r);
+  Matrix x, y;
+  if (source) {
+    x.resize(a, 3 + r);
+    y.resize(a, n + r);
     for (int u = 0; u < 3; ++u) x.col(u) = occupied.col(p.key[u]);
     for (Index u = 0; u < n; ++u) y.col(u) = occupied.col(p.neighbors[u]);
     x.rightCols(r).noalias() = virtuals * p.coefficients;
     y.rightCols(r) = x.rightCols(r);
-    for (Index first = 0; first < r; first += tile) {
-      const auto width = std::min(tile, r - first);
-      store.put(blocks[first / tile],
-                transform(x.leftCols(3), y.middleCols(n + first, width), x, y, *source));
-    }
+  } else if (tile < r) {
+    throw std::logic_error("RI triples require a complete integral block");
   }
-  const double transformed = omp_get_wtime();
-  profile.transform_worker_seconds += transformed - start;
-
+  double transforms = omp_get_wtime() - start;
   Matrix w = Matrix::Zero(r, r * r), v = w;
+  std::array<Vector, 3> singles;
+  std::array<Matrix, 3> panels;
   for (int k = 0; k < 3; ++k) {
     const auto l = p.key[k];
-    const Vector tk = p.coefficients.transpose() * graph.get(l, l).coefficients * cc.singles[l];
-    Matrix tmk(n, r * r);
-    for (Index m = 0; m < n; ++m) {
-      const Matrix t = doubles(graph, cc, p, p.neighbors[m], l);
-      tmk.row(m) = Eigen::Map<const Eigen::RowVectorXd>(t.data(), r * r);
-    }
-    for (int j = 0; j < 3; ++j) {
-      if (j == k) continue;
-      const Matrix tjk = doubles(graph, cc, p, p.key[j], l);
-      Matrix buffer;
-      for (Index first = 0; first < r; first += tile) {
-        const auto width = std::min(tile, r - first);
-        const auto& g = store.get(blocks[first / tile], buffer, 3 * width, (3 + r) * (n + r));
-        add_terms(p, g, first, 3 - j - k, j, k, tjk, tmk, tk, w, v);
+    singles[k] = p.coefficients.transpose() * graph.get(l, l).coefficients * cc.singles[l];
+  }
+  for (Index first = 0; first < r; first += tile) {
+    const auto width = std::min(tile, r - first);
+    const double begin = omp_get_wtime();
+    const Matrix g = source ? transform(x.leftCols(3), y.middleCols(n + first, width), x, y, *source)
+                            : project_ri(p, cache, whitening);
+    transforms += omp_get_wtime() - begin;
+    for (int k = 0; k < 3; ++k) {
+      const auto l = p.key[k];
+      auto& tmk = panels[reuse ? k : 0];
+      if (!reuse || !first) {
+        tmk.resize(n, r * r);
+        for (Index m = 0; m < n; ++m) {
+          const Matrix t = doubles(graph, cc, p, p.neighbors[m], l);
+          tmk.row(m) = Eigen::Map<const Eigen::RowVectorXd>(t.data(), r * r);
+        }
+      }
+      // Every occupied edge of this triangle belongs to the neighborhood.
+      // Borrow the corresponding oriented doubles from the packed panel.
+      for (int j = 0; j < 3; ++j) {
+        if (j == k) continue;
+        const auto it = std::find(p.neighbors.begin(), p.neighbors.end(), p.key[j]);
+        if (it == p.neighbors.end()) throw std::logic_error("Missing triangle edge");
+        const Eigen::Map<const Matrix> tjk(tmk.row(it - p.neighbors.begin()).data(), r, r);
+        add_terms(p, g, first, 3 - j - k, j, k, tjk, tmk, singles[k], w, v);
       }
     }
   }
-  blocks.clear();
+  profile.transform_worker_seconds += transforms;
+  for (auto& panel : panels) panel.resize(0, 0);
   Matrix t(r, r * r);
   const auto& e = p.energies;
   for (Index u = 0; u < r; ++u)
@@ -166,7 +175,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
     store.put(state->v, std::move(v));
     store.put(state->amplitudes[0], std::move(t));
   }
-  profile.contraction_worker_seconds += omp_get_wtime() - transformed;
+  profile.contraction_worker_seconds += omp_get_wtime() - start - transforms;
 }
 
 }  // namespace tscf::detail

@@ -167,6 +167,9 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
   auto& timing = result.timing;
   auto mp2 = options.mp2;
   mp2.prepare_cc = true;
+  mp2.storage = options.storage_mode();
+  mp2.scratch_directory = options.scratch_directory;
+  mp2.volume_bytes = options.volume_bytes;
   const double start = omp_get_wtime();
   std::unique_ptr<CorrelationIntegrals> fit;
   result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples, &fit);
@@ -178,6 +181,7 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     detail::LocalStore store(ao, ref, options, graph, result, progress,
                              triples ? triples->bytes() : 0, fit.get());
     if (triples) triples->fit = std::move(fit);
+    else fit.reset();  // The final AO access was in LocalStore construction.
     const detail::ScopedThreads team(timing.workers);
     const double built = omp_get_wtime();
     timing.integral_seconds = built - prepared;

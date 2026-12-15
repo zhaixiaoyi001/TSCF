@@ -11,6 +11,9 @@
 
 namespace tscf {
 
+// Shared by all local correlation stages. SCF chooses its own backend.
+enum class DlpnoStorageMode { automatic, memory, disk };
+
 struct DlpnoOptions {
   bool frozen_core = true;
   bool localize = true;  // Foster–Boys, otherwise retain canonical orbitals.
@@ -77,6 +80,10 @@ struct DlpnoMp2Options {
   double denominator_threshold = 1e-12;
   std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
   CorrelationIntegralOptions integrals;
+  DlpnoStorageMode storage = DlpnoStorageMode::automatic;
+  // For standalone MP2. CC jobs use the enclosing CC scratch settings.
+  std::filesystem::path scratch_directory = "tmp";
+  std::size_t volume_bytes = std::size_t{4} << 30;
   // Zero domain and screening thresholds preserve the full-domain C++ path.
   double t_cut_do = 0, t_cut_mkn = 0, t_cut_do_ij = 0, t_cut_pre = 0;
   double t_cut_do_pre = 0.03;
@@ -143,7 +150,9 @@ struct DlpnoCcsdOptions {
   double energy_convergence = 1e-9, r1_convergence = 1e-7, r2_convergence = 1e-7;
   double denominator_threshold = 1e-12;
   std::filesystem::path scratch_directory = "tmp";
-  bool force_disk = false;
+  bool force_disk = false;  // Legacy alias, incompatible with mp2.storage == memory.
+  // Resolves the legacy flag before starting any calculation.
+  DlpnoStorageMode storage_mode() const;
   std::size_t volume_bytes = std::size_t{4} << 30;
 };
 

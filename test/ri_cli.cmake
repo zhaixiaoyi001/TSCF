@@ -54,3 +54,8 @@ if(RI_LIMIT LESS 6)
     string(REPLACE "cc-pVDZ/C" "cc-pV5Z/C" high "${water}")
     job(high "${high}" 1 "atom 1 O cc-pV5Z/C requires l=6, build limit ${RI_LIMIT}" "TSCF_LIBINT2_RI_MAX_AM=6")
 endif()
+
+string(REPLACE "0 1" "%DLPNO\nStorage Disk\n%end\n0 1" spilled "${local}")
+job(spilled "${spilled}" 0 "Packed AO through MP2 = disk" "-0[.]20159251")
+string(REPLACE "0 1" "%DLPNO\nStorage Disk\n%end\n0 1" direct "${four}")
+job(direct "${direct}" 0 "Local MP2 needs no scratch")

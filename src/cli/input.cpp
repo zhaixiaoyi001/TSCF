@@ -259,7 +259,12 @@ void read_local(Input& input, Job& job) {
     }
     if (t.size() != 2) input.fail("expected a DLPNO keyword and value");
     const auto& value = t[1];
-    if (job.local_triples && (key == "mintnos" || key == "triplesmaxweakpairs")) {
+    if (key == "storage") {
+      if (value == "auto") o.storage = DlpnoStorageMode::automatic;
+      else if (value == "memory") o.storage = DlpnoStorageMode::memory;
+      else if (value == "disk") o.storage = DlpnoStorageMode::disk;
+      else input.fail("Storage expects Auto, Memory or Disk");
+    } else if (job.local_triples && (key == "mintnos" || key == "triplesmaxweakpairs")) {
       const int n = parse_integer<int>(input, value, "expected an integer triples setting");
       if (key == "mintnos") {
         if (n < 1) input.fail("MinTNOs must be positive");
@@ -531,6 +536,7 @@ Job read_job(const std::filesystem::path& filename) {
   }
   const bool coupled_cluster = local_cc || job.method == Method::ccsd || job.method == Method::ccsd_t;
   job.rhf.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";
+  if (local) job.local.ccsd.mp2.scratch_directory = job.rhf.scratch_directory;
   if (coupled_cluster) job.ccsd.scratch_directory = job.rhf.scratch_directory;
   job.threads = read_threads(input);
   const auto requested_memory = read_memory(input);

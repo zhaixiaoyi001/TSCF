@@ -80,20 +80,38 @@ Matrix project(const Matrix& overlap, const Matrix& t) {
   return result;
 }
 
-// Looks up a single substitution and restores the target axis order after
-// projection. Stable sorting preserves the order of repeated indices.
-void subtract_neighbor(Matrix& residual, const Triple& p, TripleKey key, double f,
+// Visits surviving substitutions in equation order. Stable sorting preserves
+// virtual-axis orientation even when two occupied indices coincide.
+template<class Visit>
+void substitutions(const Triple& p, const Matrix& fock, double cutoff,
+                   const std::vector<Triple>& triples, Visit visit) {
+  for (int axis = 0; axis < 3; ++axis) {
+    const auto i = p.key[axis];
+    for (auto m : p.neighbors) {
+      const double f = fock(i, m);
+      if (m == i || f == 0 || std::abs(f) < cutoff) continue;
+      auto key = p.key;
+      key[axis] = m;
+      TripleKey order{0, 1, 2};
+      std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return key[a] < key[b]; });
+      const TripleKey sorted{key[order[0]], key[order[1]], key[order[2]]};
+      const auto q = std::lower_bound(triples.begin(), triples.end(), sorted,
+                                      [](const Triple& x, TripleKey y) { return x.key < y; });
+      if (q != triples.end() && q->key == sorted)
+        visit(TripleNeighbor{size_t(q - triples.begin()), order, f});
+    }
+  }
+}
+
+// Projects one amplitude cube and restores the target axis order.
+void subtract_neighbor(Matrix& residual, const Triple& p, const TripleNeighbor& edge,
                        const std::vector<Triple>& triples, const std::vector<TripleState>& state,
                        TripleStore& store, int current) {
-  TripleKey order{0, 1, 2};
-  std::stable_sort(order.begin(), order.end(), [&](Index a, Index b) { return key[a] < key[b]; });
-  const TripleKey sorted{key[order[0]], key[order[1]], key[order[2]]};
-  const auto q = std::lower_bound(triples.begin(), triples.end(), sorted,
-                                  [](const Triple& x, TripleKey y) { return x.key < y; });
-  if (q == triples.end() || q->key != sorted) return;
+  const auto& [index, order, f] = edge;
+  const auto* q = &triples[index];
   const Index r = p.energies.size(), s = q->energies.size();
   Matrix buffer;
-  const auto& t = store.get(state[q - triples.begin()].amplitudes[current], buffer, s, s * s);
+  const auto& t = store.get(state[index].amplitudes[current], buffer, s, s * s);
   const Matrix projected = project(p.coefficients.transpose() * q->coefficients, t);
   TripleKey stride{};
   stride[order[0]] = r * r;
@@ -120,15 +138,13 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
     for (Index b = 0; b < r; ++b)
       for (Index c = 0; c < r; ++c)
         residual(a, b * r + c) += (e[a] + e[b] + e[c] - p.occupied_sum) * t(a, b * r + c);
-  for (int axis = 0; axis < 3; ++axis) {
-    const auto i = p.key[axis];
-    for (auto m : p.neighbors) {
-      const double f = fock(i, m);
-      if (m == i || f == 0 || std::abs(f) < cutoff) continue;
-      auto key = p.key;
-      key[axis] = m;
-      subtract_neighbor(residual, p, key, f, triples, state, store, current);
-    }
+  const auto subtract = [&](const TripleNeighbor& edge) {
+    subtract_neighbor(residual, p, edge, triples, state, store, current);
+  };
+  if (store.disk_amplitudes()) {
+    for (const auto& edge : state[z].accesses) subtract(edge);
+  } else {
+    substitutions(p, fock, cutoff, triples, subtract);
   }
   return residual;
 }
@@ -140,6 +156,41 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
   const size_t count = triples.size();
   std::vector<double> energies(count), rms(count);
   std::vector<char> frozen(count);
+  // Only reorder work indices. The sorted triples remain the lookup table
+  // and the reduction order. Group targets by their most reused neighbor.
+  std::vector<size_t> order, hot;
+  if (store.disk_amplitudes()) {
+    std::vector<size_t> uses(count), cluster(count);
+    order.resize(count);
+    std::iota(order.begin(), order.end(), 0);
+    for (auto z : order) {
+      auto& edges = state[z].accesses;
+      edges.reserve(checked_product(3, triples[z].neighbors.size()));
+      substitutions(triples[z], fock, o.f_cut_t, triples, [&](TripleNeighbor edge) {
+        ++uses[edge.index];
+        edges.push_back(edge);
+      });
+    }
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return uses[a] > uses[b]; });
+    auto& resident = result.timing.amplitudes.resident;
+    size_t remaining = resident;
+    for (auto z : order) {
+      const size_t r = triples[z].energies.size();
+      const auto bytes = matrix_bytes(r, checked_product(r, r));
+      if (uses[z] && bytes <= remaining) {
+        hot.push_back(z);
+        remaining -= bytes;
+      }
+      cluster[z] = count;
+      for (const auto& edge : state[z].accesses) {
+        const auto q = edge.index;
+        if (cluster[z] == count || uses[q] > uses[cluster[z]]) cluster[z] = q;
+      }
+    }
+    resident -= remaining;
+    std::stable_sort(order.begin(), order.end(),
+                     [&](auto a, auto b) { return cluster[a] < cluster[b]; });
+  }
   double previous = result.iteration_t0_energy;
   int current = 0;
   Acceleration acceleration;
@@ -148,13 +199,21 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
   bool allow_freeze = o.t_cut_iter > 0;
   while (result.iterations < o.max_iterations) {
     const auto start = omp_get_wtime();
+    // Pin only the immutable current generation. Older Chebyshev reads
+    // always see the other disk slot. Both sweeps share this snapshot.
+    for (auto z : hot) {
+      auto& block = state[z].amplitudes[current];
+      const Index r = triples[z].energies.size();
+      store.get(block, block.data, r, r * r);
+    }
     const double previous_rms = result.residual;
     const bool last = ++result.iterations == o.max_iterations;
     // Skipped blocks are copied forward. Before accepting convergence or
     // returning diagnostics, re-evaluate every skipped equation against the
     // very same old amplitudes. Resume unrestricted sweeps if necessary.
     const auto sweep = [&](bool skipped) {
-      parallel_triples(count, workers, [&](size_t z, int) {
+      parallel_triples(count, workers, [&](size_t task, int) {
+        const size_t z = order.empty() ? task : order[task];
         const auto& p = triples[z];
         const auto& e = p.energies;
         const Index r = e.size();
@@ -216,6 +275,7 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     if (allow_freeze)
       for (size_t z = 0; z < count; ++z) frozen[z] = rms[z] < o.t_cut_iter;
     previous = result.iteration_energy;
+    for (auto z : hot) state[z].amplitudes[current].data.resize(0, 0);
     current = 1 - current;
   }
 }

@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <list>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -62,8 +64,8 @@ struct ScratchIo {
   double seconds = 0.0;
 };
 
-// Provides positional I/O on one set of volumes. Access to an
-// instance is serial.
+// Concurrent positional transfers pin a descriptor until completion.
+// Call release and inspect counters only after the workers have joined.
 class ScratchVolumes {
  public:
   // Borrows a directory that must outlive this object and selects
@@ -92,7 +94,7 @@ class ScratchVolumes {
   // A cached descriptor with its volume index and read-ahead hint state.
   struct OpenVolume {
     std::size_t index;
-    int fd;
+    std::shared_ptr<int> fd;
     bool advised_for_reads;
   };
 
@@ -100,11 +102,12 @@ class ScratchVolumes {
   std::filesystem::path path(std::size_t volume) const;
   // Returns a cached or newly opened descriptor, creating the file for writes.
   // Later opens can evict the descriptor. Throws if the file cannot be opened.
-  int open(std::size_t volume, bool writing);
+  std::shared_ptr<int> open(std::size_t volume, bool writing);
 
   const ScratchDirectory& directory_;
   std::string prefix_;
   std::list<OpenVolume> open_volumes_;
+  std::mutex descriptors_, counters_;
   ScratchIo io_;
 };
 

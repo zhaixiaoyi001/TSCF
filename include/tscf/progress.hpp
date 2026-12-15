@@ -167,9 +167,20 @@ struct DlpnoIteration {
   double energy, energy_change, update_norm, elapsed_seconds;
 };
 
+// Cumulative counters for one local store. Resident bytes include its cache.
+struct DlpnoStorageStats {
+  std::size_t logical = 0, resident = 0, read = 0, written = 0;
+  std::size_t hits = 0, misses = 0, block_rows = 0;
+  double seconds = 0;
+  bool disk = false, automatic = false;
+};
+
 // Wall times and estimated workspace peaks. Projection is a subset of
 // iteration time, measured as the sum of per-sweep maximum worker times.
 struct DlpnoTiming {
+  DlpnoStorageStats ao;
+  int workers = 0;
+  std::size_t tile = 0, batch = 0;
   double cache_metric_seconds = 0, cache_three_center_seconds = 0;
   std::size_t cache_bytes = 0;
   double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
@@ -189,6 +200,7 @@ struct DlpnoCcsdIteration {
 
 // Includes the CC integral store and the actual team and transform tile.
 struct DlpnoCcsdTiming {
+  DlpnoStorageStats ao, factors;
   double mp2_seconds = 0, integral_seconds = 0, iteration_seconds = 0, io_seconds = 0;
   std::size_t workspace_bytes = 0, integral_bytes = 0, volumes = 0;
   std::size_t bytes_read = 0, bytes_written = 0, tile = 0;
@@ -213,6 +225,8 @@ struct DlpnoTriplesIteration {
 
 // Caller wall times and summed worker times for one triples pass.
 struct TriplesProfile {
+  int workers = 0;
+  std::size_t tile = 0;
   double tno_seconds = 0, metric_seconds = 0;
   double transform_worker_seconds = 0, contraction_worker_seconds = 0;
   std::size_t groups = 0;
@@ -227,6 +241,7 @@ struct TriplesDispatch {
 
 // Peak estimated workspace across passes and cumulative scratch traffic.
 struct DlpnoTriplesTiming {
+  DlpnoStorageStats ao, numerators, amplitudes;
   TriplesProfile preliminary, refined, coupled;
   double orbital_cache_seconds = 0;
   std::size_t orbital_cache_bytes = 0, sampled = 0, sample_hits = 0;

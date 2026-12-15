@@ -6,6 +6,7 @@
 
 namespace tscf {
 
+struct DlpnoMp2Options;
 namespace detail { class RiIntegrals; }
 
 class CorrelationIntegrals {
@@ -20,6 +21,19 @@ class CorrelationIntegrals {
   // Builds the full Coulomb metric and packed AO three-center cache for a
   // local RI job. Requires a full domain. Throws if the budget is insufficient.
   void cache_ao(int workers, std::size_t available, DlpnoTiming& timing);
+  // Uses the local storage policy and scratch root. May stream packed rows.
+  void cache_ao(int workers, std::size_t available, DlpnoTiming& timing,
+                const DlpnoMp2Options& options, bool triples);
+  // Drops optional hot blocks or migrates resident rows under Auto.
+  bool shrink_ao();
+  // Assigns surplus workspace to the packed row cache, returning bytes added.
+  std::size_t grow_ao(std::size_t surplus);
+  // Reports cumulative packed-row traffic and current residency.
+  DlpnoStorageStats ao_stats() const;
+  // Discards a completed atom during the final projection.
+  void release_atom(Eigen::Index atom);
+  // Returns individually releasable in-memory payload for one atom.
+  std::size_t atom_bytes(Eigen::Index atom) const;
   // Releases packed AO rows after projection, retaining the full metric.
   void release_ao();
   // Returns current dense cache storage, excluding the active local factor.

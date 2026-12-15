@@ -4,11 +4,11 @@
 
 #include "pairs.hpp"
 #include "tscf/correlation_integrals.hpp"
+#include "common/array_size.hpp"
 #include "common/scratch.hpp"
 #include "integrals/ao2mo.hpp"
 
 #include <map>
-#include <mutex>
 
 namespace tscf::detail {
 
@@ -49,12 +49,26 @@ class LocalStore {
   LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& options,
              PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
              size_t retained_bytes = 0, CorrelationIntegrals* shared = nullptr);
-  // Returns the retained factor rows or loads them into a worker's buffer.
-  const Matrix& factors(const Pair& p, Matrix& buffer) const;
+  // Visits consecutive rows in global order. The caller reuses buffer
+  // across all pairs on one worker. Pointers expire after the callback.
+  template<class Visit>
+  void rows(const Pair& p, std::vector<double>& buffer, Visit visit) const {
+    const auto& b = blocks_[p.id];
+    if (!volumes_) return visit(0, b.rows, b.factors.data());
+    size_t location = 0, offset = 0;
+    for (Index first = 0; first < b.rows; first += block_rows_) {
+      const auto count = std::min(block_rows_, b.rows - first);
+      const size_t elements = checked_product(count, b.cols);
+      if (buffer.capacity() < elements) std::vector<double>().swap(buffer);
+      buffer.resize(elements);
+      read(b, location, offset, buffer);
+      visit(first, count, buffer.data());
+    }
+  }
   // Borrows exact mixed-domain J,K terms for a strong target.
   const Matrix& cross(const Pair& p) const { return blocks_[p.id].cross; }
-  // Returns a symmetric AO product for the untransformed four-center leg.
-  Matrix bra(const Pair& p, Index row) const;
+  // Writes a symmetric AO product for the untransformed four-center leg.
+  void bra(const Pair& p, Index row, Matrix& left) const;
   // True for a symmetric (whitened) factorization.
   bool ri() const { return !source_; }
   // Copies final cumulative scratch counters after all workers join.
@@ -66,7 +80,10 @@ class LocalStore {
   std::unique_ptr<AoPairSource> source_;
   std::unique_ptr<ScratchDirectory> directory_;
   std::unique_ptr<ScratchVolumes> volumes_;
-  mutable std::mutex io_;
+  Index block_rows_ = 0;
+  // Advances a byte cursor across split volumes, even within a single row.
+  void read(const LocalBlock& block, size_t& location, size_t& offset,
+            std::vector<double>& buffer) const;
 };
 
 struct LocalResidual {

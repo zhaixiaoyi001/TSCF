@@ -4,6 +4,7 @@
 #include "tscf/integrals.hpp"
 #include <libint2/basis.h>
 #include <utility>
+#include "packed_rows.hpp"
 
 namespace tscf::detail {
 
@@ -38,6 +39,10 @@ class RiIntegrals {
 
   // The local correlation driver owns cache construction and release.
   Matrix full_metric, packed_ao;
+  std::unique_ptr<PackedRows> packed_rows;
+  // Generates only selected local auxiliary rows, even within a shell.
+  Matrix packed_range(std::size_t first, std::size_t width, int workers,
+                      std::size_t begin, std::size_t count) const;
   // Lists global auxiliary rows for the selected shells in contraction order.
   std::vector<Eigen::Index> rows() const;
   // Removes the local factor without changing the selected shells.
