@@ -40,6 +40,45 @@ double boys_angle(const Moments& moments, Index i, Index j) {
   return 0.25 * std::atan2(y, x);
 }
 
+// Applies one plane rotation to the moments and the accumulated orbital transform.
+void rotate(Moments& moments, Matrix& transform, Index i, Index j, double angle) {
+  if (angle == 0) return;
+  const Eigen::JacobiRotation<double> rotation(std::cos(angle), -std::sin(angle));
+  transform.applyOnTheRight(i, j, rotation);
+  for (auto& m : moments) {
+    m.applyOnTheRight(i, j, rotation);
+    m.applyOnTheLeft(i, j, rotation.transpose());
+  }
+}
+
+// Accelerates a slowly decaying mode after ordinary sweeps have damped the
+// faster modes. For successive angle vectors p and q with q ≈ ρp, the remaining
+// geometric tail is ρq/(1-ρ). Fit its multiplier by least squares against p-q.
+// Limit the step and accept only an increase in the actual centered objective.
+double extrapolate(Moments& moments, Matrix& transform, const Matrix& angles,
+                   double largest, double current) {
+  double dot = 0, norm = 0;
+  const Index n = angles.rows();
+  for (Index i = 0; i < n; ++i)
+    for (Index j = i + 1; j < n; ++j) {
+      const double difference = angles(j, i) - angles(i, j);
+      dot += angles(i, j) * difference;
+      norm += difference * difference;
+    }
+  if (norm == 0 || dot <= norm || largest == 0) return 0;
+  const double scale = std::min(dot / norm, 0.2 / largest);
+  if (scale <= 1) return 0;
+  Moments trial = moments;
+  Matrix trial_transform = transform;
+  for (Index i = 0; i < n; ++i)
+    for (Index j = i + 1; j < n; ++j)
+      rotate(trial, trial_transform, i, j, scale * angles(i, j));
+  if (objective(trial) <= current) return 0;
+  moments.swap(trial);
+  transform.swap(trial_transform);
+  return scale * largest;
+}
+
 // Updates the rotation and records complete cyclic sweeps. Subtract the common
 // centroid so translating the molecule cannot relax the relative stopping test.
 void localize(const AoIntegrals& ao, const Matrix& initial, const DlpnoOptions& options,
@@ -54,22 +93,32 @@ void localize(const AoIntegrals& ao, const Matrix& initial, const DlpnoOptions& 
     offset += n * center * center;
   }
   double previous = objective(moments);
+  // Keep the last two angle vectors in opposite triangles. Leave enough
+  // ordinary sweeps between trials for the slow mode to re-emerge.
+  constexpr int period = 12;
+  Matrix angles;
   for (int sweep = 0; sweep < options.loc_max_iter; ++sweep) {
+    const bool trial = sweep % period == period - 1;
+    const bool record = sweep % period == period - 2;
+    if (record) angles.resize(n, n);
     double largest = 0;
     for (Index i = 0; i < n; ++i) {
       for (Index j = i + 1; j < n; ++j) {
         const double angle = boys_angle(moments, i, j);
-        if (angle == 0) continue;
+        if (record) angles(j, i) = angle;
+        if (trial) angles(i, j) = angle;
         largest = std::max(largest, std::abs(angle));
-        const Eigen::JacobiRotation<double> rotation(std::cos(angle), -std::sin(angle));
-        result.rotation.applyOnTheRight(i, j, rotation);
-        for (auto& m : moments) {
-          m.applyOnTheRight(i, j, rotation);
-          m.applyOnTheLeft(i, j, rotation.transpose());
-        }
+        rotate(moments, result.rotation, i, j, angle);
       }
     }
-    const double current = objective(moments);
+    double current = objective(moments);
+    if (trial && largest > options.loc_tol) {
+      const double step = extrapolate(moments, result.rotation, angles, largest, current);
+      if (step > 0) {
+        largest = step;
+        current = objective(moments);
+      }
+    }
     if (!std::isfinite(current + offset))
       throw std::runtime_error("Nonfinite Boys centroid");
     result.sweeps.push_back({current + offset, largest});

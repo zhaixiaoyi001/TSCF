@@ -397,7 +397,7 @@ For standalone MP2, place individual overrides after the preset.
 | TightPNO | 5e-3 | 1e-9 | 1e-7 | 1e-5 | 1e-3 |
 | VeryTightPNO | 5e-3 | 1e-10 | 1e-8 | 1e-6 | 1e-4 |
 
-- `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`.
+- `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`. Every 12 sweeps, the solver can extrapolate slowly decaying rotations. It accepts a trial only if the centered Boys objective increases. Convergence still requires both the maximum rotation and the relative objective change to meet their tolerances.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
@@ -578,7 +578,7 @@ the job's scratch directory on normal exit and on handled calculation errors.
 
 - **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number in `debug` mode.
 - **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
-- **RI-JK** caches whitened factors Bₚ. The first exchange build sums Bₚ D Bₚᵀ for the fractional SAD density. Subsequent builds sum (Bₚ Cocc)(Bₚ Cocc)ᵀ over the full occupied space.
+- **RI-JK** caches whitened factors Bₚ. For the first exchange build, TSCF factors the fractional SAD density by atom as D = W Wᵀ and sums (Bₚ W)(Bₚ W)ᵀ. If an atomic block cannot be factored to roundoff, it evaluates Bₚ D Bₚᵀ directly. Subsequent builds use the occupied orbitals in place of W.
 - **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes or spill the cache. It releases the cache before measuring the correlation budget.
 - **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches or recompute factors. Workspace estimates exclude library buffers and process overhead.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.

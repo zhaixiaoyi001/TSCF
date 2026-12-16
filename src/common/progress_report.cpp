@@ -93,10 +93,10 @@ struct FormatProgress {
   void operator()(ScfStage stage) const {
     switch (stage) {
       case ScfStage::sad_started:
-        output << "Forming SAD initial guess\n";
+        output << "Forming SAD initial guess\n" << std::flush;
         break;
       case ScfStage::sad_completed:
-        output << "SAD initial guess complete\n\n";
+        output << "SAD initial guess complete\n\n" << std::flush;
         break;
       case ScfStage::incremental_fock_started:
         if (debug) output << "== started incremental fock build\n";
@@ -148,7 +148,8 @@ struct FormatProgress {
       output << std::setw(22) << event.relative_energy_change
              << std::setw(22) << event.normalized_commutator;
     }
-    output << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds << '\n';
+    output << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds
+           << '\n' << std::flush;
     output.flags(flags);
     output.precision(digits);
   }
@@ -219,7 +220,7 @@ struct FormatProgress {
            << " bytes, workers = " << e.workers;
     if (debug)
       output << ", " << e.pair_columns << " AO pairs/block, " << e.factor_rows << " rows/block";
-    output << ", setup " << e.setup_seconds << " s\n";
+    output << ", setup " << e.setup_seconds << " s\n" << std::flush;
   }
 
   // Reports cumulative wall times and physical scratch transfers.
@@ -230,7 +231,7 @@ struct FormatProgress {
 
   // Reports the separate correlation integral choice.
   void operator()(const CorrelationMode& e) const {
-    output << "Correlation integrals = " << (e.ri ? "RI" : "four-center") << '\n';
+    output << "Correlation integrals = " << (e.ri ? "RI" : "four-center") << '\n' << std::flush;
   }
 
   // Shows the resolved basis for each individual atom.
@@ -266,7 +267,7 @@ struct FormatProgress {
   // Reports the uncorrected energy and Jacobi update norm.
   void operator()(const DlpnoIteration& e) const {
     output << "PNO-MP2 " << e.iteration << "  " << e.energy << "  " << e.energy_change
-           << "  " << e.update_norm << '\n';
+           << "  " << e.update_norm << '\n' << std::flush;
   }
 
   // Reports elapsed wall times in seconds.
@@ -298,7 +299,7 @@ struct FormatProgress {
   void operator()(const DlpnoCcsdIteration& e) const {
     output << "DLPNO-CCSD " << e.iteration << "  E = " << e.energy << "  dE = "
            << e.energy_change << "  R1 = " << e.r1_norm << "  R2 = " << e.r2_norm
-           << "  " << e.elapsed_seconds << " s\n";
+           << "  " << e.elapsed_seconds << " s\n" << std::flush;
   }
 
   // Reports stage wall times and cumulative scratch transfers.
@@ -315,12 +316,24 @@ struct FormatProgress {
     write_timing(output, "Local CC iterations", e.iteration_seconds);
   }
 
+  // Flush progress even when a batch scheduler redirects stdout to a file.
+  void operator()(const DlpnoProgress& e) const {
+    using Stage = DlpnoProgress::Stage;
+    switch (e.stage) {
+      case Stage::screening: output << "PNO-MP2 screening domains"; break;
+      case Stage::pno: output << "PNO-MP2 construction domains"; break;
+      case Stage::cc_integrals: output << "DLPNO-CCSD integral pairs"; break;
+      case Stage::triples: output << "Local triples evaluated"; break;
+    }
+    output << " completed = " << e.completed << " / " << e.total << '\n' << std::flush;
+  }
+
   // Identifies each pass before its local metric reports.
   void operator()(const TriplesDispatch& e) const {
     using Stage = TriplesDispatch::Stage;
     const char* name = e.stage == Stage::preliminary ? "Preliminary (T0)" :
                        e.stage == Stage::refined ? "Refined (T0)" : "Local (T) setup";
-    output << name << " starting, " << e.triples << " triples, " << e.groups << " groups\n";
+    output << name << " starting, " << e.triples << " triples, " << e.groups << " groups\n" << std::flush;
   }
 
   // Prints each actual domain population and its rank range.

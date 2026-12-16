@@ -1,5 +1,6 @@
 // Screened occupied-pair MP2 and optional CC pair-space preparation.
 #include "common/workspace.hpp"
+#include "pass_progress.hpp"
 #include "pairs.hpp"
 #include "domains.hpp"
 #include "orbitals.hpp"
@@ -185,6 +186,8 @@ struct Preparation {
       insufficient_memory("PNO-MP2", ao.threads(), options.memory_bytes, retained,
                           provider.ao_stats().disk ? "disk" : "memory", "pair metadata and cache");
     std::vector<PnoPair> pairs(candidates.size());
+    using Stage = DlpnoProgress::Stage;
+    detail::PassProgress status(progress, coarse ? Stage::screening : Stage::pno, groups.size());
     for (const auto& [key, slots] : groups) {
       if (!coarse) {
         ++stats.domains;
@@ -192,6 +195,7 @@ struct Preparation {
         stats.max_paos = std::max(stats.max_paos, key.second.size());
       }
       group(key.first, key.second, slots, candidates, controls, pairs, coarse, retained);
+      status.advance();
     }
     return pairs;
   }

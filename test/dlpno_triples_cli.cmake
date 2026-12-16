@@ -8,6 +8,17 @@ read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
 job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "AutoTriplesPre = 1" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
     "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
     "[(]T0[)] correction = -0[.]0029167" "Total energy = -76[.]24089")
+# A redirected job must identify each long pass and reach its reported total.
+foreach(stage IN ITEMS "PNO-MP2 screening domains" "PNO-MP2 construction domains"
+                       "DLPNO-CCSD integral pairs" "Local triples evaluated")
+    if(NOT job_output MATCHES "${stage} completed = 0 / ([1-9][0-9]*)")
+        message(FATAL_ERROR "Missing start of ${stage}")
+    endif()
+    set(total "${CMAKE_MATCH_1}")
+    if(NOT job_output MATCHES "${stage} completed = ${total} / ${total}([^0-9]|$)")
+        message(FATAL_ERROR "Missing completion of ${stage}")
+    endif()
+endforeach()
 job(ri0 "${ri0}" 0 "PNO base preset = TightPNO" "TCutPre = 1e-07" "TCutMKNTriplesPre = 0[.]1" "TCutMKNTriples = 0[.]01"
     "[(]T0[)] correction = -0[.]0029278")
 job(t "${t}" 0 "TriplesMaxIter = 100" "TCutTNOStrongScale = 10" "TCutTNOWeakScale = 100"

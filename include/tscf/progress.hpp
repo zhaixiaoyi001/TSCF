@@ -232,6 +232,14 @@ struct TriplesProfile {
   std::size_t groups = 0;
 };
 
+// Completed work in one local correlation pass. Counts refer to domains
+// for MP2, pairs for CC integrals and individual triples for contractions.
+struct DlpnoProgress {
+  enum class Stage { screening, pno, cc_integrals, triples };
+  Stage stage;
+  std::size_t completed, total;
+};
+
 // Emitted before dispatch so streamed metric counts have a denominator.
 struct TriplesDispatch {
   enum class Stage { preliminary, refined, coupled };
@@ -261,7 +269,7 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
                                    CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
                                    CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
-                                   DlpnoSpace, DlpnoIteration, DlpnoTiming,
+                                   DlpnoSpace, DlpnoIteration, DlpnoTiming, DlpnoProgress,
                                    DlpnoCcsdIteration, DlpnoCcsdTiming,
                                    TriplesDispatch, DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
                                    CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;

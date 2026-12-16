@@ -45,6 +45,34 @@ void validate_options(const RhfOptions& options) {
       throw std::invalid_argument("RHF thresholds must be finite and positive");
 }
 
+// Factors the block-diagonal per-spin SAD as B Bᵀ for RI-JK exchange.
+// Fractional occupations enter B through their square roots. This avoids two
+// dense AO-square products per auxiliary function on the first iteration.
+// Fall back to the density contraction if a block cannot be factored to
+// roundoff. As in compute_sad_guess, each atom owns contiguous shells.
+Matrix sad_factors(const AoIntegrals& ao, const Matrix& density) {
+  const auto& basis = ao.basis();
+  const auto& offsets = basis.shell2bf();
+  Matrix factors = Matrix::Zero(density.rows(), density.cols());
+  Eigen::Index rank = 0;
+  for (const auto& shells : basis.atom2shell(ao.molecule().atoms)) {
+    const auto first = offsets[shells.front()];
+    const Eigen::Index size = offsets[shells.back()] + basis[shells.back()].size() - first;
+    const auto block = density.block(first, first, size, size);
+    Eigen::SelfAdjointEigenSolver<Matrix> solver(block);
+    if (solver.info() != Eigen::Success) return {};
+    const auto& values = solver.eigenvalues();
+    const double noise = std::numeric_limits<double>::epsilon() * size * values.maxCoeff();
+    if (values.minCoeff() < -noise) return {};
+    const Eigen::Index count = (values.array() > noise).count();
+    factors.block(first, rank, size, count) =
+        solver.eigenvectors().rightCols(count) * values.tail(count).cwiseSqrt().asDiagonal();
+    rank += count;
+  }
+  factors.conservativeResize(Eigen::NoChange, rank);
+  return factors;
+}
+
 // Measures the gradient of the current determinant and the proposed DIIS
 // step. Both MO frames are expressed in the retained orthonormal basis X.
 // The initial SAD density has no such frame, so call only from step two.
@@ -152,6 +180,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   if (progress) progress(ScfStage::sad_started);
   Matrix D = integrals.sad_guess(progress);
   if (progress) progress(ScfStage::sad_completed);
+  if (full_occupied) current_occupied = sad_factors(integrals, D);
   Matrix D_diff = D;
   Matrix F = H;
   libint2::DIIS<Matrix> diis(3, diis_history);

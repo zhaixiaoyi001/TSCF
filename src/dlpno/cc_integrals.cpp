@@ -2,6 +2,7 @@
 // (mu nu|xy) times the symmetric AO product on the other leg. An RI row
 // uses the same whitened factor on both legs. Neither requires a vvvv array.
 #include "common/workspace.hpp"
+#include "pass_progress.hpp"
 #include "cc.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "runtime/execution.hpp"
@@ -218,6 +219,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   };
   Matrix projected;
   Index offset = 0;
+  PassProgress status(progress, DlpnoProgress::Stage::cc_integrals, order.size());
   for (auto it = order.begin(); it != order.end(); ++it) {
     const auto& [atoms, id] = *it;
     const auto& p = graph.pairs[id];
@@ -289,6 +291,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
       }
       b.factors.resize(0, 0);
     }
+    status.advance();
   }
   t.volumes = layout.volume_sizes().size();
   t.factors.logical = t.integral_bytes;

@@ -177,6 +177,7 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
               << ", TriplesEnergyTol = " << t.energy_convergence
               << ", TriplesResidualTol = " << t.residual_convergence << '\n';
   }
+  output_ << std::flush;
   output_.flags(flags);
 }
 

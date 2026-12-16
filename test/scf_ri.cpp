@@ -1,5 +1,6 @@
 // Fitted RHF matrix, reference energy, post-HF and scratch regressions.
 #include "tscf/ccsd.hpp"
+#include "tscf/dlpno.hpp"
 #include "tscf/mp2.hpp"
 #include "integrals/basis_data.hpp"
 #include "integrals/ri_integrals.hpp"
@@ -8,6 +9,7 @@
 #include <Eigen/Cholesky>
 #include <cmath>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 
 namespace {
@@ -160,6 +162,44 @@ void correlation(const AoIntegrals& ao, const RhfResult& hf) {
   }
 }
 
+// Compares the first RI-JK step with the full fractional SAD contraction.
+void sad_exchange(const AoIntegrals& ao, RhfOptions options) {
+  const Matrix d = ao.sad_guess();
+  detail::RhfFock builder(ao, options, 0, {});
+  const Matrix f = ao.core_hamiltonian() + builder.contribution(d, {}, 1e-15, {});
+  const double energy = d.cwiseProduct(ao.core_hamiltonian() + f).sum() + ao.nuclear_repulsion();
+  options.max_iterations = 1;
+  near(run_rhf(ao, options).energy, energy, "fractional SAD exchange");
+}
+
+#if TSCF_RI_MAX_AM >= 5
+// MOR41 acetyl halides have a slow Boys mode that exceeded 128 cyclic
+// sweeps. Check against PySCF RI-JK energies and long cyclic Boys runs.
+void acetyl_halide(Molecule molecule, double energy, double objective) {
+  for (auto& atom : molecule.atoms) {
+    atom.x /= 0.529177210903;
+    atom.y /= 0.529177210903;
+    atom.z /= 0.529177210903;
+  }
+  const AoIntegrals ao(molecule, {"def2-TZVP"}, 4);
+  auto options = fitting(Mode::ri_jk, "def2/JK");
+  options.criteria = ScfCriteria{1e-9, 1e-9, 1e-8, 1e-8, 2e-6, 2e-6};
+  const auto ref = run_rhf(ao, options);
+  near(ref.energy, energy, "MOR41 RHF");
+  const auto local = prepare_dlpno_orbitals(ao, ref);
+  double previous = 0;
+  for (const auto& sweep : local.sweeps) {
+    check(sweep.objective >= previous - 1e-11, "MOR41 Boys monotonicity");
+    previous = sweep.objective;
+  }
+  std::cout << "MOR41 Boys " << local.sweeps.size() << " sweeps, objective "
+            << std::setprecision(15) << previous << '\n';
+  check(std::abs(previous - objective) < 1e-7, "MOR41 Boys objective");
+  check(local.sweeps.back().max_angle <= 1e-6, "MOR41 Boys angle");
+  check((local.rotation.transpose() * local.rotation).isIdentity(1e-10), "MOR41 rotation");
+}
+#endif
+
 // Uses a larger orbital basis than fitting basis to force tiled disk builds.
 // Varies both dimensions and checks successful, interrupted and failed I/O.
 void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
@@ -252,6 +292,25 @@ int main() {
   check(hf.converged && hf.integral_mode == Mode::ri_jk, "RI-JK reference");
   near(hf.energy, -76.026787275615, "water RI-JK");
   correlation(ao, hf);
+  sad_exchange(ao, jk);
+#if TSCF_RI_MAX_AM >= 5
+  acetyl_halide({{{6, 2.1092353, -1.2865331, 0.0017769},
+                  {6, 1.4781895, 0.0752809, -0.0004395},
+                  {1, 3.1956777, -1.1825244, -0.0011265},
+                  {1, 1.7719096, -1.8426244, -0.8776079},
+                  {1, 1.7763453, -1.8373208, 0.8862165},
+                  {8, 2.0119357, 1.1370977, -0.0033556},
+                  {17, -0.3498529, -0.0420299, 0.0022622}}},
+                -611.92267337761, 166.953677848);
+  acetyl_halide({{{6, 2.1561647, -1.2942745, 0.0017122},
+                  {6, 1.5544986, 0.0832198, -0.0003330},
+                  {1, 3.2462753, -1.2149070, -0.0022126},
+                  {1, 1.8008942, -1.8396849, -0.8769999},
+                  {1, 1.8072291, -1.8335597, 0.8868054},
+                  {8, 2.1128428, 1.1292877, -0.0019096},
+                  {53, -0.6844646, -0.0087355, 0.0006635}}},
+                -449.063216884011, 189.250797191);
+#endif
 #if TSCF_RI_MAX_AM >= 4
   const AoIntegrals def2(water, {"def2-svp"});
   near(run_rhf(def2, j).energy, -75.961134057929, "def2 RI-J");

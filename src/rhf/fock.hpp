@@ -16,7 +16,8 @@ class RhfFock {
   // Releases the cache, including any private scratch volumes.
   ~RhfFock();
   // Returns 2J - K. RI-JK requires the full density and matching occupied
-  // columns (empty for SAD). Other modes also accept density increments.
+  // columns or square-root weighted SAD factors. Empty columns use the full
+  // density contraction. Other modes also accept density increments.
   Matrix contribution(const Matrix& density, const Matrix& occupied, double precision,
                       const ProgressCallback& progress);
   // Returns positive J and K separately for fitted builds. Same density and

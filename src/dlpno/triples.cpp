@@ -1,6 +1,7 @@
 // Local triples driver. Retained CC edges determine the occupied graph.
 // Each pass rebuilds its PAO, fitting and natural-orbital spaces independently.
 #include "common/workspace.hpp"
+#include "pass_progress.hpp"
 #include "triples.hpp"
 #include "orbitals.hpp"
 #include "rhf/rhf_memory.hpp"
@@ -350,6 +351,7 @@ struct Pass {
     std::vector<TriplesProfile> counters(plan.workers);
     std::vector<RiPanels> panels(plan.workers);
     for (auto& panel : panels) panel.rows = plan.ri_rows;
+    PassProgress status(progress, DlpnoProgress::Stage::triples, limit - first);
     auto group = groups.begin();
     while (group != groups.end()) {
       std::vector<Matrix> factors;
@@ -367,6 +369,7 @@ struct Pass {
                      prep.orbital_cache, factors[domain], counters[id], panels[id], plan.tile, store,
                      plan.reuse, coupled ? &state[z] : nullptr);
       });
+      status.advance(tasks.size());
     }
     for (const auto& c : counters) {
       profile.transform_worker_seconds += c.transform_worker_seconds;
