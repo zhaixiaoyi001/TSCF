@@ -1,10 +1,10 @@
 # Verifies local triples dispatch, parameter scope and CLI failure behavior.
 set(suite local-triples-cli)
 include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
-file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t0.inp" t0)
-file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t0.inp" ri0)
-file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t.inp" t)
-file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
+read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd-t0.inp" t0)
+read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t0.inp" ri0)
+read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd-t.inp" t)
+read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
 job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "AutoTriplesPre = 1" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
     "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
     "[(]T0[)] correction = -0[.]0029167" "Total energy = -76[.]24089")

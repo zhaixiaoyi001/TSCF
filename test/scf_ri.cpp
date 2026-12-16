@@ -1,6 +1,7 @@
 // Fitted RHF matrix, reference energy, post-HF and scratch regressions.
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
+#include "integrals/basis_data.hpp"
 #include "integrals/ri_integrals.hpp"
 #include "rhf/fock.hpp"
 
@@ -41,12 +42,57 @@ void rejects(Work work, const std::string& message) {
 }
 
 // Uses strict thresholds so correlation also probes canonical orbital energies.
-RhfOptions fitting(Mode mode, const std::string& name) {
+RhfOptions strict_scf() {
   RhfOptions o;
   o.criteria = ScfCriteria{1e-12, 1e-11, 1e-10, 1e-10, 1e-9, 1e-9};
+  return o;
+}
+
+// Selects a fitting method and auxiliary basis for a strict RHF reference.
+RhfOptions fitting(Mode mode, const std::string& name) {
+  auto o = strict_scf();
   o.integrals.mode = mode;
   o.integrals.auxiliary.name = name;
   return o;
+}
+
+// Checks PySCF RHF energies at 1.4 bohr. Even the QZ sets fit the f profile on H.
+void def2_orbitals(const Molecule& h2, const fs::path& root) {
+  const std::pair<const char*, double> references[] = {
+      {"def2-SV(P)", -1.124568904327}, {"def2-SVP", -1.128901697491},
+      {"def2-SVPD", -1.128911798647}, {"def2-TZVP", -1.132535660872},
+      {"def2-TZVPD", -1.132668854508}, {"def2-TZVPP", -1.132964586167},
+      {"def2-TZVPPD", -1.133022639874}, {"def2-QZVP", -1.133554583106},
+      {"def2-QZVPD", -1.133562770599}, {"def2-QZVPP", -1.133554583106},
+      {"def2-QZVPPD", -1.133562770599}, {"def2-mTZVP", -1.127977938333},
+      {"def2-mTZVPP", -1.131225984455}};
+  for (const auto& [name, energy] : references) {
+    const auto result = run_rhf(AoIntegrals(h2, {name}), strict_scf());
+    check(result.converged, name);
+    near(result.energy, energy, name);
+  }
+
+  // Oxygen uses g shells here. Exercise both the f and g build profiles.
+  const Molecule oxygen{{{8, 0, 0, 0}}};
+  if (std::min({LIBINT2_MAX_AM_overlap, LIBINT2_MAX_AM_kinetic,
+                LIBINT2_MAX_AM_elecpot, LIBINT2_MAX_AM_eri}) >= 4) {
+    const auto system = detail::prepare_molecule(oxygen, {"def2-QZVPP"});
+    check(system.basis.orbitals.max_l() == 4, "missing g shells");
+  } else {
+    rejects([&] { detail::prepare_molecule(oxygen, {"def2-QZVPP"}); }, "requires l=4");
+  }
+
+  // Synthetic Molpro records test override precedence without evaluating integrals.
+  const auto path = root / "override.ecp";
+  std::ofstream(path) << "ecp,I,46,0;1;2,1,1;\necp,Th,60,0;1;2,1,1;\n";
+  for (const auto name : {"def2-mTZVP", "def2-mTZVPP"}) {
+    const auto hi = detail::prepare_molecule({{{1, 0, 0, 0}, {53, 0, 0, 3}}}, {name});
+    check(hi.electron_count == 26 && hi.basis.ecp.core_electrons[1] == 28, name);
+    rejects([&] { detail::load_molecular_basis({name}, {{90, 0, 0, 0}}); }, "%ecp for Th");
+    const BasisOptions options{name, {{"I", path.string()}, {"Th", path.string()}}};
+    const auto mixed = detail::load_molecular_basis(options, {{53, 0, 0, 0}, {90, 0, 0, 4}});
+    check(mixed.ecp.core_electrons == std::vector<int>({46, 60}), name);
+  }
 }
 
 // Computes tiny-system reference contractions in full AO pair order, using
@@ -196,6 +242,7 @@ int main() {
     const detail::ScratchDirectory impossible(suite.path(), std::numeric_limits<size_t>::max());
   }, "scratch space");
   check(fs::is_empty(suite.path()), "disk preflight cleanup");
+  def2_orbitals(h2, suite.path());
   for (const auto& o : {j, jk}) {
     matrices(hydrogen, o);
     storage(h2, o, suite.path());

@@ -16,7 +16,9 @@ On Linux, install a C++17 compiler with OpenMP support and CMake 3.18 or newer.
 CMake can build missing [dependencies](#installation) during
 configuration. For this automatic build, use CMake 3.19 or newer and install
 a C compiler, Boost headers, GMP with C++ support and Python. The first
-Libint2 build can take considerable time and disk space.
+Libint2 build can take considerable time and disk space. On machines with
+limited memory, set `CMAKE_BUILD_PARALLEL_LEVEL` **before configuring** to
+[limit Libint2 generation and compilation](#installation).
 
 Run the standard build and the [water example](test/h2o.inp) from the repository root.
 
@@ -132,6 +134,30 @@ Use one [orbital basis](basis/) on the `!` line or assign bases by element
 in `%basis`. TSCF automatically applies ECPs supplied with the selected bases.
 
 <details>
+<summary>Bundled def2 orbital bases and ECPs</summary>
+
+| Orbital basis | Atomic numbers | Maximum ℓ |
+| --- | --- | ---: |
+| def2-SV(P) | 1–86 | 3 |
+| def2-SVP, def2-TZVP, def2-TZVPP, def2-QZVP | 1–86 | 4 |
+| def2-QZVPP | 1–86 | 5 |
+| def2-SVPD, def2-TZVPD | 1–57, 72–86 | 3 |
+| def2-TZVPPD, def2-QZVPD, def2-QZVPPD | 1–57, 72–86 | 4 |
+| def2-mTZVP, def2-mTZVPP | 1–86, 90–103 | 4 |
+
+Use the exact punctuation, as in `! HF def2-SV(P)`. Names are case-insensitive.
+The table gives the maximum over all elements. Only shells on selected atoms
+count toward the Libint2 orbital limit. For example, def2-QZVPP needs f shells
+on hydrogen and g shells on oxygen. The RI limit applies separately.
+
+For Rb–Rn, each covered element uses the bundled def2-ECP unless overridden.
+For Th–Lr, def2-mTZVP and def2-mTZVPP require an explicit `%ecp` entry for each
+such element in the molecule. Selecting either basis alone does not enable
+the B97-3c or r²SCAN-3c composite method.
+
+</details>
+
+<details>
 <summary>Per-element basis sets and ECPs · hydrogen iodide example</summary>
 
 Omit the orbital basis from the header and assign each element in the geometry
@@ -236,6 +262,8 @@ anywhere in each fitting set.
 | Name | Atomic numbers | Maximum ℓ |
 | --- | --- | ---: |
 | def2/J, def2/JK | 1–86 | 6 |
+| def2-SV(P)/JK | 1–86 | 6 |
+| def2-mTZVPP/J | 1–18, 26 | 4 |
 | cc-pVDZ/JK, aug-cc-pVDZ/JK | 1, 5–10, 13–18, 31–36 | 3 |
 | cc-pVTZ/JK, aug-cc-pVTZ/JK | Same as cc-pVDZ/JK | 4 |
 | cc-pVQZ/JK, aug-cc-pVQZ/JK | Same as cc-pVDZ/JK | 5 |
@@ -251,7 +279,7 @@ anywhere in each fitting set.
 | aug-cc-pVTZ, aug-cc-pVQZ | 1–2, 4–10, 12–18, 21–36 | 6, 7 |
 | aug-cc-pV5Z | 1–10, 13–18, 21–36 | 8 |
 | cc-pV6Z, aug-cc-pV6Z | 1–2, 5–10, 13–18 | 7 |
-| def2-SVP, def2-SVPD, def2-TZVP, def2-TZVPD | 1–57, 72–86 | 5 |
+| def2-SV(P), def2-SVP, def2-SVPD, def2-TZVP, def2-TZVPD | 1–57, 72–86 | 5 |
 | def2-TZVPP, def2-TZVPPD, def2-QZVPP, def2-QZVPPD | 1–57, 72–86 | 6 |
 | def2-QZVP | 1–20, 31–38, 49–56, 81–86 | 6 |
 
@@ -574,9 +602,26 @@ The default profile checks Libint2 through g shells and second derivatives.
 For a smaller build, pass `-DTSCF_LIBINT2_F_SHELLS=ON` to check through f
 shells and first derivatives. These checks exercise integral kernels only.
 
-The build commands use all available processors by default. To set a custom
-job count for both dependency compilation and TSCF, export
-`CMAKE_BUILD_PARALLEL_LEVEL` before configuring.
+When CMake builds Libint2 from source, both integral generation and compilation
+run during `cmake -S ... -B ...`. Set the **environment variable**
+`CMAKE_BUILD_PARALLEL_LEVEL` to a positive integer on that command to limit
+both stages and other dependency builds. For example, use two jobs for
+dependencies and one for TSCF on a machine with limited memory.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build
+cmake --build build --parallel 1
+```
+
+TSCF passes the value to Libint2 as `LIBINT2_GENERATOR_JOBS` and to dependency
+builds as `--parallel`. If the variable is unset or empty, Libint2 2.14.1
+generates sources with up to eight processes and dependency compilation uses
+the detected processor count (two jobs if detection fails). Each generator
+process needs its own memory. The later `cmake --build` command controls
+TSCF compilation only. To use the same limit for both commands, run
+`export CMAKE_BUILD_PARALLEL_LEVEL=2` before configuring.
+
+For the standard installation, run the following commands.
 
 ```sh
 cmake -S . -B build-standard \
@@ -722,15 +767,17 @@ before interpreting an energy difference.
 - [Local triples tests](test/dlpno_triples.cpp) compare four-center and fitted corrections to PySCF within 1e-8 Eh for canonical, Boys and rotated occupied orbitals. They exercise repeated indices, cross-domain projections, screening and scratch I/O.
 
 To regenerate comparison values, run the following scripts in a Python
-environment with NumPy and PySCF 2.15.1. PySCF is optional for the CLI and CTest.
+environment with NumPy and PySCF 2.15.1. The SCF script also uses
+`basis_set_exchange==0.12`. The CLI and CTest require none of these Python packages.
 
 ```sh
 python3 test/reference_scf_ri.py
 python3 test/reference_dlpno_ccsd.py
 ```
 
-The [SCF script](test/reference_scf_ri.py) also verifies the ten SCF fitting
-files and evaluates post-HF energies at fixed fitted Fock. The
+The [SCF script](test/reference_scf_ri.py) verifies the def2 orbital and ECP
+records, all twelve SCF fitting files and def2-SV(P)/C. It also evaluates
+post-HF energies at fixed fitted Fock. The
 [local CCSD script](test/reference_dlpno_ccsd.py) keeps the conventional
 RHF reference fixed while changing the correlation integrals.
 
@@ -859,7 +906,8 @@ relevant to your calculation.
 <summary>Method references and basis set provenance</summary>
 
 - For local correlation, see [Riplinger and Neese (2013)](https://doi.org/10.1063/1.4773581), [Riplinger et al. (2016)](https://doi.org/10.1063/1.4939030) and [Jiang et al. (2024)](https://doi.org/10.1063/5.0219963).
-- The [SCF fitting files](basis/aux/) are Gaussian94 conversions of PySCF 2.15.1 data. The def2 sets derive from Basis Set Exchange v0.8.12, data version 1 (Turbomole 7.3). See Weigend's [Coulomb](https://pubmed.ncbi.nlm.nih.gov/16633586/) and [exchange](https://pubmed.ncbi.nlm.nih.gov/17568435/) fitting papers.
+- The def2 orbital bases, def2-ECP, def2-SV(P)-JKFIT and def2-mTZVPP-RIJ come from [Basis Set Exchange](https://www.basissetexchange.org/) 0.12, data version 1. The two modified triple-zeta files combine the orbital and def2-ECP records.
+- The remaining [SCF fitting files](basis/aux/) are Gaussian94 conversions of PySCF 2.15.1 data. The universal def2 sets derive from Basis Set Exchange v0.8.12, data version 1 (Turbomole 7.3). See Weigend's [Coulomb](https://pubmed.ncbi.nlm.nih.gov/16633586/) and [exchange](https://pubmed.ncbi.nlm.nih.gov/17568435/) fitting papers.
 - The correlation-consistent JK sets follow the MOLPRO 2009 data distributed with PySCF, including extrapolated Ne, Ar and Kr, truncated double-zeta sets and even-tempered augmentation.
 - The `/C` sets come from [Basis Set Exchange](https://www.basissetexchange.org/) 0.12, RIFIT data version 1. Each auxiliary file lists its source, references and covered elements.
 

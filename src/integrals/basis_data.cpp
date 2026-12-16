@@ -367,6 +367,16 @@ MolecularBasis load_molecular_basis(const BasisOptions& basis,
   }
   BasisSet orbitals(atoms, element_shells, per_element ? "mixed" : basis.name, true);
   apply_ecp_overrides(element_ecps, atoms, basis.ecp_overrides);
+  // The modified triple-zeta sets extend beyond the bundled def2-ECP
+  // range. Never treat their heavy-element valence shells as all-electron.
+  for (const auto& [name, selected] : elements_by_basis) {
+    if (name != "def2-mtzvp" && name != "def2-mtzvpp") continue;
+    for (const int z : selected) {
+      if (z >= 37 && !element_ecps.count(z))
+        throw std::invalid_argument(element_names[z] + " requires an explicit %ecp for " +
+                                    elements[z - 1].symbol);
+    }
+  }
 
   // Place a copy of each selected element potential at each matching atom.
   MolecularEcp ecp;
@@ -393,7 +403,8 @@ namespace {
 // input spelling so mixed case does not duplicate file reads.
 std::string auxiliary_name(const std::string& input, const std::string& suffix) {
   static const std::string names[] = {
-      "def2/J", "def2/JK", "cc-pVDZ/JK", "cc-pVTZ/JK", "cc-pVQZ/JK", "cc-pV5Z/JK",
+      "def2/J", "def2/JK", "def2-mTZVPP/J", "def2-SV(P)/JK", "def2-SV(P)/C",
+      "cc-pVDZ/JK", "cc-pVTZ/JK", "cc-pVQZ/JK", "cc-pV5Z/JK",
       "aug-cc-pVDZ/JK", "aug-cc-pVTZ/JK", "aug-cc-pVQZ/JK", "aug-cc-pV5Z/JK",
       "cc-pVDZ/C", "cc-pVTZ/C", "cc-pVQZ/C", "cc-pV5Z/C", "cc-pV6Z/C",
       "aug-cc-pVDZ/C", "aug-cc-pVTZ/C", "aug-cc-pVQZ/C", "aug-cc-pV5Z/C", "aug-cc-pV6Z/C",

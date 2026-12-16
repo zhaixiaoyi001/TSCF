@@ -1,7 +1,7 @@
 # Exercises the SCF input grammar, effective thresholds and stopping decisions.
 set(suite scf-cli)
 include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
-set(header "! RHF STO-3G\n%np 1\n%mem 1GB\n")
+set(header "! RHF STO-3G\n%np 1\n%mem ${cli_memory}\n")
 set(geometry [=[%xyz
 O   0.00000  -0.07579  0.00000
 H   0.86681   0.60144  0.00000
@@ -18,7 +18,7 @@ job(default "${header}${water}" 0
 # Check all six preset values on the first build. Extreme can reach the
 # roundoff floor on later iterations, so these checks cap every job at one.
 function(check_preset name e rms max err g x)
-    job("preset-${name}" "! ${name}SCF RHF sto-3g\n%np 1\n%mem 1GB\n%SCF MaxIter 1 end\n${water}" 1
+    job("preset-${name}" "! ${name}SCF RHF sto-3g\n%np 1\n%mem ${cli_memory}\n%SCF MaxIter 1 end\n${water}" 1
         "SCF base preset = ${name}\nMaxIter = 1\nConvCheckMode = 0"
         "TolE convergence threshold = ${e} hartree"
         "TolRMSP convergence threshold = ${rms}\n"
@@ -37,7 +37,7 @@ check_preset(VeryTight  1.000000e-09 1.000000e-09 1.000000e-08 1.000000e-08 2.00
 check_preset(ExtraTight 1.000000e-10 1.000000e-10 1.000000e-09 1.000000e-09 2.000000e-07 2.000000e-07)
 check_preset(Extreme    1.000000e-14 1.000000e-14 1.000000e-14 1.000000e-14 1.000000e-09 1.000000e-09)
 
-job(preset "! TightSCF cc-pVDZ/C RI-MP2 cc-pVDZ\n%np 1\n%mem 1GB\n${water}" 0
+job(preset "! TightSCF cc-pVDZ/C RI-MP2 cc-pVDZ\n%np 1\n%mem ${cli_memory}\n${water}" 0
     "SCF base preset = Tight" "TolE convergence threshold = 1[.]000000e-08"
     "TolRMSP convergence threshold = 5[.]000000e-09" "RI-MP2")
 set(block [=[%sCF MaxIter=77
@@ -91,11 +91,11 @@ foreach(method IN ITEMS MP2 RI-MP2 DLPNO-MP2 RI-DLPNO-MP2 CCSD "CCSD(T)" DLPNO-C
     if(method MATCHES "^RI-")
         set(aux " cc-pVDZ/C")
     endif()
-    job("default-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem 1GB\n${water}" 0
+    job("default-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem ${cli_memory}\n${water}" 0
         "SCF base preset = VeryTight\nMaxIter = 125" "TolG convergence threshold = 2[.]000000e-06")
-    job("inherit-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem 1GB\n%SCF MaxIter 1 TolG 7e-6 end\n${water}" 1
+    job("inherit-${method}" "! ${method} STO-3G${aux}\n%np 1\n%mem ${cli_memory}\n%SCF MaxIter 1 TolG 7e-6 end\n${water}" 1
         "SCF base preset = VeryTight" "TolG convergence threshold = 7[.]000000e-06"
         "TolE convergence threshold = 1[.]000000e-09" "RHF did not converge in 1")
 endforeach()
-job(override "! NormalSCF MP2 STO-3G\n%np 1\n%mem 1GB\n%SCF MaxIter 1 end\n${water}" 1
+job(override "! NormalSCF MP2 STO-3G\n%np 1\n%mem ${cli_memory}\n%SCF MaxIter 1 end\n${water}" 1
     "SCF base preset = Normal" "TolE convergence threshold = 1[.]000000e-06")

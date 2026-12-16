@@ -1,9 +1,9 @@
 # Exercises independent SCF and correlation choices and auxiliary assignments.
 set(suite scf-ri-cli)
 include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
-file(READ "${SOURCE}/test/h2o-ri-jk.inp" water)
-file(READ "${SOURCE}/test/h2o-ri-j.inp" coulomb)
-file(READ "${SOURCE}/test/h2o-ri-jk-mp2.inp" both)
+read_cli_input("${SOURCE}/test/h2o-ri-jk.inp" water)
+read_cli_input("${SOURCE}/test/h2o-ri-j.inp" coulomb)
+read_cli_input("${SOURCE}/test/h2o-ri-jk-mp2.inp" both)
 job(jk "${water}" 0 "SCF integrals = RI-JK"
     "SCF RI cache = memory" "Hartree-Fock energy = -76[.]0267872756")
 if(job_output MATCHES "Auxiliary atom |RI metric dimension |AO pairs/block|incremental fock build")
@@ -24,7 +24,7 @@ job(mixed "${mixed}" 0 "atom 1 O cc-pVDZ/JK" "atom 2 H cc-pVDZ/JK" "atom 3 H aug
 
 # Each correlation provider should consume the fitted reference. Existing
 # CLI suites cover the corresponding four-center references.
-set(geometry "%np 1\n%mem 1GB\n0 1\n%xyz\nO 0 0 0\nH 0.76 0.59 0\nH -0.76 0.59 0\n%xyz")
+set(geometry "%np 1\n%mem ${cli_memory}\n0 1\n%xyz\nO 0 0 0\nH 0.76 0.59 0\nH -0.76 0.59 0\n%xyz")
 foreach(method IN ITEMS MP2 RI-MP2 DLPNO-MP2 RI-DLPNO-MP2 CCSD "CCSD(T)" DLPNO-CCSD RI-DLPNO-CCSD)
     set(aux "")
     if(method MATCHES "^RI-")
@@ -38,11 +38,18 @@ foreach(method IN ITEMS MP2 RI-MP2 DLPNO-MP2 RI-DLPNO-MP2 CCSD "CCSD(T)" DLPNO-C
     endif()
 endforeach()
 
-set(h2 "%np 2\n%mem 1GB\n0 1\n%xyz\nH 0 0 0\nH 0 0 0.7408480952642\n%xyz")
+set(h2 "%np 2\n%mem ${cli_memory}\n0 1\n%xyz\nH 0 0 0\nH 0 0 0.7408480952642\n%xyz")
 string(REPLACE "0 1" "%basis\nNewAuxJGTO H def2/J\n%end\n0 1" assigned "${h2}")
 string(REPLACE "H 0 0 0\n" "H 0 0 0 NewAuxJGTO def2/J end\n" assigned "${assigned}")
 job(j "! ri-j cc-pvdz RHF debug\n${assigned}" 0 "atom 2 H def2/J" "-1[.]128858075")
 job(j_mp2 "! RI-J RI-MP2 def2/J cc-pvdz cc-pVDZ/C\n${h2}" 0 "Correlation integrals = RI")
+# PySCF references for the specialized def2 fits at 1.4 bohr.
+job(mtzvpp "! HF RI-J def2-mTZVPP Def2-mTZVPP/j VeryTightSCF\n${h2}" 0
+    "Hartree-Fock energy = -1[.]13138520")
+job(sv_p_jk "! HF RI-JK def2-SV(P) def2-SV(P)/JK VeryTightSCF\n${h2}" 0
+    "Hartree-Fock energy = -1[.]12459174")
+job(sv_p_c "! RI-MP2 def2-SV(P) def2-SV(P)/C VeryTightSCF\n${h2}" 0
+    "MP2 correction energy = -0[.]01577314")
 job(missing "! RI-J HF cc-pvdz\n${h2}" 1 "Missing /J auxiliary basis for atom 1")
 job(conflict "! HF RI-J RI-JK cc-pvdz\n${h2}" 1 "conflicting")
 job(duplicate "! HF RI-JK RI-JK cc-pvdz\n${h2}" 1 "duplicate")
@@ -60,7 +67,7 @@ string(REPLACE "H def2/J" "H def2/J\nNewAuxJGTO h def2/J" dup "${assigned}")
 job(duplicate_element "! HF RI-J cc-pvdz\n${dup}" 1 "duplicate auxiliary element")
 string(REPLACE "0 NewAuxJGTO" "0 NewAuxJGTO def2/J end NewAuxJGTO" dup "${assigned}")
 job(duplicate_atom "! HF RI-J cc-pvdz\n${dup}" 1 "duplicate auxiliary assignment")
-job(no_shells "! HF RI-JK cc-pvdz cc-pVDZ/JK\n%np 1\n%mem 1GB\n0 1\n%xyz\nHe 0 0 0\n%xyz"
+job(no_shells "! HF RI-JK cc-pvdz cc-pVDZ/JK\n%np 1\n%mem ${cli_memory}\n0 1\n%xyz\nHe 0 0 0\n%xyz"
     1 "Missing auxiliary shells for atom 1 He cc-pVDZ/JK")
 if(RI_LIMIT LESS 6)
     string(REPLACE "cc-pVDZ/JK" "cc-pV5Z/JK" high "${water}")
@@ -70,7 +77,7 @@ if(RI_LIMIT LESS 4)
     job(j_limit "${coulomb}" 1 "atom 1 O def2/J requires l=4" "TSCF_LIBINT2_RI_MAX_AM=4")
 else()
     job(def2 "${coulomb}" 0 "-75[.]961134057")
-    job(ecp "! MP2 RI-J def2/J\n%np 1\n%mem 2GB\n0 1\n%basis\nI cc-pVDZ-PP\nH cc-pVDZ\n%end\n%xyz\nH 0 0 0\nI 0 0 1.61\n%xyz"
+    job(ecp "! MP2 RI-J def2/J\n%np 1\n%mem ${cli_memory}\n0 1\n%basis\nI cc-pVDZ-PP\nH cc-pVDZ\n%end\n%xyz\nH 0 0 0\nI 0 0 1.61\n%xyz"
         0 "ECP on atom 2 replaces 28 core electrons" "Frozen occupied orbitals = 4")
 endif()
 if(RI_LIMIT GREATER_EQUAL 5)

@@ -2,7 +2,8 @@
 # report ordering, reference energies, Molden exports, and
 # invalid input diagnostics.
 
-file(READ "${INPUT}" water)
+include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
+read_cli_input("${INPUT}" water)
 set(suite "${CMAKE_CURRENT_BINARY_DIR}/ccsd-cli-test")
 file(MAKE_DIRECTORY "${suite}/jobs" "${suite}/work")
 set(seconds "[0-9]+[.][0-9][0-9][0-9][0-9][0-9]")
@@ -139,14 +140,14 @@ run_case(ccsd-t-full "${ccsd_t_full}" "CCSD[(]T[)] mode = Full"
 
 string(REPLACE "! MP2" "! RHF" rhf "${water}")
 run_case(rhf "${rhf}" "Number of basis functions = 41" "Hartree-Fock energy = -76[.]0033540")
-string(REPLACE "%mem 4GB" "%mem 1MB" rhf_low_memory "${rhf}")
+string(REPLACE "%mem ${cli_memory}" "%mem 1MB" rhf_low_memory "${rhf}")
 reject_case(rhf-low-memory "${rhf_low_memory}" "Memory limit is too small for the current process address space")
 string(REPLACE "%np 1" "%np 0" rhf_invalid_threads "${rhf}")
 reject_case(rhf-invalid-threads "${rhf_invalid_threads}" "expected %np with an integer from 1 to 65536")
 string(REPLACE "! RHF aug-cc-pVDZ" "! RHF" method_only "${rhf}")
 set(group "%BaSiS\n  C, n, o,h AuG-Cc-pVDZ\n  Au unused-basis-name\n%EnD\n")
 string(REPLACE "0 1\n" "0 1\n${group}" grouped "${method_only}")
-string(REGEX REPLACE "%mem [0-9]+GB" "%mem 1536MB" grouped_mb "${grouped}")
+string(REPLACE "%mem ${cli_memory}" "%mem 1536MB" grouped_mb "${grouped}")
 string(REPLACE "%np 1" "%np 2" grouped_mb "${grouped_mb}")
 string(REGEX REPLACE "\n$" "" grouped_mb "${grouped_mb}")
 run_case(rhf-by-element "${grouped_mb}"
@@ -154,9 +155,9 @@ run_case(rhf-by-element "${grouped_mb}"
     "Hartree-Fock energy = -76[.]0033540")
 
 # Check that each element's basis supplies its own ECP and frozen-core count.
-set(hi [=[! CCSD(T)
+set(hi "! CCSD(T)
 %np 1
-%mem 2GB
+%mem ${cli_memory}
 %SCF Convergence VeryTight ConvCheckMode 0 end
 0 1
 %basis
@@ -167,9 +168,9 @@ set(hi [=[! CCSD(T)
 H 0 0 0
 I 0 0 1.61
 %xyz
-]=])
+")
 run_case(hi-mixed "${hi}" "# of electrons = 26"
-    "Process address-space limit = 2 GB\n${ao_memory}Number of basis functions = 28"
+    "Process address-space limit = 6 GB\n${ao_memory}Number of basis functions = 28"
     "ECP on atom 2 replaces 28 core electrons" "Frozen occupied orbitals = 4"
     "[(]T[)] correction energy = -0[.]00238165" "Total energy = -295[.]37583")
 
@@ -185,9 +186,9 @@ foreach(orbitals IN ITEMS hf.molden mp2-no.molden)
     endif()
 endforeach()
 
-set(co [=[! MP2
+set(co "! MP2
 %np 1
-%mem 2GB
+%mem ${cli_memory}
 %SCF Convergence VeryTight ConvCheckMode 0 end
 0 1
 %basis
@@ -201,7 +202,7 @@ set(co [=[! MP2
 C 0 0 0
 O 0 0 1.128
 %xyz
-]=])
+")
 # Mixed Cartesian and spherical d shells require one
 # consistent Molden representation.
 run_case(co-mixed "${co}\n\t\n" "Number of basis functions = 29" "Hartree-Fock energy = -112[.]7468596"

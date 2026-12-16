@@ -1,8 +1,8 @@
 # Exercises both local CC methods and verifies diagnostics before export.
 set(suite local-cc-cli)
 include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
-file(READ "${SOURCE}/test/h2o-dlpno-ccsd.inp" four)
-file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd.inp" ri)
+read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd.inp" four)
+read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd.inp" ri)
 job(normal "${four}" 0 "SCF base preset = VeryTight" "TCutPairs = 0[.]0001"
     "TCutPNO = 3[.]33e-07" "diagonal TCutPNO = 9[.]99e-09" "Local CC workers 4" "R1 = " "R2 = " "Strong pair energy"
     "Weak pair energy" "Eliminated pair energy" "Dipole correction" "PNO correction"

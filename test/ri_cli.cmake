@@ -1,11 +1,11 @@
 # Checks shared header parsing, option order, auxiliary precedence, Molden
 # export, and failure diagnostics in isolated working directories.
-file(READ "${SOURCE}/test/h2o-ri-mp2.inp" water)
-file(READ "${SOURCE}/test/h2o-ri-dlpno-mp2.inp" local)
-file(READ "${SOURCE}/test/h2o-dlpno-mp2.inp" four)
+include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
+read_cli_input("${SOURCE}/test/h2o-ri-mp2.inp" water)
+read_cli_input("${SOURCE}/test/h2o-ri-dlpno-mp2.inp" local)
+read_cli_input("${SOURCE}/test/h2o-dlpno-mp2.inp" four)
 
 set(suite ri-cli)
-include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
 
 job(ri "${water}" 0 "Correlation integrals = RI" "-0[.]201593839")
 if(job_output MATCHES "Auxiliary atom |RI metric dimension ")

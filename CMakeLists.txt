@@ -249,7 +249,7 @@ if(BUILD_TESTING)
     add_executable(tscf_scf_ri_test test/scf_ri.cpp)
     target_include_directories(tscf_scf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_definitions(tscf_scf_ri_test PRIVATE TSCF_RI_MAX_AM=${tscf_ri_am})
-    target_link_libraries(tscf_scf_ri_test PRIVATE tscf_objects)
+    target_link_libraries(tscf_scf_ri_test PRIVATE tscf_objects ${ecpint_TARGET})
     add_test(NAME scf_ri COMMAND tscf_scf_ri_test)
     add_test(NAME scf_ri_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"

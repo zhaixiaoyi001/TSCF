@@ -1,3 +1,14 @@
+# Give CLI regressions a common address-space budget while keeping the
+# standalone example files and their thread counts unchanged.
+set(cli_memory "6GB")
+
+# Loads an example with the regression budget. Resource tests can override it.
+function(read_cli_input path output)
+    file(READ "${path}" input)
+    string(REGEX REPLACE "%mem [0-9]+[MG]B" "%mem ${cli_memory}" input "${input}")
+    set(${output} "${input}" PARENT_SCOPE)
+endfunction()
+
 # Runs a generated job and requires the given status and combined-output patterns.
 # Exposes stdout as job_output for checks that a diagnostic was omitted.
 function(job name input expected)

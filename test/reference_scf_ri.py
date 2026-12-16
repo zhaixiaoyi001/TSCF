@@ -1,19 +1,42 @@
-"""Verify the bundled fitting data and reproduce the fitted-reference tests with PySCF."""
+"""Verify the bundled def2 and SCF fitting data and reproduce PySCF references."""
 
 from pathlib import Path
 import re
 
+import basis_set_exchange as bse
 import numpy as np
 import pyscf
 from pyscf import cc, gto, mp, scf
 from pyscf.gto.basis import parse_gaussian
 
 
+def verify_def2(directory):
+    """Compare orbital, ECP and specialized auxiliary records with BSE 0.12."""
+    specialized = {"def2-sv(p)-jkfit": "def2-SV(P)-JKFIT",
+                   "def2-sv(p)-ri": "def2-SV(P)-RIFIT",
+                   "def2-mtzvpp-jfit": "def2-mTZVPP-RIJ"}
+    orbitals = sorted(directory.glob("def2-*.g94"))
+    assert len(orbitals) == 13
+    sources = {path: path.stem for path in orbitals}
+    sources.update({directory / "aux" / (stem + ".g94"): name
+                    for stem, name in specialized.items()})
+    for path, name in sources.items():
+        expected = bse.get_basis(name, version=1, fmt="gaussian94", header=False)
+        if name in ("def2-mtzvp", "def2-mtzvpp"):
+            expected += bse.get_basis("def2-ECP", version=1, fmt="gaussian94", header=False)
+        records = [line for line in path.read_text().splitlines()
+                   if line.strip() and not line.startswith("!")]
+        assert records == [line for line in expected.splitlines() if line.strip()], path
+        print(path.name, "verified against BSE")
+    return specialized
+
+
 def verify_data():
-    """Check every Gaussian94 shell against the corresponding PySCF data file."""
+    """Check BSE data and the remaining SCF fitting files supplied by PySCF."""
     source = Path(pyscf.__file__).parent / "gto" / "basis"
     auxiliary = Path(__file__).resolve().parents[1] / "basis" / "aux"
-    files = sorted(auxiliary.glob("*-j*fit.g94"))
+    specialized = verify_def2(auxiliary.parent)
+    files = sorted(p for p in auxiliary.glob("*-j*fit.g94") if p.stem not in specialized)
     assert len(files) == 10
     for path in files:
         name = path.stem.replace("def2-", "def2-universal-")

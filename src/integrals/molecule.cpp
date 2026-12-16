@@ -41,6 +41,13 @@ MolecularSystem prepare_molecule(Molecule molecule, const BasisOptions& options)
   }
 
   auto basis = load_molecular_basis(options, atoms);
+  // Check only the selected atoms before constructing any Libint2 engines.
+  constexpr int limit = std::min({LIBINT2_MAX_AM_overlap, LIBINT2_MAX_AM_kinetic,
+                                  LIBINT2_MAX_AM_elecpot, LIBINT2_MAX_AM_eri});
+  if (basis.orbitals.max_l() > limit)
+    throw std::runtime_error("Orbital basis requires l=" +
+                             std::to_string(basis.orbitals.max_l()) +
+                             ", Libint2 build limit " + std::to_string(limit));
   // The same ECP-adjusted charges determine the explicit electron count,
   // electron-nuclear attraction, and nuclear repulsion.
   auto charges = libint2::make_point_charges(atoms);
