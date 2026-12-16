@@ -1,6 +1,7 @@
 // Plans integral storage and performs the two-stage AO-to-MO
 // transform for CCSD.
 
+#include "common/workspace.hpp"
 #include "ccsd_integrals.hpp"
 
 #include "common/array_size.hpp"
@@ -98,7 +99,7 @@ std::size_t disk_peak(const CcsdIntegralStorage& storage, std::size_t mixed_pair
 CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_mo,
                                  std::size_t occupied, int threads, std::size_t memory,
                                  CcsdIterationWorkspace iteration, std::size_t triples_workspace,
-                                 CcsdStorageLimits limits, bool estimate_memory) {
+                                 CcsdStorageLimits limits, bool estimate_memory, std::size_t layout_bytes) {
   if (limits.volume_bytes > scratch_volume_bytes || limits.block_bytes == 0 ||
       limits.volume_bytes == 0)
     throw std::invalid_argument("Invalid CCSD scratch block or volume size");
@@ -115,8 +116,10 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
   const auto coefficient_count = checked_product(n_ao, n_mo);
   const auto mo_square = checked_product(n_mo, n_mo);
   const auto ao_square = checked_product(n_ao, n_ao);
-  const auto resident = double_bytes(checked_sum(mixed_size(p_mixed, p_vv),
+  const auto payload = double_bytes(checked_sum(mixed_size(p_mixed, p_vv),
                                                  checked_sum(coefficient_count, mo_square)));
+  const auto mixed = checked_sum(payload, array_bytes<std::size_t>(checked_sum(p_mixed, 1)));
+  const auto resident = checked_sum(mixed, layout_bytes);
   const auto per_worker_transform = checked_sum(coefficient_count, mo_square);
   const auto first_workers = std::min<std::size_t>(threads, pairs.shell_pairs);
   const auto second_workers = std::min<std::size_t>(threads, p_mo);
@@ -126,7 +129,8 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
                                                            checked_sum(ao_square, per_worker_transform)));
   const auto ao_metadata = checked_sum(checked_product(p_ao, sizeof(AoPair)),
       checked_product(pairs.shell_pairs, 2 * sizeof(AoShellPair)));
-  const auto transform_metadata = checked_sum(ao_metadata, checked_product(p_mo, sizeof(AoPair)));
+  const auto transform_metadata = checked_sum(ao_metadata, checked_sum(
+      array_bytes<AoPair>(p_mo), array_bytes<std::size_t>(basis.size())));
   const auto min_half_panel = double_bytes(checked_product(pairs.max_shell_pairs,
                                                            checked_sum(p_mo, 1)));
   const auto min_half_read = double_bytes(checked_sum(p_ao, p_mo));
@@ -136,14 +140,16 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
                                      checked_sum(second_scratch, min_half_read));
   const auto min_transform = checked_sum(transform_metadata,
                                           std::min(min_resident_half, min_disk_half));
-  const auto fixed = checked_sum(resident, std::max(min_transform, iteration.serial_bytes));
+  const auto iteration_work = checked_sum(iteration.serial_bytes,
+      checked_product(iteration.max_workers - 1, iteration.extra_worker_bytes));
+  const auto fixed = checked_sum(resident, std::max(min_transform, iteration_work));
   const auto min_virtual_block = double_bytes(p_vv);
   // (T) retains the mixed integrals and releases (vv|vv) before allocating its workspace.
   const auto minimum = std::max(checked_sum(fixed, min_virtual_block),
-                                checked_sum(resident, triples_workspace));
+                                checked_sum(mixed, triples_workspace));
   if (memory < minimum)
-    throw std::runtime_error("CCSD memory budget is too small for the minimum working set (requires " +
-                             std::to_string(minimum) + " bytes)");
+    insufficient_memory(triples_workspace ? "CCSD(T)" : "CCSD", threads, memory, minimum, "disk",
+                        "mixed integrals, virtual row and solver workspace");
 
   const bool disk_virtuals = virtual_bytes > memory - fixed;
   const auto available = memory - resident - (disk_virtuals ? 0 : virtual_bytes);
@@ -192,25 +198,11 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
     for (const auto& block : storage.virtual_blocks)
       storage.max_virtual_block_bytes = std::max(block.location.size,
                                                   storage.max_virtual_block_bytes);
-  const auto integral_metadata = checked_sum(array_bytes<std::size_t>(checked_sum(p_mixed, 1)),
-      array_bytes<VirtualIntegralBlock>(storage.virtual_blocks.size()));
-  const auto serial_iteration = checked_sum(iteration.serial_bytes, storage.max_virtual_block_bytes);
-  auto iteration_bytes = serial_iteration;
-  if (iteration.max_workers > 1) {
-    // Use only the memory left by the serial plan. This avoids changing the
-    // chosen RAM/disk layout or shrinking the shared I/O buffer for workers.
-    const auto headroom = available - serial_iteration;
-    const auto worker_budget = headroom - std::min(headroom, integral_metadata);
-    const auto extra_workers = std::min<std::size_t>(iteration.max_workers - 1,
-        worker_budget / iteration.extra_worker_bytes);
-    storage.iteration_workers += static_cast<int>(extra_workers);
-    iteration_bytes = checked_sum(serial_iteration,
-        checked_product(extra_workers, iteration.extra_worker_bytes));
-  }
+  storage.iteration_workers = iteration.max_workers;
+  const auto iteration_bytes = checked_sum(iteration_work, storage.max_virtual_block_bytes);
   storage.peak_disk_bytes = disk_peak(storage, p_mixed);
   if (estimate_memory) {
-    const auto active_integrals = checked_sum(resident, disk_virtuals ? 0 : virtual_bytes);
-    const auto working_set = checked_sum(active_integrals, integral_metadata);
+    const auto working_set = checked_sum(resident, disk_virtuals ? 0 : virtual_bytes);
     const auto ket = checked_sum(first_scratch,
         disk_half ? matrix_bytes(ao_panel_rows, checked_sum(p_mo, width)) : 0);
     const auto bra_workers = std::min<std::size_t>(threads, width);
@@ -218,8 +210,7 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
                                                           checked_sum(ao_square, per_worker_transform)));
     const auto bra = checked_sum(checked_sum(bra_scratch, matrix_bytes(width, p_mo)),
         checked_sum(storage.max_half_block_bytes, storage.max_virtual_block_bytes));
-    const auto pair_metadata = checked_sum(transform_metadata, array_bytes<std::size_t>(basis.size()));
-    const auto transform = checked_sum(checked_sum(storage.metadata_bytes(), pair_metadata),
+    const auto transform = checked_sum(transform_metadata,
         checked_sum(disk_half ? 0 : half_bytes, std::max(ket, bra)));
     storage.peak_workspace_bytes = checked_sum(working_set, std::max(transform, iteration_bytes));
   }
@@ -427,10 +418,19 @@ CcsdIntegralStorage plan_ccsd_integrals(const AoIntegrals& integrals, std::size_
                                        CcsdIterationWorkspace iteration, std::size_t triples_workspace,
                                        CcsdStorageLimits limits, bool estimate_memory) {
   const auto start = Clock::now();
-  auto storage = plan_storage(integrals.basis(), active, occupied, integrals.threads(),
-                              memory, iteration, triples_workspace, limits, estimate_memory);
-  storage.planning_seconds = std::chrono::duration<double>(Clock::now() - start).count();
-  return storage;
+  // Block and volume counts depend on the tile width. Replan when the
+  // actual metadata exceeds the reservation, which grows monotonically.
+  std::size_t reserved = 0;
+  for (;;) {
+    auto storage = plan_storage(integrals.basis(), active, occupied, integrals.threads(),
+                                memory, iteration, triples_workspace, limits, estimate_memory, reserved);
+    const auto bytes = storage.metadata_bytes();
+    if (bytes <= reserved) {
+      storage.planning_seconds = std::chrono::duration<double>(Clock::now() - start).count();
+      return storage;
+    }
+    reserved = bytes;
+  }
 }
 
 CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& coefficients,

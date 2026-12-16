@@ -91,7 +91,11 @@ struct DlpnoMp2Options {
   std::optional<GridOptions> grid;  // Explicit quadrature overrides fine_grid.
   bool prepare_cc = false;
   PnoPreset preset = PnoPreset::normal;
-  double t_cut_pairs_mp2 = 1e-6, t_cut_pairs = 1e-4;
+  double t_cut_pairs_mp2 = 1e-5, t_cut_pairs = 1e-4;
+
+  // CC singles use diagonal pair spaces. Keep additional directions there
+  // during both MP2 preparation and the final CC projection.
+  double diagonal_pno_cutoff() const { return prepare_cc ? 0.03 * t_cut_pno : t_cut_pno; }
 
   // Sets the CC pair threshold and derives the distant and coarse pair
   // screens from it. Apply any independent screen overrides afterwards.
@@ -120,7 +124,7 @@ struct CcPairSpace {
 struct DlpnoMp2Result {
   double energy = 0;
   double initial_energy = 0;  // Semicanonical estimate before truncation.
-  double pno_correction = 0;  // Initial energy minus its projected value.
+  double pno_correction = 0;  // Includes projection loss at CC reconstruction.
   std::optional<double> corrected_energy;  // Available only on convergence.
   bool converged = false;
   int iterations = 0;
@@ -190,7 +194,7 @@ struct DlpnoCcsdTOptions {
   double t_cut_do_pre = 0, t_cut_do = 0, t_cut_mkn_pre = 0, t_cut_mkn = 0;
   double t_cut_triples_weak = 0;
   // Probe a deterministic subset before committing to a full preliminary pass.
-  bool auto_triples_pre = false;
+  bool auto_triples_pre = true;
   double t_cut_tno_strong_scale = 10, t_cut_tno_weak_scale = 100;
   double f_cut_t = 0, t_cut_iter = 0;
   int max_iterations = 100;

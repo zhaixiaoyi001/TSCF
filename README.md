@@ -345,7 +345,7 @@ CCSD(T), including RI variants. It leaves the SCF RI-J and RI-JK policy unchange
 
 | Setting | Local correlation storage |
 | --- | --- |
-| `Auto` (default) | Prefer memory. Reduce batches, tiles or worker counts as needed, then spill eligible data to scratch. |
+| `Auto` (default) | Reserve the requested team, spill eligible data to scratch and shrink batches, tiles or caches as needed. |
 | `Memory` | Keep all data in memory. Fail the stage if its smallest workspace exceeds the remaining budget. |
 | `Disk` | Back packed RI rows, local CC factors and coupled triples state with scratch files. Four-center standalone local MP2 needs no scratch. |
 
@@ -399,9 +399,17 @@ limits and CC tolerances.
 %end
 ```
 
-`TCutPairsMP2` (1e-6 Eh for NormalPNO) eliminates off-diagonal pairs with small coarse-domain
+`TCutPairsMP2` (1e-5 Eh for NormalPNO) eliminates off-diagonal pairs with small coarse-domain
 energies. `TCutPairs` classifies the retained pairs by the magnitude of their
 fine-domain energies, counting both orientations. Diagonal pairs remain strong.
+
+CCSD uses the diagonal pair ii for the singles of occupied orbital i.
+For B = 2T − Tᵀ the CC pair density is (BTᵀ + BᵀT)/(1 + δᵢⱼ).
+Following the [Psi4 CC construction](https://github.com/psi4/psi4/blob/v1.11/psi4/src/psi4/dlpno/ccsd.cc#L1028-L1042),
+both the initial MP2 spaces and the rebuilt CC spaces use 0.03 times
+the stage occupation cutoff for diagonal pairs. The initial cutoff is
+min(TCutPNO, 1e−10), and the rebuilt cutoff is TCutPNO. Standalone MP2
+counts both orientations for all pairs and uses a uniform cutoff.
 
 Weak doubles stay at their projected MP2 values and contribute to singles,
 strong doubles and the energy. The final correlation energy includes strong
@@ -429,15 +437,17 @@ off-diagonal couplings. Both methods require converged local CCSD. Use
 `%ccsd` with `full` for all-electron correlation. RI methods require a
 correlation fitting basis such as `cc-pVDZ/C`.
 
-Following the [Psi4 1.11 pair presets](https://github.com/psi4/psi4/blob/v1.11/psi4/src/psi4/dlpno/dlpno.cc#L131-L189),
-local CC methods derive `TCutPre = min(1e-6, 0.01 × TCutPairs)` and
-`TCutPairsMP2 = min(1e-6, 0.1 × TCutPairs)` in Eh. An explicit value,
-including zero, overrides that screen alone.
+Local CC presets use the coarse pair cutoffs measured with ORCA 6.1.1
+for DLPNO-CCSD, DLPNO-CCSD(T) and DLPNO-CCSD(T1). VeryTightPNO is a TSCF
+extension. Setting a custom `TCutPairs` retains the previous rules
+`TCutPre = min(1e-6, 0.01 × TCutPairs)` and
+`TCutPairsMP2 = min(1e-6, 0.1 × TCutPairs)` in Eh. An explicit screen
+value, including zero, overrides that screen alone.
 
 | Preset | TCutPre (Eh) | TCutPairsMP2 (Eh) |
 | --- | ---: | ---: |
-| LoosePNO | 1e-6 | 1e-6 |
-| NormalPNO | 1e-6 | 1e-6 |
+| LoosePNO | 1e-6 | 1e-4 |
+| NormalPNO | 1e-6 | 1e-5 |
 | TightPNO | 1e-7 | 1e-6 |
 | VeryTightPNO | 1e-8 | 1e-7 |
 
@@ -456,7 +466,7 @@ The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
 | `TriplesMaxWeakPairs` | 1 | Maximum weak edges among ij, ik, jk (0–3), counting repetitions |
 | `TCutDOTriplesPre`, `TCutDOTriples` | 2e-2, 1e-2 | PAO differential overlap cutoffs |
 | `TCutMKNTriplesPre`, `TCutMKNTriples` | 1e-1, 1e-2 | RI-only fitting population cutoffs |
-| `AutoTriplesPre` | false | With nonzero `TCutTriplesWeak`, sample the preliminary pass to decide whether to finish screening. |
+| `AutoTriplesPre` | true | With nonzero `TCutTriplesWeak`, sample the preliminary pass to decide whether to finish screening. |
 | `TCutTriplesWeak` | 1e-8 Eh | Keep only the preliminary contribution below this magnitude. Zero skips the preliminary pass. |
 | `TCutTNOStrongScale`, `TCutTNOWeakScale` | 10, 100 | Positive multipliers on `TCutTNO` for iterative strong and weak spaces |
 | `FCutT` | 1e-3 Eh | Minimum absolute off-diagonal occupied Fock coupling |
@@ -470,8 +480,7 @@ The zero-based sample indices are floor(i × N / k) for i from 0 to k − 1. If 
 sample fall below `TCutTriplesWeak`, all N triples enter the refined pass.
 Otherwise screening continues on the unsampled triples and retains the
 sample results. This deterministic heuristic can change the energy relative
-to fixed screening. Disable it for direct comparisons with the default
-presets. A zero energy threshold skips even the sample.
+to fixed screening. Set `AutoTriplesPre false` to reproduce fixed screening. A zero energy threshold skips even the sample.
 
 Only `(T)` accepts the last five rows. Strong triples are the leading
 contributors through the first cumulative absolute contribution exceeding
@@ -510,7 +519,7 @@ radial grids, Treutler pruning, unpruned grids, equal-radius Becke and
 Stratmann partitioning. Set `DlpnoMp2Options::grid` to override the preset.
 Each traversal shares spatial batches among atoms of the same element.
 Under a tight `%mem` limit, the planner reduces template storage, falls back
-to streamed radial and angular products, then reduces workers and tile size.
+to streamed radial and angular products, then shrinks the tile.
 The chosen quadrature and AO tolerance stay fixed.
 
 ## Memory and scratch files
@@ -518,7 +527,12 @@ The chosen quadrature and AO tolerance stay fixed.
 `%mem` caps the **whole process's virtual address space** under Linux
 (`RLIMIT_AS`). The units `MB` and `GB` use powers of 1024. The limit includes
 libraries and thread stacks and cannot exceed an inherited system limit.
-If a job runs out of memory, try fewer threads or a larger `%mem`.
+Memory pressure never lowers the requested thread count. Small tasks,
+nested calls and stages with fewer independent tasks can use fewer workers.
+If the minimum buffers still exceed the budget after blocking and permitted
+scratch transfers, the planner reports the stage, requested thread count,
+storage mode, limiting data and required and available bytes. Increase
+`%mem` or explicitly lower `%np` to retry.
 
 TSCF reports stage timings, estimated memory use and scratch I/O.
 Local triples report the number of triples and fitting groups before each
@@ -537,12 +551,12 @@ the job's scratch directory on normal exit and on handled calculation errors.
 - **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number in `debug` mode.
 - **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
 - **RI-JK** caches whitened factors Bₚ. The first exchange build sums Bₚ D Bₚᵀ for the fractional SAD density. Subsequent builds sum (Bₚ Cocc)(Bₚ Cocc)ᵀ over the full occupied space.
-- **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes and worker counts. It releases the cache before measuring the correlation budget.
-- **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches, recompute factors or use fewer workers. Workspace estimates exclude library buffers and process overhead.
+- **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes or spill the cache. It releases the cache before measuring the correlation budget.
+- **MP2** batches the AO-to-MO transformation. Fitted local calculations factor the metric on selected atoms. Solvers can reduce batches or recompute factors. Workspace estimates exclude library buffers and process overhead.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
 - **RI-DLPNO** keeps the full Coulomb metric (8 × Q² bytes for Q auxiliary functions) in memory. Packed three-center rows cost 8 × Q × N(N + 1)/2 bytes for N AOs. The disk path builds rows directly in atom order, targets 32 MiB transfers and uses a bounded least-recently-used cache. Local MP2 and CCSD share the rows and reuse the metric factor within each fitting domain. Auto can migrate rows to disk if later stages need more workspace.
 - **Local CCSD** stores half-transformed four-center integrals or whitened RI factors. Each iteration scans each pair once. Workers read consecutive rows into private buffers on disk. A single pair’s complete factors and transformation workspace must fit during construction. MP2 pair data, CC amplitudes, DIIS history, overlaps and mixed-domain terms stay in memory.
-- **Local triples** project RI rows onto active LMOs and the union of required PAOs at each fitting atom. Each atom with q auxiliary functions and frame width M needs 8 × q × M² bytes plus its index map. This orbital cache must fit in memory. Blocked AO storage can be released atom by atom. Each four-center tile or complete RI triple integral block is contracted immediately across the six permutations. Independent (T0) passes write no triples scratch.
+- **Local triples** share normalized CC pair densities across passes when space permits. Each pass solves distinct PAO domains in parallel and reuses the rotations for all matching triples. TSCF projects RI rows onto active LMOs and the union of required PAOs at each fitting atom. Each atom with q auxiliary functions and frame width M needs 8 × q × M² bytes plus its index map. This orbital cache must fit in memory. Blocked AO storage can be released atom by atom. Each four-center tile or complete RI triple integral block is contracted immediately across the six permutations. Independent (T0) passes write no triples scratch.
 - **Coupled (T)** retains W, V and two generations of T₃. Auto moves W/V to disk first. If both generations must also move, the solver caches frequently used current-generation amplitudes and replaces that cache between synchronous sweeps. No storage setting changes precision or truncation thresholds.
 
 AO transfer counters are cumulative through the named stage. Use the last

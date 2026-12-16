@@ -49,7 +49,12 @@ void apply_pno_preset(DlpnoMp2Options& o, PnoPreset preset) {
   o.t_cut_do = p.doi;
   o.t_cut_mkn = o.integrals.ri ? p.mkn : 0;
   o.t_cut_pno = o.prepare_cc ? p.cc_pno : p.mp2_pno;
-  if (o.prepare_cc) o.set_cc_pair_cutoff(p.pairs);
+  if (o.prepare_cc) {
+    o.set_cc_pair_cutoff(p.pairs);
+    // ORCA 6.1.1 uses a tenth of TCutPairs for its three CC presets.
+    // Keep the capped rule above for explicit user-defined pair thresholds.
+    o.t_cut_pairs_mp2 = 0.1 * p.pairs;
+  }
 }
 
 void apply_pno_preset(DlpnoCcsdTOptions& t, PnoPreset preset) {

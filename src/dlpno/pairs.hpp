@@ -22,6 +22,10 @@ inline std::size_t pair_slot(Eigen::Index i, Eigen::Index j) {
   return triangular_size(std::max(i, j)) + std::min(i, j);
 }
 
+// Returns the spin-adapted pair density. Set repeated to normalize a CC
+// diagonal pair once. Standalone MP2 uses both orientations for every pair.
+Matrix pair_density(const Matrix& t, bool repeated);
+
 // Contracts one ordered pair's integrals with its spin-adapted amplitudes.
 double pair_energy(const Matrix& k, const Eigen::Ref<const Matrix>& t);
 

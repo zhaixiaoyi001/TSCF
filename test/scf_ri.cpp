@@ -117,7 +117,7 @@ void correlation(const AoIntegrals& ao, const RhfResult& hf) {
 // Uses a larger orbital basis than fitting basis to force tiled disk builds.
 // Varies both dimensions and checks successful, interrupted and failed I/O.
 void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
-  const AoIntegrals ao(hydrogen, {"cc-pvtz"}, 2);
+  const AoIntegrals ao(hydrogen, {"cc-pvtz"}, 4);
   o.scratch_directory = root / "cache";
   ScfFitPlan plan{};
   ScfFockTiming timing{};
@@ -132,7 +132,7 @@ void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
   };
   const auto ram = run_rhf(ao, o, report);
   const bool jk = o.integrals.mode == Mode::ri_jk;
-  check(ram.converged && !plan.disk && !timing.bytes_read && !timing.bytes_written,
+  check(ram.converged && plan.workers == 4 && !plan.disk && !timing.bytes_read && !timing.bytes_written,
         "resident SCF cache");
   check(incremental != jk, "incremental build selection");
   const auto bytes = plan.cache_bytes;
@@ -145,7 +145,7 @@ void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
   for (const int fraction : {2, 4}) {
     o.memory_bytes = fixed + bytes / fraction;
     const auto disk = run_rhf(ao, o, report);
-    check(disk.converged && plan.disk && peak <= o.memory_bytes && plan.pair_columns < width &&
+    check(disk.converged && plan.workers == 4 && plan.disk && peak <= o.memory_bytes && plan.pair_columns < width &&
           plan.factor_rows < rows && plan.factor_rows != previous, "disk tiling");
     previous = plan.factor_rows;
     check(timing.bytes_written == bytes &&
@@ -154,11 +154,10 @@ void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
     check(fs::is_empty(o.scratch_directory), "normal cleanup");
   }
   o.memory_bytes = fixed;
-  const auto reduced = run_rhf(ao, o, report);
-  check(reduced.converged && plan.disk && plan.workers == 1, "worker reduction");
-  near(reduced.energy, ram.energy, "reduced worker energy");
+  rejects([&] { run_rhf(ao, o, report); }, "requested threads 4");
   const auto serial = run_rhf(AoIntegrals(hydrogen, {"cc-pvtz"}), o);
   near(serial.energy, ram.energy, "single worker");
+  o.memory_bytes = fixed + bytes / 4;
   rejects([&] {
     run_rhf(ao, o, [&](const ProgressEvent& event) {
       if (std::holds_alternative<ScfFitPlan>(event)) {

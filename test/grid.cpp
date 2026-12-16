@@ -79,18 +79,22 @@ void large_partition() {
 // the next parameter. A single streamed point is the lower bound.
 void planning() {
   const auto plan = [](size_t bytes) {
-    return detail::plan_grid(water, {}, 2, bytes, 0, 0, 64);
+    return detail::plan_grid(water, {}, 4, bytes, 0, 0, 64);
   };
   const auto full = plan(SIZE_MAX);
   const auto one = plan(full.bytes - 1);
   const auto stream = plan(one.bytes - 1);
-  const auto serial = plan(stream.bytes - 1);
-  const auto small = plan(serial.bytes - 1);
+  const auto small = plan(stream.bytes - 1);
   check(full.templates == 2 && one.templates == 1 && !stream.templates &&
-        stream.workers == 2 && serial.workers == 1 && serial.options.block_size == 512 &&
+        stream.workers == 4 && small.workers == 4 &&
         small.options.block_size == 256, "memory fallback order");
+  // Even the smallest point block needs four sets of caller scratch.
+  auto tiny = full.options;
+  tiny.block_size = 1;
+  const auto single = detail::plan_grid(water, tiny, 1, 160000, 0, 100000, 64);
+  check(single.workers == 1 && !single.templates, "single grid worker fits");
   try {
-    plan(1);
+    detail::plan_grid(water, tiny, 4, 160000, 0, 100000, 64);
   } catch (const std::runtime_error&) {
     return;
   }

@@ -54,7 +54,7 @@ struct Candidate {
 };
 
 // Evaluates DOI blocks only for active screens. Computes modified atomic
-// populations only for RI. Adjusts grid workers and tile size to the budget.
+// populations only for RI. Adjusts grid caching and tile size to the budget.
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
                           const DlpnoMp2Options& options, DlpnoTiming& timing,
                           bool triples_doi = false);

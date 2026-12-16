@@ -1,4 +1,5 @@
 // Supplies conventional or fitted MO integral blocks to correlation methods.
+#include "common/workspace.hpp"
 #include "tscf/correlation_integrals.hpp"
 #include "ri_integrals.hpp"
 #include "ao2mo.hpp"
@@ -45,8 +46,9 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
   const auto required = checked_sum(fixed, options.storage == DlpnoStorageMode::memory ?
                                             rows.stats.logical : rows.row);
   if (required > available)
-    throw std::runtime_error("DLPNO RI cache requires " + std::to_string(required) +
-                             " bytes, available " + std::to_string(available));
+    insufficient_memory("DLPNO-MP2", workers, available, required,
+                        options.storage == DlpnoStorageMode::memory ? "memory" : "disk",
+                        "Coulomb metric and RI cache");
   const auto target = std::min(scratch_io_block_bytes, (available - fixed) / 16);
   const auto limit = std::max<size_t>(1, target / rows.row);
   // Keep the original shell order within each atom. A large shell may

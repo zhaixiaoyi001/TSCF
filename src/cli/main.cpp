@@ -40,8 +40,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
   report.molecule(integrals);
   report.input_file(job.input_text);
   report.rhf_started(job.rhf, job.scf_preset);
-  if (job.rhf.integrals.mode != tscf::ScfIntegralMode::four_center)
-    job.rhf.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
+  job.rhf.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
   const auto hf = tscf::run_rhf(integrals, job.rhf, progress);
   if (!hf.converged) {
     errors.rhf_not_converged(hf.iterations);

@@ -87,15 +87,15 @@ struct TripleState {
 
 struct TriplesPlan {
   int workers;
-  size_t tile, bytes, disk_bytes, persistent, hot_bytes;
+  size_t ri_rows, tile, bytes, disk_bytes, persistent, hot_bytes;
   bool spill_t, reuse;
 };
 
 // Returns the packed integral size for a tile of a given triple.
 size_t integral_bytes(size_t rank, size_t neighbors, size_t width);
 
-// Bounds the peak payload using actual TNO ranks. Tries smaller tiles and
-// teams before switching storage. Requires at least one triple.
+// Bounds the peak payload using actual TNO ranks. Tries smaller four-center tiles
+// at fixed concurrency before switching storage. Requires at least one triple.
 TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& options,
                          const std::vector<Triple>& triples, size_t base, CorrelationIntegrals& fit,
                          bool coupled);
@@ -104,12 +104,24 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& options,
 // one sorted occupied triple. V includes the disconnected terms.
 double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v);
 
+// Reusable per-worker packed PAO and half-transformed panels. The plan
+// bounds both vectors by the largest domain and the auxiliary row tile.
+struct RiPanels {
+  size_t rows = 1;
+  std::vector<double> packed, half;
+};
+
+// Returns (ia|jm,jb,bd) from symmetric three-center rows and a rectangular
+// metric factor. The caller owns the scratch panels and sets a positive tile size.
+Matrix project_ri(const Triple& p, const std::vector<OrbitalBlock>& cache,
+                  const Matrix& whitening, RiPanels& panels);
+
 // Forms the local connected and full numerators and the T0 energy. When
 // state is supplied, saves both numerators and the starting amplitudes.
 void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
                   const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
-                  TriplesProfile& profile, Index tile, TripleStore& store,
+                  TriplesProfile& profile, RiPanels& panels, Index tile, TripleStore& store,
                   bool reuse, TripleState* state);
 
 // Marks the leading absolute contributions through 90% as strong. Input

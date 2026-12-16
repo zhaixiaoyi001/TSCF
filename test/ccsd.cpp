@@ -269,11 +269,14 @@ void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) 
   tscf::Mp2Options batched_options;
   batched_options.compute_density = true;
   const auto single_with_density = timed_mp2(batched_options, false);
-  batched_options.memory_bytes = 512;  // Fits one virtual orbital per batch for H2/6-31G.
+  batched_options.memory_bytes = single_with_density.second - 1;
   const auto batched = timed_mp2(batched_options, true);
   require(batched.second < single_with_density.second && single_batch.second < single_with_density.second,
           "MP2 workspace reflects batch width and optional density arrays");
   near(batched.first, single_batch.first, 1e-12, "timed MP2 energy across batch sizes");
+  const tscf::AoIntegrals four(integrals.molecule(), {"6-31g"}, 4);
+  fails_with([&] { tscf::run_mp2(four, rhf, batched_options); }, "requested threads 4");
+  near(tscf::run_mp2(four, rhf).energy, single_batch.first, 1e-12, "four-worker MP2");
 }
 
 // Checks the gradient by finite differences and the step by the AO overlap
@@ -535,13 +538,14 @@ void water_storage(const fs::path& test_directory) {
     const auto active = frozen.occupied + frozen.virtuals;
     const auto roomy = tscf::detail::plan_ccsd_integrals(threaded_water, active, frozen.occupied,
         options.memory_bytes, {3 * 1024 * 1024, 64 * 1024, threads}, 0, small_volumes, true);
-    const auto tight = tscf::detail::plan_ccsd_integrals(threaded_water, active, frozen.occupied,
-        options.memory_bytes, {3 * 1024 * 1024, options.memory_bytes, threads}, 0, small_volumes, true);
-    require(roomy.iteration_workers == threads && tight.iteration_workers == 1,
-            "CCSD limits amplitude workers to spare memory");
-    require(roomy.disk_virtuals && tight.disk_virtuals &&
-            roomy.max_virtual_block_bytes == tight.max_virtual_block_bytes,
-            "extra amplitude scratch preserves the virtual integral layout");
+    require(roomy.iteration_workers == threads && roomy.disk_virtuals &&
+            roomy.peak_workspace_bytes <= options.memory_bytes,
+            "disk CCSD retains the requested iteration team");
+    fails_with([&] {
+      tscf::detail::plan_ccsd_integrals(threaded_water, active, frozen.occupied,
+          options.memory_bytes, {3 * 1024 * 1024, options.memory_bytes, threads},
+          0, small_volumes, true);
+    }, "requested threads " + std::to_string(threads));
     int scans = 0;
     const auto threaded = tscf::detail::run_ccsd_with_storage(threaded_water, rhf, options,
         [&](const tscf::ProgressEvent& event) {

@@ -25,7 +25,7 @@ struct RhfOptions {
   double convergence = 1e-9;
   std::optional<ScfCriteria> criteria;
   ScfIntegralOptions integrals;
-  // Fitted RHF workspace budget excludes retained AO data. Disk caches
+  // RHF workspace budget excludes retained AO data. Disk caches
   // use a private directory below scratch_directory, removed on return.
   std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
   std::filesystem::path scratch_directory = "tmp";

@@ -1,10 +1,10 @@
-"""Regenerate water CCSD and (T) references for local correlation tests."""
+"""Regenerate water CC and truncated two-electron FCI references."""
 
 from pathlib import Path
 
 import numpy as np
 import pyscf
-from pyscf import cc, df, gto, scf
+from pyscf import ao2mo, cc, df, fci, gto, scf
 from pyscf.gto.basis import parse_gaussian
 
 
@@ -23,6 +23,29 @@ def solve(reference, frozen):
     if not solver.converged:
         raise RuntimeError("PySCF CCSD failed to converge")
     return solver.e_corr, solver.ccsd_t()
+
+
+def hydrogen():
+    """Solve H2 by FCI in the truncated diagonal pair space, including singles."""
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4", unit="Bohr", basis=basis("cc-pvdz"))
+    mf = scf.RHF(mol).run(conv_tol=1e-14)
+    if not mf.converged:
+        raise RuntimeError("PySCF RHF failed to converge")
+    occ, virt = mf.mo_coeff[:, :1], mf.mo_coeff[:, 1:]
+    k = ao2mo.general(mol, (occ, virt, occ, virt), compact=False)
+    gaps = mf.mo_energy[0] - mf.mo_energy[1:]
+    t = k / np.add.outer(gaps, gaps)
+    # For one doubly occupied orbital, T is symmetric and D = T Tᵀ.
+    u, sigma, _ = np.linalg.svd(t)
+    p = u[:, sigma**2 >= 0.03 * 1e-3]
+    loss = np.sum(k * t) - np.sum((p.T @ k @ p) * (p.T @ t @ p))
+    orbitals = np.column_stack((occ, virt @ p))
+    solver = fci.FCI(mol, orbitals)
+    solver.conv_tol = 1e-14
+    energy, _ = solver.kernel()
+    if not solver.converged:
+        raise RuntimeError("PySCF FCI failed to converge")
+    print("H2 rank, FCI correlation, projection loss", p.shape[1], energy - mf.e_tot, loss)
 
 
 def water():
@@ -48,4 +71,5 @@ def water():
 
 
 if __name__ == "__main__":
+    hydrogen()
     water()

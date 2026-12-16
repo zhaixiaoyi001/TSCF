@@ -25,16 +25,62 @@ void near(double a, double b, double tol, const char* what) {
   }
 }
 
+// Compare tiled three-center projection against explicit left and right
+// coefficient matrices, including a rectangular metric and repeated LMO.
+void ri_projection() {
+  Triple p;
+  p.key = {0, 0, 2};
+  p.neighbors = {0, 2, 3};
+  p.fit = {1, 0};
+  p.paos = {0, 1, 3, 4};
+  p.energies = Vector::Ones(3);
+  p.rotation = Matrix::Random(4, 3);
+  std::vector<OrbitalBlock> cache(2);
+  Matrix left(8, 9), right(8, 27);
+  Index q = 0;
+  for (auto atom : p.fit) {
+    auto& block = cache[atom];
+    block.width = 10;
+    block.pao_column = atom ? Indices{4, 5, -1, 8, 9} : Indices{5, 6, -1, 7, 8};
+    block.rows = Matrix::Random(atom ? 5 : 3, 100);
+    Matrix x = Matrix::Zero(10, 6), y = x;
+    for (int i = 0; i < 3; ++i) {
+      x(p.key[i], i) = 1;
+      y(p.neighbors[i], i) = 1;
+    }
+    for (int i = 0; i < 4; ++i)
+      x.row(block.pao_column[p.paos[i]]).tail(3) = p.rotation.row(i);
+    y.rightCols(3) = x.rightCols(3);
+    for (Index j = 0; j < block.rows.rows(); ++j, ++q) {
+      Eigen::Map<Matrix> raw(block.rows.row(j).data(), 10, 10);
+      raw = raw.selfadjointView<Eigen::Lower>().toDenseMatrix();
+      const Matrix full = x.transpose() * raw * y;
+      Eigen::Map<Matrix>(right.row(q).data(), 3, 6) = full.topRows(3);
+      Eigen::Map<Matrix>(right.row(q).data() + 18, 3, 3) = full.bottomRightCorner(3, 3);
+      Eigen::Map<Matrix>(left.row(q).data(), 3, 3) = full.topRightCorner(3, 3);
+    }
+  }
+  const Matrix w = Matrix::Random(6, 8);
+  const Matrix expected = (w * left).transpose() * (w * right);
+  RiPanels scratch;
+  for (int rows : {1, 2, 4}) {
+    scratch.rows = rows;
+    const double error = (project_ri(p, cache, w, scratch) - expected).norm() / expected.norm();
+    std::cout << "RI projection rows " << rows << " relative error " << error << '\n';
+    check(error <= 1e-10, "RI triples projection");
+  }
+}
+
 // Checks the pair-dependent screens and common triples defaults against
-// Psi4 1.11 for both integral paths and both triples algorithms.
+// the CC presets for both integral paths and both triples algorithms.
 void presets() {
   struct Expected {
     PnoPreset level;
     double pno, pairs, doi, mkn, pre, coarse;
   };
   const Expected profiles[] = {
-      {PnoPreset::loose, 1e-6, 1e-3, 2e-2, 1e-3, 1e-6, 1e-6},
-      {PnoPreset::normal, 3.33e-7, 1e-4, 1e-2, 1e-3, 1e-6, 1e-6},
+      {PnoPreset::loose, 1e-6, 1e-3, 2e-2, 1e-3, 1e-6, 1e-4},
+      {PnoPreset::normal, 3.33e-7, 1e-4, 1e-2, 1e-3, 1e-6, 1e-5},
       {PnoPreset::tight, 1e-7, 1e-5, 5e-3, 1e-3, 1e-7, 1e-6},
       {PnoPreset::very_tight, 1e-8, 1e-6, 5e-3, 1e-4, 1e-8, 1e-7}};
   DlpnoCcsdTOptions t;
@@ -53,7 +99,8 @@ void presets() {
                   m.t_cut_mkn == (ri ? p.mkn : 0), "CC preset");
         near(m.t_cut_pre, p.pre, 1e-20, "distant pair screen");
         near(m.t_cut_pairs_mp2, p.coarse, 1e-20, "coarse pair screen");
-        check(t.max_iterations == 42 && t.t_cut_tno_pre == 1e-7 && t.t_cut_tno == 1e-9 &&
+        check(t.auto_triples_pre && t.max_iterations == 42 &&
+                  t.t_cut_tno_pre == 1e-7 && t.t_cut_tno == 1e-9 &&
                   t.min_tnos == 9 && t.max_weak_pairs == 1 && t.t_cut_triples_weak == 1e-8 &&
                   t.t_cut_do_pre == 0.02 && t.t_cut_do == 0.01 &&
                   t.t_cut_mkn_pre == (ri ? 0.1 : 0) && t.t_cut_mkn == (ri ? 0.01 : 0),
@@ -232,6 +279,32 @@ void classify() {
   check(space.strong == 19 && space.weak == 1 && triples.back().weak, "stable cumulative cutoff");
 }
 
+// Use distinct coarse and refined ranks so a reused or double-counted
+// contribution changes the energy. Unfreeze oxygen to exceed 16 triples.
+void adaptive(const AoIntegrals& ao, const RhfResult& hf) {
+  DlpnoCcsdTOptions o;
+  o.mode = DlpnoTriplesMode::t0;
+  o.ccsd.mp2.orbitals.frozen_core = false;
+  o.t_cut_tno_pre = 1;
+  const auto full = run_dlpno_ccsd_t(ao, hf, o);
+  o.t_cut_triples_weak = 1e-30;
+  const auto refined = run_dlpno_ccsd_t(ao, hf, o);
+  check(full.converged && refined.converged && refined.timing.stopped_early &&
+            refined.space.pre.triples == refined.timing.sampled &&
+            refined.space.refined.triples == full.space.refined.triples,
+        "adaptive refine all");
+  near(*refined.triples_energy, *full.triples_energy, 1e-13, "discard sample energy");
+  o.t_cut_triples_weak = 1;
+  const auto sampled = run_dlpno_ccsd_t(ao, hf, o);
+  o.auto_triples_pre = false;
+  const auto fixed = run_dlpno_ccsd_t(ao, hf, o);
+  check(sampled.converged && fixed.converged && sampled.timing.sampled > 0 &&
+            !sampled.timing.stopped_early && sampled.space.screened == full.space.refined.triples &&
+            sampled.space.pre.triples == fixed.space.pre.triples && !fixed.timing.sampled,
+        "adaptive complete screening");
+  near(*sampled.triples_energy, *fixed.triples_energy, 1e-13, "count sample once");
+}
+
 // Forces partial screening and verifies the subtracted T0 space independently.
 void screened(const AoIntegrals& ao, const RhfResult& hf) {
   DlpnoCcsdTOptions o;
@@ -321,7 +394,9 @@ void storage(const Molecule& water, const RhfResult& hf) {
       for (bool disk : {false, true}) {
         o.ccsd.force_disk = disk;
         const auto r = run_dlpno_ccsd_t(ao, hf, o);
-        check(r.converged && fs::is_empty(root.path()), "storage convergence and cleanup");
+        check(r.converged && r.ccsd.timing.workers == workers &&
+              r.timing.refined.workers == workers && r.timing.coupled.workers == workers &&
+              fs::is_empty(root.path()), "storage convergence and cleanup");
         if (!disk && workers == 1) reference = *r.corrected_energy;
         near(*r.corrected_energy, reference, 1e-10, "storage equivalence");
         if (disk) {
@@ -341,15 +416,15 @@ void storage(const Molecule& water, const RhfResult& hf) {
   DlpnoCcsdTOptions o;
   o.ccsd.scratch_directory = root.path();
   o.ccsd.force_disk = true;
-  // Auto can reduce the team and spill the CC store. Memory forbids it.
+  // Auto can spill the CC store. Memory forbids it.
   DlpnoCcsdTOptions limited;
   limited.ccsd.scratch_directory = root.path();
   limited.ccsd.mp2.integrals = {true, {"cc-pvdz/C"}};
   limited.ccsd.mp2.memory_bytes = 150000;
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "RI cache requires");
-  limited.ccsd.mp2.memory_bytes = 4200000;
+  limited.ccsd.mp2.memory_bytes = 4900000;
   const auto reduced = run_dlpno_ccsd_t(ao, hf, limited);
-  check(reduced.converged && reduced.ccsd.timing.volumes && fs::is_empty(root.path()),
+  check(reduced.converged && reduced.ccsd.timing.workers == 4 && reduced.ccsd.timing.volumes && fs::is_empty(root.path()),
         "automatic RI spill and cleanup");
   limited.ccsd.mp2.storage = DlpnoStorageMode::memory;
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "available");
@@ -373,7 +448,7 @@ void storage(const Molecule& water, const RhfResult& hf) {
     check(fs::is_empty(root.path()), "failed scratch cleanup");
   }
   // Isolate the triples planner from the larger four-center CC store. Make
-  // the persistent cubes exceed the budget even after reducing the team.
+  // the persistent cubes exceed the budget at four workers.
   o.ccsd.force_disk = false;
   CorrelationIntegrals fit(ao, o.ccsd.mp2.integrals);
   std::vector<Triple> triples(16);
@@ -382,11 +457,17 @@ void storage(const Molecule& water, const RhfResult& hf) {
     p.neighbors = {0, 1, 2, 3};
   }
   o.ccsd.mp2.memory_bytes = 480000;
+  rejects([&] { plan_triples(ao, o.ccsd, triples, 0, fit, true); }, "requested threads 4");
+  AoIntegrals serial(water, {"cc-pvdz"});
+  CorrelationIntegrals single(serial, o.ccsd.mp2.integrals);
+  check(plan_triples(serial, o.ccsd, triples, 0, single, true).workers == 1,
+        "one worker fits the same budget");
+  o.ccsd.mp2.memory_bytes = 1900000;
   const auto plan = plan_triples(ao, o.ccsd, triples, 0, fit, true);
-  check(plan.disk_bytes && plan.tile < 19 && plan.workers == 1 &&
+  check(plan.disk_bytes && plan.tile < 19 && plan.workers == 4 && plan.spill_t &&
             plan.bytes <= o.ccsd.mp2.memory_bytes,
         "automatic triples spill");
-  o.ccsd.mp2.memory_bytes = 2600000;
+  o.ccsd.mp2.memory_bytes = 4100000;
   const auto mixed = plan_triples(ao, o.ccsd, triples, 0, fit, true);
   check(mixed.disk_bytes == mixed.persistent / 2 && !mixed.spill_t, "only W/V spill");
   {
@@ -404,13 +485,14 @@ void storage(const Molecule& water, const RhfResult& hf) {
           "resident T3 has no traffic");
   }
   o.ccsd.mp2.memory_bytes = 1;
-  rejects([&] { plan_triples(ao, o.ccsd, triples, 0, fit, true); }, "require at least");
+  rejects([&] { plan_triples(ao, o.ccsd, triples, 0, fit, true); }, "requires at least");
 }
 
 }  // namespace
 
 // Reuses the reference water geometry and the same tight RHF solve.
 int main() {
+  ri_projection();
   presets();
   ordered_sum();
   one_step();
@@ -420,6 +502,7 @@ int main() {
   AoIntegrals ao(water, {"cc-pvdz"}, 4);
   const auto hf = run_rhf(ao, {125, 1e-11});
   storage(water, hf);
+  adaptive(ao, hf);
   screened(ao, hf);
   boundaries(ao, hf);
   reference(ao, hf);

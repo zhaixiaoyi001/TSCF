@@ -1,5 +1,6 @@
 // Solves the closed-shell CCSD amplitude equations and drives optional triples.
 
+#include "common/workspace.hpp"
 #include "tscf/ccsd.hpp"
 
 #include "ccsd_integrals.hpp"
@@ -462,7 +463,7 @@ namespace {
 
 // Initializes and iterates the amplitudes in `result`, recording the current
 // energy and convergence status before extrapolating the next trial. Uses
-// the worker limit selected by the integral storage plan.
+// the team reserved before selecting the integral storage layout.
 void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
                    const CcsdOptions& options, const ProgressCallback& progress, int threads) {
   initialize_amplitudes(fock, g, result);
@@ -569,10 +570,12 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
       ? checked_sum(matrix_bytes(n_ao, n_active), matrix_bytes(n_active, n_active))
       : triples_threads ? std::max(fock_workspace, semicanonical_workspace_bytes(n_ao, n_active))
                         : fock_workspace;
-  const auto minimum_workspace = std::max({iteration.serial_bytes, triples_workspace, orbital_workspace});
+  const auto minimum_workspace = std::max({checked_sum(iteration.serial_bytes,
+      checked_product(iteration.max_workers - 1, iteration.extra_worker_bytes)),
+      triples_workspace, orbital_workspace});
   if (minimum_workspace > options.memory_bytes)
-    throw std::runtime_error("CCSD memory budget is too small for the Fock and amplitude working sets (requires " +
-                             std::to_string(minimum_workspace) + " bytes)");
+    insufficient_memory(with_triples ? "CCSD(T)" : "CCSD", integrals.threads(), options.memory_bytes,
+                        minimum_workspace, "memory", "Fock and amplitude workspace");
   auto storage = plan_ccsd_integrals(integrals, n_active, result.occupied, options.memory_bytes,
                                     iteration, triples_workspace, limits, bool(progress));
   if (progress) progress(MemoryEstimate{MemoryStage::ccsd, retained, std::max(

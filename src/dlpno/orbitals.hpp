@@ -10,4 +10,9 @@ namespace tscf::detail {
 Eigen::Index validate_orbitals(const AoIntegrals& ao, const RhfResult& ref,
                                const DlpnoOptions& options);
 
+// Solves a validated PAO domain on the calling thread. Triples need only
+// the virtual-space representation and may omit the AO coefficients.
+PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,
+                       const std::vector<Eigen::Index>& indices, bool build_ao);
+
 }  // namespace tscf::detail

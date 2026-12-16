@@ -1,5 +1,6 @@
 // Builds RHF Coulomb and exchange matrices from packed three-center rows.
 // RI-J stores raw integrals. RI-JK stores metric-orthonormalized factors.
+#include "common/workspace.hpp"
 #include "fock.hpp"
 #include "common/array_size.hpp"
 #include "integrals/ri_integrals.hpp"
@@ -7,13 +8,6 @@
 
 namespace tscf::detail {
 namespace {
-
-// Reports the minimum payload before requesting an unworkable allocation.
-void require_memory(size_t budget, size_t bytes) {
-  if (budget < bytes)
-    throw std::runtime_error("SCF RI memory budget too small (requires " +
-                             std::to_string(bytes) + " bytes)");
-}
 
 // Reserves the metric, solver, contraction workspaces and disk metadata.
 // Generation and iteration reuse the remaining budget at different times.
@@ -27,15 +21,16 @@ ScfFitPlan plan_cache(size_t budget, size_t fixed, size_t n, size_t aux, size_t 
   const auto per_worker = checked_sum(row, checked_product(jk ? 4 : 1, matrix_bytes(n, n)));
   const auto metadata = array_bytes<ScratchBlock>(rows);
   const auto minimum = checked_sum(metadata, std::max(row, column));
-  // Prefer a resident cache if one worker and at least one AO pair fit.
+  // Reserve the whole team before choosing RAM or scratch.
+  const int workers = threads;
+  const auto team = checked_sum(fixed, checked_product(workers, per_worker));
   const auto ram = checked_sum(cache, column);
-  const bool disk = checked_sum(fixed, checked_sum(per_worker, ram)) > budget;
-  const auto store = disk ? metadata : cache;
-  require_memory(budget, checked_sum(fixed, checked_sum(per_worker, disk ? minimum : ram)));
-  const auto available = budget - fixed - store;
-  const int workers = std::min<size_t>(threads,
-      (available - (disk ? std::max(row, column) : column)) / per_worker);
-  const auto reserved = checked_sum(checked_sum(fixed, store), checked_product(workers, per_worker));
+  const bool disk = checked_sum(team, ram) > budget;
+  const auto required = checked_sum(team, disk ? minimum : ram);
+  if (required > budget)
+    insufficient_memory("SCF RI", threads, budget, required, disk ? "disk" : "memory",
+                        "J/K accumulators and cache panel");
+  const auto reserved = checked_sum(team, disk ? metadata : cache);
   const auto remaining = budget - reserved;
   // Cap the short-lived transformation panel even for an unlimited budget.
   const auto width = std::min({pairs, remaining / column,
@@ -70,7 +65,8 @@ RhfFock::RhfFock(const AoIntegrals& ao, const RhfOptions& options, size_t base,
   const bool jk = mode_ == ScfIntegralMode::ri_jk;
   const auto common = checked_sum(base, fit_->shell_bytes());
   size_t peak = checked_sum(common, checked_product(5, matrix_bytes(aux, aux)));
-  require_memory(options.memory_bytes, peak);
+  if (peak > options.memory_bytes)
+    insufficient_memory("SCF RI", ao.threads(), options.memory_bytes, peak, "memory", "Coulomb metric");
   const auto info = fit_->factor(ao.threads(), progress);
   rows_ = jk ? info.rank : aux;
   const auto contractions = checked_sum(array_bytes<double>(checked_product(3, aux)),

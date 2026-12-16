@@ -4,6 +4,7 @@
 // Runs closed-shell RHF with a conditioned overlap basis, a SAD
 // guess, and DIIS.
 
+#include "common/workspace.hpp"
 #include "tscf/rhf.hpp"
 #include "fock.hpp"
 
@@ -124,10 +125,10 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
 
   const auto mode = options.integrals.mode;
   const bool full_occupied = mode == ScfIntegralMode::ri_jk;
-  const auto base = progress || mode != ScfIntegralMode::four_center
-                        ? rhf_workspace_bytes(integrals, options) : 0;
-  if (mode != ScfIntegralMode::four_center && options.memory_bytes < base)
-    throw std::runtime_error("SCF RI memory budget too small for RHF workspace");
+  const auto base = rhf_workspace_bytes(integrals, options);
+  if (options.memory_bytes < base)
+    detail::insufficient_memory(mode == ScfIntegralMode::four_center ? "RHF" : "SCF RI",
+        integrals.threads(), options.memory_bytes, base, "memory", "RHF matrices and DIIS");
   if (progress && mode == ScfIntegralMode::four_center)
     progress(MemoryEstimate{MemoryStage::rhf, integrals.retained_memory_bytes(), base});
   const detail::ScopedThreads scope(integrals.threads());

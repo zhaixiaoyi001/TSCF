@@ -28,6 +28,13 @@ void diagonalize(Eigen::SelfAdjointEigenSolver<Matrix>& solver, const Matrix& a)
 
 }  // namespace
 
+Matrix pair_density(const Matrix& t, bool repeated) {
+  const Matrix b = 2 * t - t.transpose();
+  Matrix density = b * t.transpose() + b.transpose() * t;
+  if (repeated) density *= 0.5;
+  return density;
+}
+
 double pair_energy(const Matrix& k, const Eigen::Ref<const Matrix>& t) {
   return (k.array() * (2 * t.array() - t.transpose().array())).sum();
 }
@@ -42,14 +49,13 @@ PnoPair truncate_pair(const Matrix& t, Eigen::Index i, Eigen::Index j, const Mat
   PnoPair p;
   p.i = i;
   p.j = j;
-  const Matrix b = 2 * t - t.transpose();
   Eigen::SelfAdjointEigenSolver<Matrix> solver;
-  // Both orientations contribute even for a diagonal occupied pair.
-  diagonalize(solver, b * t.transpose() + b.transpose() * t);
+  diagonalize(solver, pair_density(t, options.prepare_cc && i == j));
   p.occupations = solver.eigenvalues().reverse();
   Eigen::Index rank = energies.size();
   if (!options.retain_all_pnos) {
-    const auto kept = (p.occupations.array() >= options.t_cut_pno).count();
+    const double cutoff = i == j ? options.diagonal_pno_cutoff() : options.t_cut_pno;
+    const auto kept = (p.occupations.array() >= cutoff).count();
     rank = std::min(rank, std::max<Eigen::Index>(options.min_pnos, kept));
   }
   const Matrix u = solver.eigenvectors().rightCols(rank).rowwise().reverse();

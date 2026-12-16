@@ -95,6 +95,32 @@ void benchmark(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals&
   std::cout << ao.threads() << " threads, 1024 domains " << times[3] << " ms\n";
 }
 
+// For T = diag(1, 0.2, 0.1), the normalized ii occupations are the
+// squares of these amplitudes. Only the first two pass 0.03 * 1.
+void diagonal_density() {
+  Matrix k = Matrix::Zero(3, 3);
+  k.diagonal() << -2, -0.4, -0.2;
+  const Eigen::VectorXd e = Eigen::VectorXd::Zero(3);
+  DlpnoMp2Options o;
+  o.retain_all_pnos = false;
+  o.t_cut_pno = 1;
+  const auto mp2 = detail::build_pno_pair(0, 0, k, e, -2, o);
+  check(mp2.occupations.isApprox(Eigen::Vector3d(2, 0.08, 0.02), 1e-12) &&
+            mp2.initial.rows() == 1, "standalone MP2 diagonal density");
+  o.prepare_cc = true;
+  const auto ii = detail::build_pno_pair(0, 0, k, e, -2, o);
+  const auto ij = detail::build_pno_pair(0, 1, k, e, -2, o);
+  check(ii.occupations.isApprox(Eigen::Vector3d(1, 0.04, 0.01), 1e-12) &&
+            ii.initial.rows() == 2 && ij.initial.rows() == 1, "CC singles cutoff");
+  o.retain_all_pnos = true;
+  const auto full = detail::build_pno_pair(0, 0, k, e, -2, o);
+  o.retain_all_pnos = false;
+  const auto rebuilt = detail::rebuild_cc(full, -2, o);
+  check(rebuilt.amplitudes.rows() == 2 &&
+            std::abs(detail::pair_energy(rebuilt.integrals, rebuilt.amplitudes) + 2.08) < 1e-12,
+        "CC diagonal reprojection");
+}
+
 // Uses an asymmetric T with a known density spectrum and a null direction.
 // Checks both orientations of a rectangular projection via the full space.
 void pair_algebra() {
@@ -212,12 +238,10 @@ void local_water(const Molecule& mol, const AoIntegrals& ao, const RhfResult& re
     check(truncated.converged && truncated.space.total_rank == cut.space.total_rank &&
           std::abs(truncated.energy - cut.energy) < 1e-10, "truncated thread consistency");
     opts = {};
-    // A smaller worker team can now recover below the original estimate.
+    // The packed iteration storage cannot be tiled or spilled.
     if (workers > 1) {
-      opts.memory_bytes = peak - 1;
-      const auto reduced = run_dlpno_mp2(parallel, ref, opts);
-      check(reduced.converged && std::abs(reduced.energy - energy) < 1e-10,
-            "reduced PNO worker budget");
+      opts.memory_bytes = times.iteration_bytes - 1;
+      rejects<std::runtime_error>([&] { run_dlpno_mp2(parallel, ref, opts); });
     }
     opts.memory_bytes = 1;
     rejects<std::runtime_error>([&] { run_dlpno_mp2(parallel, ref, opts); });
@@ -366,6 +390,7 @@ void small_molecules() {
 // Runs regressions and optionally reports one- and four-worker timings.
 int main(int argc, char** argv) {
   pair_algebra();
+  diagonal_density();
   small_molecules();
   water(argc == 2 && std::string_view(argv[1]) == "--benchmark");
 }

@@ -152,6 +152,7 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
           << "\nPNO base preset = " << pno_name(m.preset)
           << "\nTCutPairs = " << m.t_cut_pairs
           << ", TCutPairsMP2 = " << m.t_cut_pairs_mp2 << ", TCutPNO = " << m.t_cut_pno
+          << ", diagonal TCutPNO = " << m.diagonal_pno_cutoff()
           << ", TCutDO = " << m.t_cut_do;
   if (m.integrals.ri) output_ << ", TCutMKN = " << m.t_cut_mkn;
   output_ << "\nTCutDOij = " << m.t_cut_do_ij << ", TCutPre = " << m.t_cut_pre

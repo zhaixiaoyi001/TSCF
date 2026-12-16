@@ -3,6 +3,7 @@
 #include "dlpno/cc.hpp"
 #include "cc/ccsd_integrals.hpp"
 #include "tscf/correlation_integrals.hpp"
+#include "tscf/mp2.hpp"
 
 #include <Eigen/QR>
 #include <cmath>
@@ -154,6 +155,33 @@ void one_step(bool ri) {
   }
 }
 
+// Canonical occupied orbitals eliminate MP2 pair coupling. The loss from
+// both successive projections must telescope to dense MP2 minus the final
+// projected energy, even when the CC cutoff discards many directions.
+void projection_loss(const AoIntegrals& ao, const RhfResult& ref, DlpnoCcsdOptions o) {
+  o.mp2.orbitals.localize = false;
+  o.mp2.retain_all_pnos = false;
+  o.mp2.t_cut_pno = 1e-5;
+  Mp2Options conventional;
+  conventional.integrals = o.mp2.integrals;
+  const auto dense = run_mp2(ao, ref, conventional);
+  const auto r = run_dlpno_ccsd(ao, ref, o);
+  check(r.converged && r.mp2.pno_correction < -1e-6, "nontrivial CC truncation");
+  double projected = 0;
+  for (const auto& p : r.mp2.cc_pairs) {
+    if (p.i == p.j)
+      check(r.singles[p.i].size() == p.coefficients.cols(), "diagonal singles dimension");
+    for (Index a = 0; a < p.amplitudes.rows(); ++a)
+      for (Index b = 0; b < p.amplitudes.cols(); ++b)
+        projected += (p.i == p.j ? 1 : 2) * p.amplitudes(a,b) *
+                     (2 * p.integrals(a,b) - p.integrals(b,a));
+  }
+  near(projected, r.mp2.energy, 1e-12, "reconstructed projected MP2");
+  near(r.mp2.pno_correction, dense.energy - projected, 1e-10, "two-stage PNO loss");
+  near(*r.corrected_energy, r.strong_energy + dense.energy - projected, 1e-10,
+       "single CC truncation correction");
+}
+
 // Checks both full limits with conventional RHF and the project's /C basis.
 // PySCF 2.15.1 references use a fixed RHF Fock and B V^-1 B^T for RI.
 void full_limit(const Molecule& mol) {
@@ -166,6 +194,7 @@ void full_limit(const Molecule& mol) {
     if (ri) o.mp2.integrals = {true, {"cc-pvdz/C"}};
     o.energy_convergence = 1e-11;
     o.r1_convergence = o.r2_convergence = 1e-9;
+    projection_loss(ao, ref, o);
     for (int rotation = 0; rotation < 3; ++rotation) {
       o.mp2.orbitals.localize = rotation == 1;
       if (rotation == 2)
@@ -262,7 +291,8 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
       o.force_disk = false;
       o.mp2.t_cut_pairs = 0.01;
       o.mp2.t_cut_pairs_mp2 = 0.001;
-      o.mp2.t_cut_pno = 4e-4;
+      // Discard a direction even with the tighter diagonal singles cutoff.
+      o.mp2.t_cut_pno = 1e-3;
       const auto r = run_dlpno_ccsd(ao, ref, o);
       const auto& d = r.mp2.domains;
       check(r.converged && d.distant == 16 && d.eliminated && d.weak && d.strong &&
@@ -285,7 +315,7 @@ void storage(const Molecule& water, const fs::path& root) {
   rejects([&] { run_dlpno_ccsd(ao, ref, o); }, "requires at least");
   o.mp2.memory_bytes = 5200000;
   const auto small = run_dlpno_ccsd(ao, ref, o);
-  check(small.converged && small.timing.volumes && small.timing.factors.block_rows < 300 &&
+  check(small.converged && small.timing.workers == 4 && small.timing.volumes && small.timing.factors.block_rows < 300 &&
         small.timing.workspace_bytes <= o.mp2.memory_bytes,
         "automatic spill and bounded row buffer");
   near(*small.corrected_energy, -0.21117537183546, 1e-8, "blocked transform");
@@ -315,6 +345,23 @@ void storage(const Molecule& water, const fs::path& root) {
     }, write ? "opening for write" : "reading");
     check(fs::is_empty(root), "cleanup after I/O failure");
   }
+}
+
+// H2 has a single diagonal pair. CCSD is exact in its retained orbital
+// space, so compare directly with the SVD/FCI oracle in reference_dlpno_ccsd.py.
+void truncated_hydrogen() {
+  AoIntegrals ao({{{1, 0, 0, 0}, {1, 0, 0, 1.4}}}, {"cc-pvdz"});
+  const auto hf = run_rhf(ao, {125, 1e-12});
+  DlpnoCcsdOptions o;
+  o.mp2.retain_all_pnos = false;
+  o.mp2.t_cut_pno = 1e-3;
+  o.energy_convergence = 1e-12;
+  o.r1_convergence = o.r2_convergence = 1e-10;
+  const auto r = run_dlpno_ccsd(ao, hf, o);
+  check(r.converged && r.singles.size() == 1 && r.singles[0].size() == 8 &&
+            r.singles[0].norm() > 1e-5, "truncated H2 singles");
+  near(r.strong_energy, -0.0346434474927757, 1e-9, "H2 projected FCI");
+  near(r.mp2.pno_correction, -8.329203934484206e-5, 1e-10, "H2 SVD projection loss");
 }
 
 // Covers empty and redundant PAOs, bad references, unsafe denominators,
@@ -379,6 +426,7 @@ int main() {
   Molecule water{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
   one_step(false);
   one_step(true);
+  truncated_hydrogen();
   full_limit(water);
   boundaries(water);
   const ScratchDirectory suite(fs::temp_directory_path(), 0);

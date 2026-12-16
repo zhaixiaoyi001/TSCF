@@ -148,7 +148,7 @@ class CcsdIntegrals {
 };
 
 // Plans integral and solver storage for occupied-first active orbitals.
-// Caps iteration workers at the spare memory after fixing the integral layout.
+// Reserves iteration workers before choosing the integral layout.
 // Throws when the working set or a required scratch row cannot fit.
 CcsdIntegralStorage plan_ccsd_integrals(const AoIntegrals& integrals, std::size_t active,
                                        std::size_t occupied, std::size_t memory,

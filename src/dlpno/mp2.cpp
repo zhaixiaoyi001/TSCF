@@ -1,4 +1,5 @@
 // Screened occupied-pair MP2 and optional CC pair-space preparation.
+#include "common/workspace.hpp"
 #include "pairs.hpp"
 #include "domains.hpp"
 #include "orbitals.hpp"
@@ -67,7 +68,7 @@ struct Preparation {
   }
 
   // Processes all pairs sharing one fitting and PAO domain in affordable
-  // batches. Shrinks the batch and worker team before rejecting the budget.
+  // batches. Shrinks batches and tiles before rejecting the budget.
   void group(const Indices& fit, const Indices& paos, const std::vector<size_t>& slots,
              const std::vector<Candidate>& candidates, const DlpnoMp2Options& controls,
              std::vector<PnoPair>& pairs, bool coarse, size_t& retained) {
@@ -104,20 +105,12 @@ struct Preparation {
           timing.pno_bytes = std::max(timing.pno_bytes, build + extra);
           break;
         }
-        if (provider.ao_stats().disk && shrink(retained)) continue;
+        if (shrink(retained)) continue;
         if (batch > 1) batch = (batch + 1) / 2;
-        else if (width > 1 && build <= options.memory_bytes) width = (width + 1) / 2;
-        else if (workers > 1) {
-          --workers;
-          width = r;
-          batch = slots.size() - first;
-        } else if (shrink(retained)) {
-          workers = ao.threads();
-          width = r;
-          batch = slots.size() - first;
-        } else throw std::runtime_error("PNO-MP2 requires at least " +
-            std::to_string(std::max(transform, build)) + " bytes for one pair, available " +
-            std::to_string(options.memory_bytes));
+        else if (width > 1) width = (width + 1) / 2;
+        else insufficient_memory("PNO-MP2", ao.threads(), options.memory_bytes,
+                                 std::max(transform, build), provider.ao_stats().disk ? "disk" : "memory",
+                                 "pair transform and PNO eigensolver");
       }
       std::vector<CorrelationIntegrals::Pair> requests;
       for (size_t k = first; k < first + batch; ++k) {
@@ -189,8 +182,8 @@ struct Preparation {
     }
     while (retained > options.memory_bytes && shrink(retained)) {}
     if (retained > options.memory_bytes)
-      throw std::runtime_error("Pair metadata and cache require " + std::to_string(retained) +
-                               " bytes, available " + std::to_string(options.memory_bytes));
+      insufficient_memory("PNO-MP2", ao.threads(), options.memory_bytes, retained,
+                          provider.ao_stats().disk ? "disk" : "memory", "pair metadata and cache");
     std::vector<PnoPair> pairs(candidates.size());
     for (const auto& [key, slots] : groups) {
       if (!coarse) {
@@ -221,22 +214,12 @@ int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, size_t cac
       checked_product(8, matrix_bytes(h + 1, h + 1))) : 0;
   const auto fixed = checked_sum(stored, checked_sum(diis, checked_product(3, packed)));
   workers = std::min<size_t>(workers, pairs.size());
-  for (;;) {
-    timing.projection_bytes = checked_product(3 * workers, largest);
-    timing.iteration_bytes = checked_sum(fixed, checked_product(4 * workers, largest));
-    if (opts.prepare_cc)
-      timing.iteration_bytes = std::max(timing.iteration_bytes,
-          checked_sum(checked_sum(stored, stored - cached), checked_product(12, largest)));
-    if (timing.iteration_bytes <= opts.memory_bytes) return workers;
-    if (--workers == 0) return 0;
-  }
-}
-
-// Reports the minimum retained solution size when no team fits.
-void iteration_error(const DlpnoMp2Options& opts, const DlpnoTiming& timing) {
-  throw std::runtime_error("DLPNO-MP2 iterations require " +
-                               std::to_string(timing.iteration_bytes) +
-                               " bytes, available " + std::to_string(opts.memory_bytes));
+  timing.projection_bytes = checked_product(3 * workers, largest);
+  timing.iteration_bytes = checked_sum(fixed, checked_product(4 * workers, largest));
+  if (opts.prepare_cc)
+    timing.iteration_bytes = std::max(timing.iteration_bytes,
+        checked_sum(checked_sum(stored, stored - cached), checked_product(12, largest)));
+  return timing.iteration_bytes <= opts.memory_bytes ? workers : 0;
 }
 
 // Adds one retained dimension to the summary.
@@ -310,8 +293,8 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
   const auto a = ao.overlap().rows();
   auto base = checked_product(20, matrix_bytes(a, a));
   if (base > options.memory_bytes)
-    throw std::runtime_error("PNO-MP2 preparation requires at least " + std::to_string(base) +
-                             " workspace bytes, available " + std::to_string(options.memory_bytes));
+    insufficient_memory("PNO-MP2 preparation", ao.threads(), options.memory_bytes, base,
+                        "memory", "PAO and localization matrices");
   auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals);
   if (!o.paos.cols()) throw std::runtime_error("Empty PAO space");
   DlpnoTiming timing;
@@ -359,7 +342,9 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
   int workers;
   while (!(workers = iteration_workers(pairs, base, handoff ? timing.cache_bytes : 0,
                                        ao.threads(), options, timing))) {
-    if (!handoff || !(*handoff)->shrink_ao()) iteration_error(options, timing);
+    if (!handoff || !(*handoff)->shrink_ao())
+      insufficient_memory("DLPNO-MP2 iterations", ao.threads(), options.memory_bytes,
+                          timing.iteration_bytes, timing.ao.disk ? "disk" : "memory", "Jacobi and DIIS");
     base -= timing.cache_bytes;
     timing.cache_bytes = (*handoff)->cache_bytes();
     base = checked_sum(base, timing.cache_bytes);

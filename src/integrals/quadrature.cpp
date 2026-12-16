@@ -1,4 +1,5 @@
 // IntegratorXX atomic templates, spatial batches and molecular grid traversal.
+#include "common/workspace.hpp"
 #include "quadrature.hpp"
 #include "partition.hpp"
 #include "common/array_size.hpp"
@@ -91,9 +92,9 @@ GridPlan plan_grid(const Molecule& mol, GridOptions o, int workers, size_t budge
     return checked_sum(fixed, checked_sum(shared, checked_product(workers, local)));
   };
   while (bytes() > budget && cache > 0) --cache;
-  while (bytes() > budget && workers > 1) --workers;
   while (bytes() > budget && o.block_size > 1) o.block_size /= 2;
-  if (bytes() > budget) throw std::runtime_error("Insufficient grid workspace");
+  if (bytes() > budget)
+    insufficient_memory("Grid", workers, budget, bytes(), "streaming", "grid tile and worker buffers");
   return {o, workers, cache, bytes()};
 }
 
@@ -183,7 +184,7 @@ GridStatistics traverse_grid(const Molecule& mol, const GridPlan& plan,
               (batches.begin() + int(index % batches.nbatches())).range();
           for (size_t offset = 0; offset < count; offset += o.block_size) {
             // The factory already includes r² and the full 4π solid angle.
-            const auto sample = [&](size_t k) {
+            const auto sample = [points = points, weights = weights, offset](size_t k) {
               return std::make_pair(points[offset + k], weights[offset + k]);
             };
             submit(id, host, std::min(o.block_size, count - offset), sample, b, distances, products);

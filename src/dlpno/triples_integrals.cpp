@@ -2,6 +2,7 @@
 // by the simultaneous occupied/virtual permutations for the T0 numerators.
 #include "triples.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <omp.h>
 
@@ -26,40 +27,101 @@ Matrix transform(const Matrix& occ, const Matrix& part, const Matrix& x, const M
   return g;
 }
 
-// Extracts only the selected LMO/PAO blocks for a triple. Apply W^T W
-// to the narrow (ia) leg so the large (xy) block needs no whitening.
-Matrix project_ri(const Triple& p, const std::vector<OrbitalBlock>& cache, const Matrix& w) {
+}  // namespace
+
+// Stack consecutive auxiliary rows to share the right-hand rotation.
+// Keep the narrow (ia) side for whitening even with rank-deficient metrics.
+Matrix project_ri(const Triple& p, const std::vector<OrbitalBlock>& cache, const Matrix& w,
+                  RiPanels& panels) {
   const Index r = p.energies.size(), n = p.neighbors.size(), aux = w.cols();
-  Matrix left(aux, 3 * r), right(aux, (3 + r) * (n + r));
   const auto& t = p.rotation;
-  Matrix vv(t.rows(), t.rows()), half(t.rows(), r);
-  Indices cols(t.rows());
+  const Index m = t.rows(), height = m + 3;
+  // The contraction reads (ia|jm), (ia|jb) and (ia|bd) only. Omit the
+  // unused (ia|bm) rectangle and contract one triangle of the symmetric
+  // TNO block. Each raw slice uses the same frame on both orbital legs.
+  const Index prefix = 3 * (n + r), width = prefix + triangular_size(r);
+  Matrix left(aux, 3 * r), right(aux, width), vv(r, r);
+  const auto rows = checked_product(panels.rows, height);
+  // Reserve explicitly to avoid geometric vector growth beyond the planned tile.
+  panels.packed.reserve(checked_product(rows, m));
+  panels.half.reserve(checked_product(rows, r));
+  if (panels.packed.size() < checked_product(rows, m)) panels.packed.resize(rows * m);
+  if (panels.half.size() < checked_product(rows, r)) panels.half.resize(rows * r);
+  Indices cols(m), lengths;
   Index q = 0;
-  // select() concatenates shells in fitting-atom order. Preserve that order
-  // exactly when gathering the right-hand side of the metric solve.
   for (auto atom : p.fit) {
     const auto& data = cache[atom];
-    for (size_t i = 0; i < cols.size(); ++i) {
+    // Atom-complete PAO selections normally consist of just a few runs.
+    // Compute contiguous copy lengths once for the whole fitting atom.
+    lengths.clear();
+    for (Index i = 0; i < m; ++i) {
       cols[i] = data.pao_column[p.paos[i]];
       if (cols[i] < 0) throw std::logic_error("Missing triples PAO cache column");
+      if (!i || cols[i] != cols[i - 1] + 1) lengths.push_back(0);
+      ++lengths.back();
     }
-    for (Index j = 0; j < data.rows.rows(); ++j, ++q) {
-      Eigen::Map<const Matrix> raw(data.rows.row(j).data(), data.width, data.width);
-      Eigen::Map<Matrix> block(right.row(q).data(), 3 + r, n + r);
-      block.topLeftCorner(3, n) = raw(p.key, p.neighbors);
-      block.topRightCorner(3, r).noalias() = raw(p.key, cols) * t;
-      Eigen::Map<Matrix>(left.row(q).data(), 3, r) = block.topRightCorner(3, r);
-      block.bottomLeftCorner(r, n).noalias() = t.transpose() * raw(cols, p.neighbors);
-      vv = raw(cols, cols);
-      half.noalias() = vv * t;
-      block.bottomRightCorner(r, r).noalias() = t.transpose() * half;
+    // A contiguous PAO block can go directly to GEMM without a gather.
+    const bool direct = lengths.size() == 1;
+    const Index gather = direct ? 3 : height;
+    for (Index first = 0; first < data.rows.rows();) {
+      const Index count = std::min<Index>(panels.rows, data.rows.rows() - first);
+      Eigen::Map<Matrix> packed(panels.packed.data(), count * height, m);
+      Eigen::Map<Matrix> half(panels.half.data(), count * height, r);
+      for (Index b = 0; b < count; ++b) {
+        Eigen::Map<const Matrix> raw(data.rows.row(first + b).data(), data.width, data.width);
+        for (Index i = 0; i < gather; ++i) {
+          const auto* src = raw.row(i < 3 ? p.key[i] : cols[i - 3]).data();
+          auto* dst = packed.row(b * gather + i).data();
+          Index offset = 0;
+          for (auto length : lengths) {
+            std::copy_n(src + cols[offset], length, dst + offset);
+            offset += length;
+          }
+        }
+      }
+      const Index gathered = count * gather;
+      half.topRows(gathered).noalias() = packed.topRows(gathered) * t;
+      for (Index b = 0; b < count; ++b, ++q) {
+        Eigen::Map<const Matrix> raw(data.rows.row(first + b).data(), data.width, data.width);
+        auto* dst = right.row(q).data();
+        Eigen::Map<Matrix> top(dst, 3, n + r);
+        top.leftCols(n) = raw(p.key, p.neighbors);
+        top.rightCols(r) = half.middleRows(b * gather, 3);
+        Eigen::Map<Matrix>(left.row(q).data(), 3, r) = top.rightCols(r);
+        auto rotated = half.middleRows(direct ? gathered : b * height + 3, m);
+        if (direct) rotated.noalias() = raw.block(cols[0], cols[0], m, m) * t;
+        vv.noalias() = t.transpose() * rotated;
+        dst += prefix;
+        for (Index i = 0; i < r; ++i) {
+          std::copy_n(vv.row(i).data(), i + 1, dst);
+          dst += i + 1;
+        }
+      }
+      first += count;
     }
   }
   if (q != aux) throw std::logic_error("Inconsistent triples fitting domain");
   const Matrix whitened = w * left;
   left.noalias() = w.transpose() * whitened;
-  return left.transpose() * right;
+  // Expand after contraction when only 3r rows remain. Copy backwards
+  // before mirroring so the packed source and full destination may overlap.
+  Matrix g(3 * r, prefix + r * r);
+  g.leftCols(width).noalias() = left.transpose() * right;
+  for (Index u = 0; u < g.rows(); ++u) {
+    auto* data = g.row(u).data() + prefix;
+    Index end = width - prefix;
+    for (Index i = r - 1; i > 0; --i) {
+      end -= i + 1;
+      if (end != i * r)
+        std::copy_backward(data + end, data + end + i + 1, data + i * r + i + 1);
+    }
+    for (Index i = 1; i < r; ++i)
+      for (Index j = 0; j < i; ++j) data[j * r + i] = data[i * r + j];
+  }
+  return g;
 }
+
+namespace {
 
 // Returns projected final doubles in the requested occupied orientation.
 Matrix doubles(const PairGraph& graph, const DlpnoCcsdResult& cc, const Triple& p, Index i,
@@ -77,8 +139,14 @@ void add_terms(const Triple& p, const Matrix& g, Index first, Index i, Index j, 
   const TripleKey stride{r * r, r, 1};
   Matrix connected(r, r);
   for (Index a = 0; a < width; ++a) {
-    const Eigen::Map<const Matrix> row(g.row(i * width + a).data(), 3 + r, n + r);
-    connected.noalias() = row.bottomRightCorner(r, r) * tjk;
+    const double* ptr = g.row(i * width + a).data();
+    const Eigen::Map<const Matrix> row(ptr, 3, n + r);
+    // Four-center transforms retain the extra occupied columns on each
+    // virtual row. The RI layout places the square immediately after row.
+    const Index pitch = (g.cols() - row.size()) / r;
+    const Eigen::Map<const Matrix, 0, Eigen::OuterStride<>> square(
+        ptr + row.size() + pitch - r, r, r, Eigen::OuterStride<>(pitch));
+    connected.noalias() = square * tjk;
     Eigen::Map<Eigen::RowVectorXd>(connected.data(), r * r).noalias() -= row.row(j).head(n) * tmk;
     for (Index b = 0; b < r; ++b)
       for (Index c = 0; c < r; ++c) {
@@ -111,7 +179,7 @@ double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
 void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   const Matrix& occupied, const Matrix& virtuals, const AoPairSource* source,
                   const std::vector<OrbitalBlock>& cache, const Matrix& whitening,
-                  TriplesProfile& profile, Index tile, TripleStore& store,
+                  TriplesProfile& profile, RiPanels& scratch, Index tile, TripleStore& store,
                   bool reuse, TripleState* state) {
   const Index r = p.energies.size(), n = p.neighbors.size(), a = occupied.rows();
   const double start = omp_get_wtime();
@@ -138,7 +206,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
     const auto width = std::min(tile, r - first);
     const double begin = omp_get_wtime();
     const Matrix g = source ? transform(x.leftCols(3), y.middleCols(n + first, width), x, y, *source)
-                            : project_ri(p, cache, whitening);
+                            : project_ri(p, cache, whitening, scratch);
     transforms += omp_get_wtime() - begin;
     for (int k = 0; k < 3; ++k) {
       const auto l = p.key[k];

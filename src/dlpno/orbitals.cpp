@@ -156,12 +156,12 @@ DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref
   return result;
 }
 
-namespace {
+namespace detail {
 
 // Orthogonalizes one selected PAO set, then diagonalizes its projected Fock
 // matrix. The rectangular transform includes both normalization and rotation.
 PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,
-                       const std::vector<Index>& indices) {
+                       const std::vector<Index>& indices, bool build_ao) {
   const Index nv = orbitals.paos.rows(), size = indices.size();
   PaoDomain result;
   result.transform.resize(size, 0);
@@ -196,13 +196,13 @@ PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,
   result.energies = solver.eigenvalues();
   result.transform = x * solver.eigenvectors();
   result.virtuals = q * solver.eigenvectors();
-  result.coefficients = ref.coefficients.rightCols(nv) * result.virtuals;
+  if (build_ao) result.coefficients = ref.coefficients.rightCols(nv) * result.virtuals;
   if (!result.coefficients.allFinite() || !result.transform.allFinite())
     throw std::runtime_error("Nonfinite semicanonical PAO orbitals");
   return result;
 }
 
-}  // namespace
+}  // namespace detail
 
 std::vector<PaoDomain> semicanonicalize_domains(
     const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& orbitals,
@@ -217,7 +217,7 @@ std::vector<PaoDomain> semicanonicalize_domains(
   std::vector<PaoDomain> results(domains.size());
   detail::parallel_ranges(domains.size(), ao.threads(), [&](size_t begin, size_t end, int) {
     for (size_t i = begin; i < end; ++i)
-      results[i] = solve_domain(ref, orbitals, domains[i]);
+      results[i] = detail::solve_domain(ref, orbitals, domains[i], true);
   });
   return results;
 }

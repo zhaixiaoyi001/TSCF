@@ -109,6 +109,11 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   });
   check(width && width < 5 && tiled.density.isApprox(frozen.density, 1e-11) &&
         std::abs(tiled.energy - frozen.energy) < 1e-12, "streamed RI density");
+  const AoIntegrals four(mol, {ref.name}, 4);
+  rejects([&] { run_mp2(four, hf, opts); });
+  opts.memory_bytes = ri.fit_bytes(4) + 36000;
+  check(std::abs(run_mp2(four, hf, opts).energy - frozen.energy) < 1e-12,
+        "four-worker RI-MP2 recomputation");
   opts.memory_bytes = 1;
   rejects([&] { run_mp2(ao, hf, opts); });
 
@@ -189,8 +194,23 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
         report.transform_bytes <= limited.memory_bytes &&
         std::abs(*reduced.corrected_energy - *result.corrected_energy) < 1e-10,
         "automatic RI local MP2 spill");
+  rejects([&] { run_dlpno_mp2(four, hf, limited); });
   limited.storage = DlpnoStorageMode::memory;
   rejects([&] { run_dlpno_mp2(ao, hf, limited); });
+  // A four-worker transform fits after migrating the RI rows. The same
+  // budget cannot cover a resident cache and all worker matrices.
+  limited.memory_bytes += ri.fit_bytes(4) - ri.fit_bytes(1);
+  rejects([&] { run_dlpno_mp2(four, hf, limited); });
+  for (const auto mode : {DlpnoStorageMode::automatic, DlpnoStorageMode::disk}) {
+    limited.storage = mode;
+    const auto spilled = run_dlpno_mp2(four, hf, limited, [&](const ProgressEvent& e) {
+      if (const auto* t = std::get_if<DlpnoTiming>(&e)) report = *t;
+    });
+    check(spilled.converged && report.workers == 4 && report.ao.disk &&
+          report.transform_bytes <= limited.memory_bytes &&
+          std::abs(*spilled.corrected_energy - *result.corrected_energy) < 1e-10,
+          "fixed-team RI local MP2 spill");
+  }
   check(std::filesystem::is_empty(root.path()), "limited MP2 cleanup");
 
   CorrelationIntegrals exact(ao, {});

@@ -5,14 +5,14 @@ file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t0.inp" t0)
 file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t0.inp" ri0)
 file(READ "${SOURCE}/test/h2o-dlpno-ccsd-t.inp" t)
 file(READ "${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
-job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
+job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "AutoTriplesPre = 1" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
     "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
-    "[(]T0[)] correction = -0[.]0029159" "Total energy = -76[.]24089")
+    "[(]T0[)] correction = -0[.]0029167" "Total energy = -76[.]24089")
 job(ri0 "${ri0}" 0 "PNO base preset = TightPNO" "TCutPre = 1e-07" "TCutMKNTriplesPre = 0[.]1" "TCutMKNTriples = 0[.]01"
     "[(]T0[)] correction = -0[.]0029278")
 job(t "${t}" 0 "TriplesMaxIter = 100" "TCutTNOStrongScale = 10" "TCutTNOWeakScale = 100"
     "FCutT = 0[.]001" "TCutIter = 1e-05" "TriplesEnergyTol = 1e-09" "TriplesResidualTol = 1e-07"
-    "Iteration-space [(]T0[)]" "max RMS" "[(]T[)] correction = -0[.]0030315"
+    "Iteration-space [(]T0[)]" "max RMS" "[(]T[)] correction = -0[.]0030322"
     "Triples bytes read / written" "Total energy = -76[.]24100")
 job(ri "${ri}" 0 "RI-DLPNO-CCSD[(]T[)]" "AO three-center" "LMO/PAO RI cache bytes"
     "Refined [(]T0[)] starting" "integral transform .* worker-s, contraction" "[(]T[)] correction = -0[.]0030437")
@@ -35,15 +35,19 @@ function(check_preset level pre coarse counts)
         "Triples candidates / excluded / screened / strong / weak = ${counts} /")
 endfunction()
 # Exercise both deterministic sample decisions on the same occupied graph.
-string(REPLACE "LEVEL" "AutoTriplesPre true\nTCutTriplesWeak 1e-30" probe "${dimer}")
+string(REPLACE "LEVEL" "TCutTriplesWeak 1e-30" probe "${dimer}")
 job(probe "${probe}" 0 "AutoTriplesPre hits 0 / 8, refine all" "for 32 triples")
+string(REPLACE "LEVEL" "AutoTriplesPre false" fixed "${dimer}")
+job(fixed "${fixed}" 0 "AutoTriplesPre = 0" "Preliminary [(]T0[)] starting, 32 triples")
 string(REPLACE "1e-30" "1" screen "${probe}")
-job(screen "${screen}" 0 "AutoTriplesPre hits 8 / 8, continue screening" "84 / 52 / 32 /")
-check_preset(LoosePNO 1e-06 1e-06 "84 / 80")
-check_preset(NormalPNO 1e-06 1e-06 "84 / 52")
+job(screen "${screen}" 0 "AutoTriplesPre hits 8 / 8, continue screening" "36 / 4 / 32 /")
+check_preset(LoosePNO 1e-06 0[.]0001 "32 / 28")
+check_preset(NormalPNO 1e-06 1e-05 "36 / 4")
 check_preset(TightPNO 1e-07 1e-06 "84 / 36")
 check_preset(VeryTightPNO 1e-08 1e-07 "112 / 12")
 
+string(REPLACE "LEVEL" "TCutPairs 1e-3" capped "${small}")
+job(capped "${capped}" 0 "TCutPairsMP2 = 1e-06")
 string(REPLACE "LEVEL" "TCutPairs 2e-6\nTightPNO" linked "${small}")
 job(linked "${linked}" 0 "TCutPairs = 2e-06" "TCutPre = 2e-08" "TCutPairsMP2 = 2e-07")
 string(REPLACE "TightPNO" "TCutPre 0\nTCutTNO 2e-9\nTCutTNOStrongScale 5\nVeryTightPNO\nTCutPairsMP2 0"

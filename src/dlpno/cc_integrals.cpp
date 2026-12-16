@@ -1,6 +1,7 @@
 // Static integrals for the T1-transformed local equations. An exact row is
 // (mu nu|xy) times the symmetric AO product on the other leg. An RI row
 // uses the same whitened factor on both legs. Neither requires a vvvv array.
+#include "common/workspace.hpp"
 #include "cc.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "runtime/execution.hpp"
@@ -35,7 +36,7 @@ void edges(const PairGraph& graph, const Pair& p, Visit visit) {
 }
 
 // Estimates simultaneously live numerical payloads, including a private
-// factor read buffer on disk. Limit the tile first and then the worker team.
+// factor read buffer on disk. Shrink tiles while retaining the requested team.
 bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& graph,
           CorrelationIntegrals& fit, bool disk, DlpnoCcsdTiming& t, size_t retained_bytes,
           std::string& limiting) {
@@ -103,11 +104,7 @@ bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& gra
     if (t.factors.block_rows > 1 && iteration > checked_sum(transform, disk ? largest : 0))
       t.factors.block_rows = (t.factors.block_rows + 1) / 2;
     else if (t.tile > 1) t.tile = (t.tile + 1) / 2;
-    else if (t.workers > 1) {
-      --t.workers;
-      t.tile = max_m;
-      t.factors.block_rows = disk ? target : 0;
-    } else return false;
+    else return false;
   }
 }
 
@@ -177,8 +174,9 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     bool disk = mode != DlpnoStorageMode::memory && feasible(true);
     while (!disk && mode == DlpnoStorageMode::disk && fit.shrink_ao()) disk = feasible(true);
     if (!disk)
-      throw std::runtime_error("DLPNO-CCSD requires at least " + std::to_string(t.workspace_bytes) +
-          " workspace bytes" + limiting + ", available " + std::to_string(o.mp2.memory_bytes));
+      insufficient_memory("DLPNO-CCSD", ao.threads(), o.mp2.memory_bytes, t.workspace_bytes,
+                          mode == DlpnoStorageMode::memory ? "memory" : "disk",
+                          "CC workspace" + limiting);
     block_rows_ = t.factors.block_rows;
     t.factors.disk = true;
     t.factors.automatic = mode == DlpnoStorageMode::automatic;
