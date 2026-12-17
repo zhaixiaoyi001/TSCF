@@ -230,7 +230,7 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     // returning diagnostics, re-evaluate every skipped equation against the
     // very same old amplitudes. Resume unrestricted sweeps if necessary.
     const auto sweep = [&](bool skipped) {
-      parallel_triples(count, workers, [&](size_t task, int) {
+      parallel_dynamic(count, workers, [&](size_t task, int) {
         const size_t z = order.empty() ? task : order[task];
         const auto& p = triples[z];
         const auto& e = p.energies;

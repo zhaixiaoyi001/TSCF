@@ -76,6 +76,8 @@ class LocalStore {
   void bra(const Pair& p, Index row, Matrix& left) const;
   // True for a symmetric (whitened) factorization.
   bool ri() const { return !source_; }
+  // Maps a residual task to its pair, starting with expensive contractions.
+  size_t scheduled_pair(size_t task) const { return schedule_[task]; }
   // Returns the amplitude phase footprint before releasing any AO cache.
   size_t iteration_bytes() const { return iteration_bytes_; }
   // Copies final cumulative scratch counters after all workers join.
@@ -83,6 +85,7 @@ class LocalStore {
 
  private:
   std::vector<LocalBlock> blocks_;
+  std::vector<size_t> schedule_;
   std::vector<Matrix> coefficients_;
   std::unique_ptr<AoPairSource> source_;
   std::unique_ptr<ScratchDirectory> directory_;

@@ -328,46 +328,42 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
     const auto& buf = engine.results();
 
     // loop over permutationally-unique set of shells
-    for (auto s1 = 0l, s1234 = 0l; s1 != nshells; ++s1) {
+    size_t offset = thread_id, computed = 0;
+    for (auto s1 = 0l; s1 != nshells; ++s1) {
       auto bf1_first = shell2bf[s1];  // first basis function in this shell
       auto n1 = obs[s1].size();       // number of basis functions in this shell
 
-      auto sp12_iter = shellpair_data.at(s1).begin();
-
-      for (const auto& s2 : shellpairs.at(s1)) {
+      const auto& partners = shellpairs.at(s1);
+      for (size_t pair = 0; pair < partners.size(); ++pair) {
+        const auto s2 = partners[pair];
         auto bf2_first = shell2bf[s2];
         auto n2 = obs[s2].size();
-
-        const auto* sp12 = sp12_iter->get();
-        ++sp12_iter;
+        const auto* sp12 = shellpair_data[s1][pair].get();
 
         // Exchange couples only cross-pairs. Within-pair densities matter
         // solely for the two Coulomb updates in a conventional build.
         const auto Dnorm12 = do_schwarz_screen && !exchange_only ? D_shblk_norm(s1, s2) : 0.;
 
         for (auto s3 = 0; s3 <= s1; ++s3) {
+          // Carry the cyclic quartet assignment across rows, skipping
+          // other workers' entries without changing summation order.
+          const auto& row = shellpairs.at(s3);
+          const auto length = s1 == s3 ? pair + 1 : row.size();
+          auto k = offset;
+          if (k >= length) {
+            offset -= length;
+            continue;
+          }
           auto bf3_first = shell2bf[s3];
           auto n3 = obs[s3].size();
-
           const auto Dnorm123 =
               do_schwarz_screen
                   ? std::max(D_shblk_norm(s1, s3),
                              std::max(D_shblk_norm(s2, s3), Dnorm12))
                   : 0.;
-
-          auto sp34_iter = shellpair_data.at(s3).begin();
-
-          const auto s4_max = (s1 == s3) ? s2 : s3;
-          for (const auto& s4 : shellpairs.at(s3)) {
-            if (s4 > s4_max)
-              break;  // for each s3, s4 are stored in monotonically increasing
-                      // order
-
-            // must update the iter even if going to skip s4
-            const auto* sp34 = sp34_iter->get();
-            ++sp34_iter;
-
-            if ((s1234++) % team_size != thread_id) continue;
+          for (; k < length; k += team_size) {
+            const auto s4 = row[k];
+            const auto* sp34 = shellpair_data[s3][k].get();
 
             const auto Dnorm1234 =
                 do_schwarz_screen
@@ -401,7 +397,7 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
             if (buf_1234 == nullptr)
               continue;  // if all integrals screened out, skip to next quartet
 
-            if (progress) num_ints_computed += n1 * n2 * n3 * n4;
+            if (progress) computed += n1 * n2 * n3 * n4;
 
             // 1) each shell set of integrals contributes up to 6 shell sets of
             // the Fock matrix:
@@ -441,10 +437,12 @@ Matrix compute_2body_fock(const BasisSet& obs, const Matrix& D,
               }
             }
           }
+          offset = k - length;
         }
       }
     }
-  };  // end of lambda
+    if (progress) num_ints_computed.fetch_add(computed, std::memory_order_relaxed);
+  };
 
   parallel_do(threads, lambda);
 

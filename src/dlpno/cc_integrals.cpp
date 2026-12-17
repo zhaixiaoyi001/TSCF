@@ -6,7 +6,7 @@
 #include "pass_progress.hpp"
 #include "cc.hpp"
 #include "rhf/rhf_memory.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 #include "tscf/correlation_integrals.hpp"
 
 #include <algorithm>
@@ -225,27 +225,30 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     source_->cache_quartets(eri, t.workers);
   }
   std::multimap<std::vector<Index>, size_t> order;
+  schedule_.reserve(graph.pairs.size());
   for (const auto& p : graph.pairs) {
     order.emplace(p.fitting_atoms, p.id);
-    edges(graph, p, [&](const Pair& q) {
-      // Screened neighborhoods need not be reciprocal.
-      const auto& reverse = graph.overlaps[q.id];
-      const auto found = reverse.find(p.id);
-      if (found != reverse.end())
-        graph.overlaps[p.id].emplace(q.id, found->second.transpose());
-      else
-        graph.overlaps[p.id].emplace(q.id, p.coefficients.transpose() * q.coefficients);
-    });
+    schedule_.push_back(p.id);
+    edges(graph, p, [&](const Pair& q) { graph.overlaps[p.id].try_emplace(q.id); });
   }
-  // The planner already counts each pair's AO frame. Build all of them
-  // before mixed_terms so neighbors can borrow their virtual columns.
-  for (const auto& p : graph.pairs) {
+  // Freeze map structure before the team starts. The lower ID owns both
+  // orientations of a reciprocal edge. One-way edges own their sole matrix.
+  parallel_dynamic(graph.pairs.size(), t.workers, [&](size_t id, int) {
+    const auto& p = graph.pairs[id];
+    for (auto& [other, overlap] : graph.overlaps[id]) {
+      auto& reverse = graph.overlaps[other];
+      const auto found = reverse.find(id);
+      if (other < id && found != reverse.end()) continue;
+      overlap.noalias() = p.coefficients.transpose() * graph.pairs[other].coefficients;
+      if (other != id && found != reverse.end()) found->second = overlap.transpose();
+    }
+    // All AO frames must be ready before mixed_terms borrows neighbor columns.
     auto& x = coefficients_[p.id];
     const Index n = p.neighbors.size(), m = n + p.energies.size();
     x.resize(a, m);
     for (Index k = 0; k < n; ++k) x.col(k) = occ.col(p.neighbors[k]);
     x.rightCols(m - n).noalias() = virt * p.coefficients;
-  }
+  });
   Matrix projected;
   Index offset = 0;
   setup.finish();
@@ -341,6 +344,16 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   }
   if (source_) source_->release_cache();
   else coefficients_.clear();
+  // Estimate dressing cost once per solve. Weak pairs skip the cubic
+  // virtual ladder but still read and dress every factor row.
+  const auto cost = [&](size_t id) {
+    const auto& p = graph.pairs[id];
+    const double n = p.neighbors.size(), r = p.energies.size();
+    return blocks_[id].rows * r * (n + r) * (p.weak ? n : n + r);
+  };
+  if (t.workers > 1)
+    std::sort(schedule_.begin(), schedule_.end(),
+              [&](size_t i, size_t j) { return cost(i) > cost(j); });
   t.volumes = layout.volume_sizes().size();
   t.factors.logical = t.integral_bytes;
   t.factors.resident = volumes_ ? 0 : t.integral_bytes;

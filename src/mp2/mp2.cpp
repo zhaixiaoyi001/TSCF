@@ -30,37 +30,32 @@ namespace {
 using Clock = std::chrono::steady_clock;
 using Seconds = std::chrono::duration<double>;
 
-// Adds one virtual batch's occupied and virtual density corrections in place,
-// overwriting the two caller-provided amplitude work matrices.
+// Accumulates a contiguous range of (j,b) into one worker's density.
+// Only the summed b index is tiled, so both free indices span the full space.
 void accumulate_mp2_density(const std::vector<double>& mo_ints,
                             const Eigen::VectorXd& eps, size_t first_b,
-                            size_t width, Matrix& amplitudes,
-                            Matrix& spin_adapted, Matrix& density) {
-    const size_t n_occ = amplitudes.rows();
-    const size_t n_virt = amplitudes.cols();
-    const size_t o_batch = n_occ * width;
-    auto occupied = density.topLeftCorner(n_occ, n_occ);
-    auto virtuals = density.bottomRightCorner(n_virt, n_virt);
-
-    // For each fixed (j,b), both free indices (i,a) span the full active
-    // space. Only the summed b index is tiled in the AO-to-MO transform.
-    for (size_t j = 0; j < n_occ; ++j) {
-        for (size_t b = 0; b < width; ++b) {
-            for (size_t i = 0; i < n_occ; ++i) {
-                for (size_t a = 0; a < n_virt; ++a) {
-                    const double direct = mo_ints[(i * n_virt + a) * o_batch + j * width + b];
-                    // (ib|ja) = (ja|ib), so the exchange uses the same batch.
-                    const double exchange = mo_ints[(j * n_virt + a) * o_batch + i * width + b];
-                    const double den = eps(i) + eps(j) - eps(n_occ + a) -
-                                       eps(n_occ + first_b + b);
-                    amplitudes(i, a) = direct / den;
-                    spin_adapted(i, a) = (2.0 * direct - exchange) / den;
-                }
-            }
-            occupied.noalias() -= amplitudes * spin_adapted.transpose();
-            virtuals.noalias() += amplitudes.transpose() * spin_adapted;
-        }
+                            size_t width, size_t n_occ, size_t begin, size_t end,
+                            Matrix& density) {
+  const size_t n_virt = density.rows() - n_occ;
+  const size_t o_batch = n_occ * width;
+  Matrix amplitudes(n_occ, n_virt), spin_adapted(n_occ, n_virt);
+  auto occupied = density.topLeftCorner(n_occ, n_occ);
+  auto virtuals = density.bottomRightCorner(n_virt, n_virt);
+  for (size_t jb = begin; jb < end; ++jb) {
+    const size_t j = jb / width, b = jb % width;
+    for (size_t i = 0; i < n_occ; ++i) {
+      for (size_t a = 0; a < n_virt; ++a) {
+        const double direct = mo_ints[(i * n_virt + a) * o_batch + jb];
+        // (ib|ja) = (ja|ib), so the exchange uses the same batch.
+        const double exchange = mo_ints[(j * n_virt + a) * o_batch + i * width + b];
+        const double den = eps(i) + eps(j) - eps(n_occ + a) - eps(n_occ + first_b + b);
+        amplitudes(i, a) = direct / den;
+        spin_adapted(i, a) = (2.0 * direct - exchange) / den;
+      }
     }
+    occupied.noalias() -= amplitudes * spin_adapted.transpose();
+    virtuals.noalias() += amplitudes.transpose() * spin_adapted;
+  }
 }
 
 // Batch width and the corresponding peak workspace at fixed concurrency.
@@ -70,6 +65,7 @@ struct Mp2Batch {
   bool cache;
   size_t eri_bytes;
   bool fused;
+  int density_workers;
 };
 
 // Returns the largest affordable last-virtual batch and its storage sizes.
@@ -150,7 +146,19 @@ Mp2Batch plan_mp2_batch(const AoIntegrals& ao, size_t n_occ, size_t n_virt, int 
         "memory", "one virtual orbital batch and worker buffers");
   const auto bytes = required(width, fused);
   const auto eri = auxiliary || fused ? 0 : detail::eri_cache_bytes(n_ao, options.memory_bytes - bytes);
-  return {width, bytes + eri, cache, eri, fused};
+  // Additional density workers may use only the slack left after selecting
+  // batches and caches. Tight budgets retain the original serial path.
+  size_t peak = bytes + eri;
+  int density_workers = 1;
+  if (options.compute_density && threads > 1) {
+    const auto scratch = checked_sum(detail::matrix_bytes(n_active, n_active),
+                                     detail::matrix_bytes(2, ov));
+    const auto limit = std::min<size_t>(threads, n_occ * width);
+    const auto extra = std::min(limit - 1, (options.memory_bytes - peak) / scratch);
+    density_workers += extra;
+    peak += extra * scratch;
+  }
+  return {width, peak, cache, eri, fused, density_workers};
 }
 
 // Validates the reference, selects active orbitals, and computes batch sums.
@@ -207,12 +215,11 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
   double serial_energy = 0.0;
   std::vector<double> parallel_energy(energy_workers > 1 ? energy_workers : 0);
   auto* partial_energy = energy_workers > 1 ? parallel_energy.data() : &serial_energy;
-  Matrix amplitudes, spin_adapted;
+  std::vector<Matrix> partial_density(batch.density_workers - 1);
   if (options.compute_density) {
     timing.density_seconds = 0.0;
     result.density.setZero(n_occ + n_virt, n_occ + n_virt);
-    amplitudes.resize(n_occ, n_virt);
-    spin_adapted.resize(n_occ, n_virt);
+    for (auto& part : partial_density) part.setZero(n_occ + n_virt, n_occ + n_virt);
   }
   if (progress) progress(Mp2BatchPlan{batch_width, n_virt});
   // Samples the clock only when timing will be reported.
@@ -266,13 +273,16 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     const auto energy_end = now();
     timing.energy_seconds += Seconds(energy_end - energy_start).count();
     if (options.compute_density) {
-      accumulate_mp2_density(mo_ints, eps, first_b, width, amplitudes, spin_adapted,
-                             result.density);
+      detail::parallel_ranges(o_batch, batch.density_workers, [&](size_t begin, size_t end, int id) {
+        accumulate_mp2_density(mo_ints, eps, first_b, width, n_occ, begin, end,
+                               id == 0 ? result.density : partial_density[id - 1]);
+      });
       *timing.density_seconds += Seconds(now() - energy_end).count();
     }
   }
   if (options.compute_density) {
     const auto density_start = now();
+    for (const auto& part : partial_density) result.density += part;
     // Add the transposed correction and the RHF occupations in place.
     for (Eigen::Index i = 0; i < result.density.rows(); ++i) {
       for (Eigen::Index j = 0; j < i; ++j) {

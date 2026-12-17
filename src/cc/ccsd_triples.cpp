@@ -5,7 +5,7 @@
 #include "ccsd_integrals.hpp"
 
 #include "common/array_size.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <Eigen/Eigenvalues>
 
@@ -204,9 +204,10 @@ double ccsd_triples_energy(const Matrix& fock, const Matrix& t1, const Matrix& t
   std::vector<double> energies(v, 0.0);
   // Assign the outer virtual index to workers and accumulate in fixed index
   // order afterward. Keep the contractions inside each worker serial.
-  parallel_do(threads, [&](int id, int team) {
+  parallel_queue(v - 1, threads, [&](int, auto next) {
     TriplesWorkspace work(o, v);
-    for (Index a = v - 1 - id; a > 0; a -= team) {
+    for (Index task = next(); task < v - 1; task = next()) {
+      const Index a = v - 1 - task;
       for (Index b = 0; b <= a; ++b) {
         for (Index c = 0; c <= b; ++c) {
           if (a == c) continue;  // Three electrons cannot occupy a single spatial virtual orbital.

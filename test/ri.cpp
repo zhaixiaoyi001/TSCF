@@ -127,8 +127,13 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const AoIntegrals four(mol, {ref.name}, 4);
   rejects([&] { run_mp2(four, hf, opts); });
   opts.memory_bytes = ri.fit_bytes(4) + 36000;
-  check(std::abs(run_mp2(four, hf, opts).energy - frozen.energy) < 1e-12,
-        "four-worker RI-MP2 workspace reuse");
+  const auto limited_mp2 = run_mp2(four, hf, opts, [&](const ProgressEvent& e) {
+    if (auto b = std::get_if<Mp2BatchPlan>(&e)) width = b->width;
+    if (auto m = std::get_if<MemoryEstimate>(&e))
+      check(m->workspace_bytes <= opts.memory_bytes, "parallel RI-MP2 density budget");
+  });
+  check(width == 10 && limited_mp2.density.isApprox(frozen.density, 1e-11) &&
+        std::abs(limited_mp2.energy - frozen.energy) < 1e-12, "four-worker RI-MP2 workspace reuse");
   opts.memory_bytes = 1;
   rejects([&] { run_mp2(ao, hf, opts); });
 

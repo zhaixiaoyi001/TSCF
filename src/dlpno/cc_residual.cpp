@@ -2,7 +2,7 @@
 // Pair-local T1 transformations precede a barrier. A second pass gathers
 // R1 in ii and R2 in ij without concurrent updates to a shared residual.
 #include "cc.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 namespace tscf::detail {
 namespace {
@@ -261,20 +261,22 @@ LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
   LocalResidual result;
   result.singles.resize(foo.rows());
   result.doubles.resize(count);
-  parallel_ranges(count, workers, [&](auto begin, auto end, int) {
+  parallel_queue(count, workers, [&](int, auto next) {
     std::vector<double> buffer;
-    for (auto id = begin; id < end; ++id) sweep.dress(graph.pairs[id], store, buffer);
+    for (auto task = next(); task < count; task = next())
+      sweep.dress(graph.pairs[store.scheduled_pair(task)], store, buffer);
   });
-  for (const auto& p : graph.pairs) {
+  // Each unordered pair owns both entries. Finish all of foo before R1/R2.
+  parallel_dynamic(count, workers, [&](size_t task, int) {
+    const auto& p = graph.pairs[store.scheduled_pair(task)];
     foo(p.i, p.j) = sweep.occupied(p.i, p.j);
     if (p.i != p.j) foo(p.j, p.i) = sweep.occupied(p.j, p.i);
-  }
-  parallel_ranges(count, workers, [&](auto begin, auto end, int) {
-    for (auto id = begin; id < end; ++id) {
-      const auto& p = graph.pairs[id];
-      if (p.i == p.j) result.singles[p.i] = sweep.singles(p, foo);
-      if (!p.weak) result.doubles[id] = sweep.doubles(p, foo, store.cross(p));
-    }
+  });
+  parallel_dynamic(count, workers, [&](size_t task, int) {
+    const auto id = store.scheduled_pair(task);
+    const auto& p = graph.pairs[id];
+    if (p.i == p.j) result.singles[p.i] = sweep.singles(p, foo);
+    if (!p.weak) result.doubles[id] = sweep.doubles(p, foo, store.cross(p));
   });
   return result;
 }

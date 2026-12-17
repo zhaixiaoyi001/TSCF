@@ -7,27 +7,12 @@
 #include "domains.hpp"
 #include "tscf/correlation_integrals.hpp"
 
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <array>
 #include <atomic>
 
 namespace tscf::detail {
-
-// Claim individual triples dynamically. The callback owns its indexed output
-// and may accumulate diagnostics in the slot for its worker. Reductions stay
-// in occupied order on the caller, independent of the actual schedule.
-template<class Work>
-void parallel_triples(size_t count, int workers, Work&& work) {
-  std::atomic<size_t> next{0};
-  parallel_do(std::min<size_t>(count, workers), [&](int id, int) {
-    for (;;) {
-      const auto index = next.fetch_add(1, std::memory_order_relaxed);
-      if (index >= count) break;
-      work(index, id);
-    }
-  });
-}
 
 using TripleKey = std::array<Index, 3>;
 

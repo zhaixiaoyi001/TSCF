@@ -45,31 +45,45 @@ Matrix make_tau(const Matrix& t1, const Matrix& t2) {
   return tau;
 }
 
-// Builds the occupied, virtual, and mixed F intermediates. The F, L, and W
-// intermediates follow Hirata et al., J. Chem. Phys. 120, 2581
-// (2004), Eqs. 35–45.
+// Builds the F intermediates using the trial doubles as scratch. The F, L,
+// and W intermediates follow Hirata et al., J. Chem. Phys. 120, 2581 (2004),
+// Eqs. 35–45.
 FockIntermediates build_fock_intermediates(const Matrix& fock, const Matrix& t1,
-                                           const Matrix& tau, const CcsdIntegrals& g) {
+                                           const Matrix& tau, const CcsdIntegrals& g,
+                                           Matrix& interaction, int threads) {
   const Index o = t1.rows(), v = t1.cols();
   FockIntermediates f{fock.topLeftCorner(o, o), fock.bottomRightCorner(v, v),
                      fock.topRightCorner(o, v)};
   f.occupied.diagonal().setZero();
   f.virtuals.diagonal().setZero();
-  for (Index k = 0; k < o; ++k) {
-    for (Index c = 0; c < v; ++c) {
-      for (Index l = 0; l < o; ++l) {
-        for (Index d = 0; d < v; ++d) {
-          const double interaction = 2 * g.mixed(k, o + c, l, o + d) -
-                                         g.mixed(k, o + d, l, o + c);
-          f.mixed(k, c) += interaction * t1(l, d);
-          for (Index i = 0; i < o; ++i)
-            f.occupied(k, i) += interaction * tau(i * v + c, l * v + d);
-          for (Index a = 0; a < v; ++a)
-            f.virtuals(a, c) -= interaction * tau(k * v + a, l * v + d);
-        }
+  // Pack the spin-adapted interaction once. Both contractions now read
+  // contiguous (l,d) rows, with a single owner for each output element.
+  const Eigen::Map<const Eigen::VectorXd> singles(t1.data(), o * v);
+  interaction.resize(o * v, o * v);
+  parallel_ranges(o * v, threads, [&](Index begin, Index end, int) {
+    for (Index kc = begin; kc < end; ++kc) {
+      const Index k = kc / v, c = kc % v;
+      for (Index l = 0; l < o; ++l)
+        for (Index d = 0; d < v; ++d)
+          interaction(kc, l * v + d) = 2 * g.mixed(k, o + c, l, o + d) -
+                                           g.mixed(k, o + d, l, o + c);
+      f.mixed(k, c) += interaction.row(kc).dot(singles);
+    }
+  });
+  parallel_ranges(o + v, threads, [&](Index begin, Index end, int) {
+    for (Index row = begin; row < end; ++row) {
+      if (row < o) {
+        for (Index i = 0; i < o; ++i)
+          for (Index c = 0; c < v; ++c)
+            f.occupied(row, i) += interaction.row(row * v + c).dot(tau.row(i * v + c));
+      } else {
+        const Index a = row - o;
+        for (Index k = 0; k < o; ++k)
+          for (Index c = 0; c < v; ++c)
+            f.virtuals(a, c) -= interaction.row(k * v + c).dot(tau.row(k * v + a));
       }
     }
-  }
+  });
   return f;
 }
 
@@ -115,11 +129,13 @@ void add_fock_and_singles_terms(const Matrix& fock_ov, const Matrix& t1, const M
   const Index o = t1.rows(), v = t1.cols();
   Matrix l_oo = f.occupied;
   l_oo.noalias() += fock_ov * t1.transpose();
-  for (Index k = 0; k < o; ++k)
-    for (Index i = 0; i < o; ++i)
-      for (Index l = 0; l < o; ++l)
-        for (Index c = 0; c < v; ++c)
-          l_oo(k, i) += (2 * g.mixed(l, o + c, k, i) - g.mixed(k, o + c, l, i)) * t1(l, c);
+  parallel_ranges(o, threads, [&](Index begin, Index end, int) {
+    for (Index k = begin; k < end; ++k)
+      for (Index i = 0; i < o; ++i)
+        for (Index l = 0; l < o; ++l)
+          for (Index c = 0; c < v; ++c)
+            l_oo(k, i) += (2 * g.mixed(l, o + c, k, i) - g.mixed(k, o + c, l, i)) * t1(l, c);
+  });
   Matrix l_vv = f.virtuals;
   l_vv.noalias() -= t1.transpose() * fock_ov;
   parallel_ranges(v, threads, [&](Index begin, Index end, int) {
@@ -282,28 +298,27 @@ void add_pair_ladders(const Matrix& t1, const Matrix& tau, CcsdIntegrals& g,
   const Index o = t1.rows(), v = t1.cols();
   // Group occupied and virtual indices separately for the ladder contractions.
   Matrix tau_ij(o * o, v * v);
-  for (Index i = 0; i < o; ++i)
-    for (Index j = 0; j < o; ++j)
-      for (Index a = 0; a < v; ++a)
-        tau_ij.block(i * o + j, a * v, 1, v) = tau.block(i * v + a, j * v, 1, v);
-
   {
     Matrix w_oooo(o * o, o * o), ovov(o * o, v * v);
-    for (Index k = 0; k < o; ++k) {
-      for (Index l = 0; l < o; ++l) {
-        for (Index c = 0; c < v; ++c)
+    // One occupied pair owns two packed rows and one column of W.
+    parallel_ranges(o * o, threads, [&](Index begin, Index end, int) {
+      for (Index kl = begin; kl < end; ++kl) {
+        const Index k = kl / o, l = kl % o;
+        for (Index c = 0; c < v; ++c) {
+          tau_ij.block(kl, c * v, 1, v) = tau.block(k * v + c, l * v, 1, v);
           for (Index d = 0; d < v; ++d)
-            ovov(k * o + l, c * v + d) = g.mixed(k, o + c, l, o + d);
+            ovov(kl, c * v + d) = g.mixed(k, o + c, l, o + d);
+        }
         for (Index i = 0; i < o; ++i) {
           for (Index j = 0; j < o; ++j) {
             double value = g.mixed(k, i, l, j);
             for (Index c = 0; c < v; ++c)
               value += g.mixed(l, o + c, k, i) * t1(j, c) + g.mixed(k, o + c, l, j) * t1(i, c);
-            w_oooo(i * o + j, k * o + l) = value;
+            w_oooo(i * o + j, kl) = value;
           }
         }
       }
-    }
+    });
     w_oooo.noalias() += tau_ij * ovov.transpose();
     const Matrix holes = w_oooo * tau_ij;
     for (Index i = 0; i < o; ++i)
@@ -430,16 +445,16 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
                             int threads) {
   const Index o = t1.rows(), v = t1.cols(), ov = t1.size();
   const Matrix tau = make_tau(t1, t2);
-  const auto f = build_fock_intermediates(fock, t1, tau, g);
+  const auto f = build_fock_intermediates(fock, t1, tau, g, next_t2, threads);
   const Matrix fock_ov = fock.topRightCorner(o, v);
   update_singles(fock_ov, t1, t2, tau, f, g, next_t1, threads);
 
-  next_t2.resize(ov, ov);
-  for (Index i = 0; i < o; ++i)
-    for (Index a = 0; a < v; ++a)
+  parallel_ranges(ov, threads, [&](Index begin, Index end, int) {
+    for (Index ia = begin; ia < end; ++ia)
       for (Index j = 0; j < o; ++j)
         for (Index b = 0; b < v; ++b)
-          next_t2(i * v + a, j * v + b) = g.mixed(i, o + a, j, o + b);
+          next_t2(ia, j * v + b) = g.mixed(ia / v, o + ia % v, j, o + b);
+  });
   {
     Matrix sym(ov, ov);
     add_fock_and_singles_terms(fock_ov, t1, t2, f, g, sym, threads);
@@ -450,13 +465,16 @@ void ccsd_update_amplitudes(const Matrix& fock, const Matrix& t1, const Matrix& 
 
   const Matrix gaps = denominators(fock, o, v);
   next_t1.array() /= gaps.array();
-  for (Index ia = 0; ia < ov; ++ia) {
-    for (Index jb = 0; jb <= ia; ++jb) {
-      const double value = (.5 * next_t2(ia, jb) + .5 * next_t2(jb, ia)) /
-                            (gaps.data()[ia] + gaps.data()[jb]);
-      next_t2(ia, jb) = next_t2(jb, ia) = value;
+  // Cyclic rows balance the triangle. Each task owns both orientations.
+  parallel_do(threads, [&](int id, int team) {
+    for (Index ia = id; ia < ov; ia += team) {
+      for (Index jb = 0; jb <= ia; ++jb) {
+        const double value = (.5 * next_t2(ia, jb) + .5 * next_t2(jb, ia)) /
+                             (gaps.data()[ia] + gaps.data()[jb]);
+        next_t2(ia, jb) = next_t2(jb, ia) = value;
+      }
     }
-  }
+  });
 }
 
 namespace {

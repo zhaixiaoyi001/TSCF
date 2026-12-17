@@ -5,7 +5,7 @@
 #include "basis_data.hpp"
 #include "integral_memory.hpp"
 #include "common/array_size.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <libint2.hpp>
 #if !LIBINT2_CONSTEXPR_STATICS
@@ -29,9 +29,9 @@ void visit_shells(const libint2::BasisSet& ao, const libint2::BasisSet& basis,
                                   std::max(ao.max_nprim(), basis.max_nprim()),
                                   std::max(ao.max_l(), basis.max_l()), 0, 1e-16, {},
                                   libint2::BraKet::xs_xx);
-  parallel_ranges(shells.size(), workers, [&](auto first, auto end, int) {
+  parallel_queue(shells.size(), workers, [&](int, auto next) {
     auto engine = prototype;
-    for (auto s = first; s < end; ++s) {
+    for (auto s = next(); s < shells.size(); s = next()) {
       const auto& p = basis[shells[s]];
       // Only shell pairs touching the requested packed interval are needed.
       const auto visit = [&](size_t begin, size_t limit, auto block) {
@@ -118,9 +118,11 @@ Matrix RiIntegrals::metric(int workers) const {
   // Initialize it on the caller, then copy a private engine for each worker.
   const libint2::Engine prototype(libint2::Operator::coulomb, basis.max_nprim(), basis.max_l(),
                                   0, 1e-16, {}, libint2::BraKet::xs_xs);
-  parallel_ranges(shells.size(), workers, [&](auto first, auto end, int) {
+  parallel_queue(shells.size(), workers, [&](int, auto next) {
     auto engine = prototype;
-    for (auto i = first; i < end; ++i) {
+    // Start the longest triangular rows first.
+    for (auto task = next(); task < shells.size(); task = next()) {
+      const auto i = shells.size() - 1 - task;
       const auto& p = basis[shells[i]];
       for (size_t j = 0; j <= i; ++j) {
         const auto& q = basis[shells[j]];

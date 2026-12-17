@@ -10,7 +10,7 @@
 #include "common/array_size.hpp"
 #include "common/scratch.hpp"
 #include "correlation/correlation_space.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 #include "integrals/ao2mo.hpp"
 
 #include <libint2/atom.h>
@@ -120,6 +120,33 @@ void fails_with(Work work, std::string_view expected) {
     throw;
   }
   throw std::runtime_error("Expected failure: " + std::string(expected));
+}
+
+// Checks dynamic dispatch for empty, undersubscribed and uneven queues,
+// nested execution, and exceptions raised inside a worker.
+void dynamic_tasks() {
+  using tscf::detail::parallel_dynamic;
+  for (size_t count : {0, 1, 3, 131}) {
+    std::vector<std::atomic<int>> visits(count);
+    for (auto& value : visits) value.store(0);
+    parallel_dynamic(count, 4, [&](size_t index, int worker) {
+      require(worker >= 0 && worker < 4, "dynamic worker index");
+      ++visits.at(index);
+      if (omp_get_level() == 0) return;  // A single task runs on the caller.
+      int nested = 0;
+      parallel_dynamic(3, 4, [&](size_t, int id) {
+        require(id == 0 && omp_get_max_threads() == 1, "nested dynamic worker");
+        ++nested;
+      });
+      require(nested == 3, "nested dynamic queue length");
+    });
+    for (const auto& value : visits) require(value == 1, "dynamic task visited exactly once");
+  }
+  fails_with([] {
+    parallel_dynamic(17, 4, [](size_t i, int) {
+      if (i == 5) throw std::runtime_error("dynamic task failure");
+    });
+  }, "dynamic task failure");
 }
 
 // Checks that a reported duration is finite and nonnegative.
@@ -504,6 +531,9 @@ void core_ordering(const fs::path& directory) {
   tscf::Mp2Options options;
   options.compute_density = true;
   const auto expected = tscf::run_mp2(water, ref, options);
+  const tscf::AoIntegrals parallel_water(water.molecule(), {"sto-3g"}, 4);
+  const auto parallel = tscf::run_mp2(parallel_water, ref, options);
+  require(parallel.density.isApprox(expected.density, 1e-12), "parallel MP2 density");
   int swaps = 0;
   const auto corrected = tscf::run_mp2(water, crossed, options,
       [&](const tscf::ProgressEvent& event) {
@@ -882,6 +912,7 @@ int main() {
   try {
     const tscf::detail::ScratchDirectory suite(fs::temp_directory_path(), 0);
     thread_limits();
+    dynamic_tasks();
     amplitude_update();
     molecular_cases();
     mixed_basis(suite.path());

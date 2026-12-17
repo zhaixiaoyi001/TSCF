@@ -268,7 +268,8 @@ int iteration_workers(const std::vector<PnoPair>& pairs, size_t base, size_t cac
   const size_t h = std::min(opts.diis_history, opts.max_iterations);
   const auto diis = h > 1 ? checked_sum(checked_product(2 * h, packed),
       checked_product(8, matrix_bytes(h + 1, h + 1))) : 0;
-  const auto fixed = checked_sum(stored, checked_sum(diis, checked_product(3, packed)));
+  const auto vectors = checked_sum(checked_product(3, packed), array_bytes<size_t>(pairs.size()));
+  const auto fixed = checked_sum(stored, checked_sum(diis, vectors));
   workers = std::min<size_t>(workers, pairs.size());
   timing.projection_bytes = checked_product(3 * workers, largest);
   timing.iteration_bytes = checked_sum(fixed, checked_product(4 * workers, largest));

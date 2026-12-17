@@ -7,7 +7,7 @@
 #include "ao2mo.hpp"
 
 #include "common/array_size.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <libint2.hpp>
 
@@ -93,10 +93,12 @@ std::size_t AoPairSource::cache_quartets(std::size_t budget, int workers) {
   std::size_t calls = 0;
   // Each worker owns complete packed bra rows. The diagonal shell
   // quartet also contains both AO-pair orientations, so truncate it.
-  parallel_do(workers, [&](int id, int team) {
+  parallel_queue(shell_pairs_.size(), workers, [&](int, auto next) {
     auto engine = make_engine();
     std::size_t count = 0;
-    for (std::size_t s = id; s < shell_pairs_.size(); s += team) {
+    // Later bra rows admit more ket pairs in the packed triangle.
+    for (auto task = next(); task < shell_pairs_.size(); task = next()) {
+      const auto s = shell_pairs_.size() - 1 - task;
       const auto& bra = shell_pairs_[s];
       const auto n2 = basis_[bra.second].size();
       for (const auto& ket : ket_pairs_) {
@@ -267,10 +269,9 @@ std::vector<double> fused_ovov(const AoPairSource& source, const Matrix& occ,
 Matrix AoPairSource::half_transform(const Matrix& occupied,
                                     const Eigen::Ref<const Matrix>& virtuals, int workers) const {
   Matrix half = Matrix::Zero(ao_pairs_.size(), checked_product(occupied.cols(), virtuals.cols()));
-  parallel_do(workers, [&](int id, int team) {
-    if (static_cast<size_t>(id) >= shell_pairs_.size()) return;
+  parallel_queue(shell_pairs_.size(), workers, [&](int, auto next) {
     auto engine = make_engine();
-    for (size_t s = id; s < shell_pairs_.size(); s += team) {
+    for (auto s = next(); s < shell_pairs_.size(); s = next()) {
       const auto& bra = shell_pairs_[s];
       const auto blocks = ket_matrices(bra, engine);
       for (size_t b = 0; b < blocks.size(); ++b)

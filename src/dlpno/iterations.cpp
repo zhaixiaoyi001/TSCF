@@ -2,11 +2,12 @@
 #include "common/step.hpp"
 #include "pairs.hpp"
 #include "overlaps.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <cassert>
 #include <libint2/diis.h>
 #include <cmath>
+#include <numeric>
 #include <stdexcept>
 
 namespace tscf::detail {
@@ -78,15 +79,28 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
   // Core/valence mixing can produce oscillatory Jacobi modes. Under-relax
   // the DIIS trial, keeping the convergence test and fallback undamped.
   const double relaxation = diis ? 0.45 : 1.0;
+  // Larger PNO spaces have costlier projections. Keep fixed pairs last
+  // and leave packed offsets and the energy reduction in original order.
+  std::vector<size_t> order(pairs.size());
+  std::iota(order.begin(), order.end(), size_t{0});
+  if (threads > 1)
+    std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
+      const auto& p = pairs[i];
+      const auto& q = pairs[j];
+      if (p.fixed != q.fixed) return !p.fixed;
+      return p.integrals.rows() > q.integrals.rows();
+    });
   std::vector<double> energies(pairs.size());
   std::vector<double> projections(std::min<std::size_t>(threads, pairs.size()));
   double previous = result.initial_energy - result.pno_correction;
   while (result.iterations < options.max_iterations) {
     detail::Step iteration(progress, "PNO-MP2 iteration " +
                            std::to_string(result.iterations + 1), memory, disk);
-    parallel_ranges(pairs.size(), threads, [&](auto first, auto end, int worker) {
+    std::fill(projections.begin(), projections.end(), 0.0);
+    parallel_queue(pairs.size(), threads, [&](int worker, auto next) {
       double elapsed = 0;
-      for (auto n = first; n < end; ++n) {
+      for (auto task = next(); task < order.size(); task = next()) {
+        const auto n = order[task];
         const auto& p = pairs[n];
         const auto t = block(p, x);
         energies[n] = (p.i == p.j ? 1 : 2) * pair_energy(p.integrals, t);

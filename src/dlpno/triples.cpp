@@ -334,7 +334,7 @@ struct Pass {
         if (progress) progress(DlpnoStep{labels.back(), estimate, 0, {}});
       }
       std::vector<PaoDomain> solved(inputs.size());
-      parallel_triples(inputs.size(), workers, [&](size_t i, int) {
+      parallel_dynamic(inputs.size(), workers, [&](size_t i, int) {
         const auto begin = omp_get_wtime();
         if (reuse) solved[i] = std::move(cached_domain);
         else solved[i] = solve_domain(ref, orbitals, *inputs[i], false);
@@ -347,7 +347,7 @@ struct Pass {
           progress(DlpnoStep{labels[i], estimate, 0, seconds[i]});
       Step tno(progress, name + " TNO construction", estimate);
       std::mutex accounting;
-      parallel_triples(tasks.size(), workers, [&](size_t i, int) {
+      parallel_dynamic(tasks.size(), workers, [&](size_t i, int) {
         const auto [z, domain] = tasks[i];
         auto& p = triples[z];
         double cutoff = pre ? o.t_cut_tno_pre : o.t_cut_tno;
@@ -452,7 +452,7 @@ struct Pass {
         }
       }
       Step contractions(progress, name + " transformation and contraction", memory, plan.disk_bytes);
-      parallel_triples(tasks.size(), plan.workers, [&](size_t index, int id) {
+      parallel_dynamic(tasks.size(), plan.workers, [&](size_t index, int id) {
         const auto [z, domain] = tasks[index];
         build_triple(triples[z], graph, cc, orbitals.occupied, virt, source.get(),
                      prep.orbital_cache, factors[domain], counters[id], panels[id], plan.tile, store,
@@ -546,7 +546,7 @@ DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& ref,
   if (!triples.empty() && peak <= checked_sum(allowance, checked_product(4, matrix_bytes(a, a))) &&
       (o.t_cut_tno || (o.t_cut_triples_weak && o.t_cut_tno_pre))) {
     densities.resize(graph.pairs.size());
-    detail::parallel_triples(graph.pairs.size(), ao.threads(), [&](size_t i, int) {
+    detail::parallel_dynamic(graph.pairs.size(), ao.threads(), [&](size_t i, int) {
       const auto& q = graph.pairs[i];
       densities[q.id] = detail::pair_density(result.ccsd.doubles[q.id], q.i == q.j);
     });

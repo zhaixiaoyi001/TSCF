@@ -6,7 +6,7 @@
 
 #include "common/array_size.hpp"
 #include "integrals/ao2mo.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 
 #include <libint2.hpp>
 
@@ -274,10 +274,9 @@ void transform_ket(const AoPairSource& source, const Matrix& coefficients,
     auto* output = files ? panel.data() : half.data() + begin * mo_pairs.size();
 
     // Give each worker disjoint AO-pair rows. Disk writes follow the team join.
-    parallel_do(threads, [&](int id, int team) {
-      if (static_cast<std::size_t>(id) >= last - first) return;
+    parallel_queue(last - first, threads, [&](int, auto next) {
       auto engine = source.make_engine();
-      for (auto s = first + id; s < last; s += team) {
+      for (auto s = first + next(); s < last; s = first + next()) {
         const auto& shell = shells[s];
         const auto matrices = source.ket_matrices(shell, engine);
         for (std::size_t i = 0; i < matrices.size(); ++i) {
