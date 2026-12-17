@@ -73,7 +73,8 @@ RhfFock::RhfFock(const AoIntegrals& ao, const RhfOptions& options, size_t base,
                                    checked_product(4, matrix_bytes(n, n)));
   const auto fixed = checked_sum(common, checked_sum(matrix_bytes(info.rank, aux), contractions));
   plan_ = plan_cache(options.memory_bytes, fixed, n, aux, rows_, pairs_, ao.threads(), jk, peak);
-  if (progress) progress(MemoryEstimate{MemoryStage::rhf, ao.retained_memory_bytes(), peak});
+  if (progress) progress(MemoryEstimate{MemoryStage::rhf, ao.retained_memory_bytes(), peak,
+                                        plan_.disk ? plan_.cache_bytes : 0});
 
   if (plan_.disk) {
     directory_ = std::make_unique<ScratchDirectory>(options.scratch_directory, plan_.cache_bytes);

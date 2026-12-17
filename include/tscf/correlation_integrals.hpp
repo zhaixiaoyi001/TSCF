@@ -23,9 +23,11 @@ class CorrelationIntegrals {
   void cache_ao(int workers, std::size_t available, DlpnoTiming& timing);
   // Uses the local storage policy and scratch root. May stream packed rows.
   void cache_ao(int workers, std::size_t available, DlpnoTiming& timing,
-                const DlpnoMp2Options& options, bool triples);
+                const DlpnoMp2Options& options, bool triples,
+                const ProgressCallback& progress = {}, std::size_t retained = 0);
   // Drops optional hot blocks or migrates resident rows under Auto.
-  bool shrink_ao();
+  // For a migration, report the live footprint (including the current cache).
+  bool shrink_ao(const ProgressCallback& progress = {}, std::size_t live_bytes = 0);
   // Assigns surplus workspace to the packed row cache, returning bytes added.
   std::size_t grow_ao(std::size_t surplus);
   // Reports cumulative packed-row traffic and current residency.

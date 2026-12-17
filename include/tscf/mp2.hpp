@@ -27,6 +27,8 @@ struct Mp2Result {
   Eigen::Index virtuals = 0;
   Mp2SkipReason skip_reason = Mp2SkipReason::none;
   Matrix density;  // Optional spin-summed, unrelaxed density in the active MO basis.
+  // Original RHF column indices in frozen, active and virtual order for density export.
+  Eigen::VectorX<Eigen::Index> mo_order;
 };
 
 // Computes restricted MP2 from a converged RHF reference

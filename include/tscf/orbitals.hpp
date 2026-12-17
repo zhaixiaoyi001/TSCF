@@ -21,6 +21,7 @@ void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
 // successful write. Throws for invalid input, diagonalization, or I/O failure.
 void write_mp2_natural_molden(const std::string& filename,
                               const AoIntegrals& integrals,
-                              const RhfResult& reference, const Mp2Result& mp2);
+                              const RhfResult& reference, const Mp2Result& mp2,
+                              const ProgressCallback& progress = {});
 
 }  // namespace tscf

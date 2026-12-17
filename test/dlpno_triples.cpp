@@ -350,8 +350,8 @@ void screened(const AoIntegrals& ao, const RhfResult& hf) {
 void boundaries(const AoIntegrals& ao, const RhfResult& hf) {
   AoIntegrals he({{{2, 0, 0, 0}}}, {"sto-3g"});
   AoIntegrals h2({{{1, 0, 0, 0}, {1, 0, 0, 1.4}}}, {"sto-3g"});
-  AoIntegrals lithium({{{3, 0, 0, 0}}, 1}, {"sto-3g"});  // Li+ has no active occupied orbital.
-  for (auto a : {&he, &h2, &lithium}) {
+  AoIntegrals boron({{{5, 0, 0, 0}}, 3}, {"sto-3g"});  // B3+ has no active occupied orbital.
+  for (auto a : {&he, &h2, &boron}) {
     const auto r = run_dlpno_ccsd_t(*a, run_rhf(*a));
     check(r.converged && r.triples_energy == 0 && !r.space.candidates && !r.iterations,
           "zero triples");
@@ -393,7 +393,27 @@ void storage(const Molecule& water, const RhfResult& hf) {
       AoIntegrals ao(water, {"cc-pvdz"}, workers);
       for (bool disk : {false, true}) {
         o.ccsd.force_disk = disk;
-        const auto r = run_dlpno_ccsd_t(ao, hf, o);
+        // Sample at synchronization points when all writers have returned.
+        // Include coexisting AO and CC files, but never sum successive passes.
+        std::size_t peak = 0, actual = 0, iterations = 0;
+        const auto r = run_dlpno_ccsd_t(ao, hf, o, [&](const ProgressEvent& event) {
+          if (const auto* estimate = std::get_if<MemoryEstimate>(&event))
+            peak = std::max(peak, estimate->peak_disk_bytes);
+          if (const auto* step = std::get_if<DlpnoStep>(&event)) {
+            check(step->memory_bytes > 0, "nonzero task memory");
+            if (step->seconds)
+              check(std::isfinite(*step->seconds) && *step->seconds >= 0, "task wall time");
+          }
+          if (std::holds_alternative<DlpnoTriplesIteration>(event)) ++iterations;
+          if (!std::holds_alternative<DlpnoCcsdIteration>(event) &&
+              !std::holds_alternative<DlpnoTriplesIteration>(event)) return;
+          std::size_t live = 0;
+          for (const auto& file : fs::recursive_directory_iterator(root.path()))
+            if (file.is_regular_file()) live += file.file_size();
+          actual = std::max(actual, live);
+        });
+        check(iterations == size_t(r.iterations), "terminal triples iteration");
+        check(disk ? (peak >= actual && actual > 0) : (!peak && !actual), "peak disk estimate");
         check(r.converged && r.ccsd.timing.workers == workers &&
               r.timing.refined.workers == workers && r.timing.coupled.workers == workers &&
               fs::is_empty(root.path()), "storage convergence and cleanup");

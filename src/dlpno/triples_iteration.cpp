@@ -1,5 +1,6 @@
 // Synchronous local triples Jacobi sweeps. Only the previous generation is
 // visible to neighbors, including when the amplitudes are on disk.
+#include "common/step.hpp"
 #include "triples.hpp"
 #include "runtime/execution.hpp"
 
@@ -151,7 +152,8 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
 
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& o,
-                     DlpnoCcsdTResult& result, const ProgressCallback& progress) {
+                     DlpnoCcsdTResult& result, const ProgressCallback& progress,
+                   size_t memory, size_t disk) {
   const auto& fock = result.ccsd.mp2.occupied_fock;
   const size_t count = triples.size();
   std::vector<double> energies(count), rms(count);
@@ -198,7 +200,8 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
                         result.ccsd.mp2.cc_pairs.size() == triangular_size(fock.rows());
   bool allow_freeze = o.t_cut_iter > 0;
   while (result.iterations < o.max_iterations) {
-    const auto start = omp_get_wtime();
+    detail::Step iteration(progress, "Local (T) iteration " +
+                           std::to_string(result.iterations + 1), memory, disk);
     // Pin only the immutable current generation. Older Chebyshev reads
     // always see the other disk slot. Both sweeps share this snapshot.
     for (auto z : hot) {
@@ -259,11 +262,16 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     result.iteration_energy = std::accumulate(energies.begin(), energies.end(), 0.0);
     const double change = result.iteration_energy - previous;
     if (!std::isfinite(change)) throw std::runtime_error("Nonfinite local triples energy change");
-    if (progress)
-      progress(DlpnoTriplesIteration{result.iterations, result.iteration_energy, change,
-                                     result.residual, omp_get_wtime() - start});
+    // Include the update and extrapolation, including the terminal path.
+    const auto report_iteration = [&] {
+      const double seconds = iteration.finish();
+      if (progress)
+        progress(DlpnoTriplesIteration{result.iterations, result.iteration_energy, change,
+                                       result.residual, seconds});
+    };
     if (std::abs(change) < o.energy_convergence && result.residual < o.residual_convergence) {
       result.converged = true;
+      report_iteration();
       return;
     }
     if (acceleration.degree) {
@@ -277,6 +285,7 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     previous = result.iteration_energy;
     for (auto z : hot) state[z].amplitudes[current].data.resize(0, 0);
     current = 1 - current;
+    report_iteration();
   }
 }
 

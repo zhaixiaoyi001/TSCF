@@ -1,75 +1,111 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Original Libint2 example: Copyright (C) 2004-2026 Edward F. Valeev
 
-// Counts frozen spatial core orbitals using the selected basis family and ECPs.
-
+// Selects frozen cores by element and checks occupied MO character against
+// atom-centered core subspaces before post-HF transformations.
 #include "correlation_space.hpp"
 
+#include <Eigen/Eigenvalues>
+#include <libint2/basis.h>
+
 #include <algorithm>
-#include <cctype>
+#include <numeric>
 #include <stdexcept>
 
 namespace tscf::detail {
+using Eigen::Index;
+
+Index atomic_core_size(int z) {
+  // ORCA 6.1 Manual, Table 2.69, converted from electrons to spatial
+  // orbitals. Retain the previous convention beyond the table (Nh-Og).
+  static constexpr struct {
+    int last;
+    int count;
+  } ranges[] = {{4, 0},   {12, 1},  {30, 5},  {38, 9},   {48, 14},
+                {70, 18}, {80, 23}, {103, 34}, {112, 50}, {118, 55}};
+  if (z > 0)
+    for (const auto& range : ranges)
+      if (z <= range.last) return range.count;
+  throw std::invalid_argument("Invalid atomic number for frozen core: " + std::to_string(z));
+}
+
 namespace {
 
-// Identifies Pople basis families that use the G2 filled
-// d-shell core convention.
-bool uses_g2_core(std::string_view basis_name) {
-  std::string basis_family;
-  for (const unsigned char ch : basis_name) {
-    if (ch != '+') basis_family += static_cast<char>(std::tolower(ch));
-  }
-  return basis_family.rfind("6-31g", 0) == 0 ||
-         basis_family.rfind("6-311g", 0) == 0 ||
-         basis_family.rfind("mc-311g", 0) == 0;
+// Subtracts replaced electron pairs per center so a large ECP cannot reduce
+// another atom's core count.
+Index explicit_core(const AoIntegrals& ao, size_t atom) {
+  return std::max<Index>(0, atomic_core_size(ao.molecule().atoms[atom].atomic_number) -
+                                ao.ecp_core_electrons()[atom] / 2);
+}
+
+// Builds a core proxy from the lowest one-electron states in one atom's AO
+// block. Remove near dependencies before diagonalizing. Return an empty
+// matrix if this center cannot resolve its entire core.
+Matrix core_proxy(const Matrix& overlap, const Matrix& h, Index count) {
+  Eigen::SelfAdjointEigenSolver<Matrix> solver(overlap);
+  if (solver.info() != Eigen::Success) throw std::runtime_error("Core overlap solve failed");
+  const Index rank = (solver.eigenvalues().array() > 1e-8).count();
+  if (rank < count) return {};
+  const Matrix x = solver.eigenvectors().rightCols(rank) *
+                   solver.eigenvalues().tail(rank).array().rsqrt().matrix().asDiagonal();
+  solver.compute(x.transpose() * h * x);
+  if (solver.info() != Eigen::Success) throw std::runtime_error("Core Hamiltonian solve failed");
+  return x * solver.eigenvectors().leftCols(count);
 }
 
 }  // namespace
 
-Eigen::Index count_frozen_core_orbitals(const AoIntegrals& integrals) {
-  struct CoreRange {
-    int last_atomic_number;
-    int default_count;
-    int g2_count;
-  };
-  // Gaussian FC counts. K/Ca and Rb/Sr retain their outer core s and p shells.
-  // Extend the G2 filled d-shell rule to In-I for Libint2's Pople basis sets.
-  static constexpr CoreRange core_ranges[] = {
-      {2, 0, 0},    // H-He
-      {10, 1, 1},   // Li-Ne
-      {20, 5, 5},   // Na-Ca
-      {30, 9, 9},   // Sc-Zn
-      {36, 9, 14},  // Ga-Kr
-      {38, 14, 14}, // Rb-Sr
-      {48, 18, 18}, // Y-Cd
-      {53, 18, 23}, // In-I
-      // PySCF's chemcore_atm convention for Xe and heavier elements.
-      {70, 18, 18},   // Xe-Yb
-      {80, 23, 23},   // Lu-Hg
-      {103, 34, 34},  // Tl-Lr
-      {112, 50, 50},  // Rf-Cn
-      {118, 55, 55},  // Nh-Og
-  };
-
-  const auto& atoms = integrals.molecule().atoms;
-  const auto& core_electrons = integrals.ecp_core_electrons();
-  Eigen::Index count = 0;
-  for (size_t i = 0; i < atoms.size(); ++i) {
-    const auto z = atoms[i].atomic_number;
-    const auto range = std::find_if(
-        std::begin(core_ranges), std::end(core_ranges), [z](const CoreRange& core) {
-          return z <= core.last_atomic_number;
-        });
-    if (z < 1 || range == std::end(core_ranges))
-      throw std::invalid_argument("Invalid atomic number for frozen core: " +
-                                  std::to_string(z));
-    const bool freeze_g2 = range->default_count != range->g2_count &&
-                           uses_g2_core(integrals.basis_name(z));
-    const auto all_electron_count = freeze_g2 ? range->g2_count : range->default_count;
-    // ECP electrons have already been removed from the explicit occupied space.
-    count += std::max(0, all_electron_count - core_electrons[i] / 2);
-  }
+Index count_frozen_core_orbitals(const AoIntegrals& ao) {
+  Index count = 0;
+  for (size_t a = 0; a < ao.molecule().atoms.size(); ++a) count += explicit_core(ao, a);
   return count;
+}
+
+Eigen::VectorX<Index> correlation_order(const AoIntegrals& ao, const RhfResult& ref,
+                                        Index frozen, const ProgressCallback& progress) {
+  Eigen::VectorX<Index> order(ref.coefficients.cols());
+  std::iota(order.data(), order.data() + order.size(), Index{0});
+  if (!frozen || frozen == ref.occupied) return order;
+  const auto& basis = ao.basis();
+  const auto centers = basis.shell2atom(ao.molecule().atoms);
+  std::vector<std::vector<Index>> rows(ao.molecule().atoms.size());
+  for (size_t s = 0; s < basis.size(); ++s)
+    for (size_t u = 0; u < basis[s].size(); ++u)
+      rows.at(centers[s]).push_back(basis.shell2bf()[s] + u);
+
+  // Sum squared S-metric projections across centers to recognize symmetry
+  // combinations of equivalent cores. These scores are indicators, not
+  // probabilities, since different centers need not be mutually orthogonal.
+  Eigen::RowVectorXd weight = Eigen::RowVectorXd::Zero(ref.occupied);
+  for (size_t a = 0; a < rows.size(); ++a) {
+    const auto count = explicit_core(ao, a);
+    if (!count) continue;
+    const auto& r = rows[a];
+    if (Index(r.size()) < count) return order;
+    const Matrix core = core_proxy(ao.overlap()(r, r), ao.core_hamiltonian()(r, r), count);
+    if (!core.size()) return order;
+    const Matrix projected = (core.transpose() * ao.overlap()(r, Eigen::placeholders::all)) *
+                             ref.coefficients.leftCols(ref.occupied);
+    weight += projected.colwise().squaredNorm();
+  }
+
+  // ORCA documents the swap principle but no numerical thresholds. Require
+  // strong evidence on both sides and leave ambiguous mixtures untouched.
+  std::vector<Index> misplaced, candidates;
+  for (Index i = frozen; i-- > 0;)
+    if (weight[i] < 0.2) misplaced.push_back(i);
+  for (Index i = frozen; i < ref.occupied; ++i)
+    if (weight[i] > 0.8) candidates.push_back(i);
+  // Prefer the clearest assignments, breaking ties nearest the boundary.
+  std::stable_sort(misplaced.begin(), misplaced.end(),
+                   [&](Index i, Index j) { return weight[i] < weight[j]; });
+  std::stable_sort(candidates.begin(), candidates.end(),
+                   [&](Index i, Index j) { return weight[i] > weight[j]; });
+  for (size_t k = 0; k < std::min(misplaced.size(), candidates.size()); ++k) {
+    std::swap(order[misplaced[k]], order[candidates[k]]);
+    if (progress) progress(FrozenCoreSwap{size_t(misplaced[k]), size_t(candidates[k])});
+  }
+  return order;
 }
 
 }  // namespace tscf::detail

@@ -4,9 +4,11 @@
 #include "correlation/correlation_space.hpp"
 #include "runtime/execution.hpp"
 
-#include <Eigen/Eigenvalues>
-#include <Eigen/Jacobi>
+#include "boys.hpp"
+#include "common/step.hpp"
+#include "rhf/rhf_memory.hpp"
 
+#include <Eigen/Eigenvalues>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -15,120 +17,6 @@ namespace tscf {
 namespace {
 
 using Eigen::Index;
-using Moments = std::array<Matrix, 3>;
-
-// Returns the sum of squared centroids in the current occupied basis.
-double objective(const Moments& moments) {
-  double value = 0;
-  for (const auto& m : moments) value += m.diagonal().squaredNorm();
-  if (!std::isfinite(value)) throw std::runtime_error("Nonfinite Boys objective");
-  return value;
-}
-
-// Maximizes the two-orbital contribution using the smallest equivalent angle.
-// The rotated centroid difference is d cos(2θ) + b sin(2θ), with b = 2 rᵢⱼ.
-// Its squared norm depends on cos(4θ) and sin(4θ).
-double boys_angle(const Moments& moments, Index i, Index j) {
-  double x = 0, y = 0;
-  for (const auto& m : moments) {
-    const double d = m(i, i) - m(j, j);
-    const double b = m(i, j) + m(j, i);
-    x += d * d - b * b;
-    y += 2 * d * b;
-  }
-  if (x == 0 && y == 0) return 0;
-  return 0.25 * std::atan2(y, x);
-}
-
-// Applies one plane rotation to the moments and the accumulated orbital transform.
-void rotate(Moments& moments, Matrix& transform, Index i, Index j, double angle) {
-  if (angle == 0) return;
-  const Eigen::JacobiRotation<double> rotation(std::cos(angle), -std::sin(angle));
-  transform.applyOnTheRight(i, j, rotation);
-  for (auto& m : moments) {
-    m.applyOnTheRight(i, j, rotation);
-    m.applyOnTheLeft(i, j, rotation.transpose());
-  }
-}
-
-// Accelerates a slowly decaying mode after ordinary sweeps have damped the
-// faster modes. For successive angle vectors p and q with q ≈ ρp, the remaining
-// geometric tail is ρq/(1-ρ). Fit its multiplier by least squares against p-q.
-// Limit the step and accept only an increase in the actual centered objective.
-double extrapolate(Moments& moments, Matrix& transform, const Matrix& angles,
-                   double largest, double current) {
-  double dot = 0, norm = 0;
-  const Index n = angles.rows();
-  for (Index i = 0; i < n; ++i)
-    for (Index j = i + 1; j < n; ++j) {
-      const double difference = angles(j, i) - angles(i, j);
-      dot += angles(i, j) * difference;
-      norm += difference * difference;
-    }
-  if (norm == 0 || dot <= norm || largest == 0) return 0;
-  const double scale = std::min(dot / norm, 0.2 / largest);
-  if (scale <= 1) return 0;
-  Moments trial = moments;
-  Matrix trial_transform = transform;
-  for (Index i = 0; i < n; ++i)
-    for (Index j = i + 1; j < n; ++j)
-      rotate(trial, trial_transform, i, j, scale * angles(i, j));
-  if (objective(trial) <= current) return 0;
-  moments.swap(trial);
-  transform.swap(trial_transform);
-  return scale * largest;
-}
-
-// Updates the rotation and records complete cyclic sweeps. Subtract the common
-// centroid so translating the molecule cannot relax the relative stopping test.
-void localize(const AoIntegrals& ao, const Matrix& initial, const DlpnoOptions& options,
-              DlpnoOrbitals& result) {
-  auto moments = ao.position();
-  const Index n = initial.cols();
-  double offset = 0;
-  for (auto& m : moments) {
-    m = initial.transpose() * m * initial;
-    const double center = m.trace() / n;
-    m.diagonal().array() -= center;
-    offset += n * center * center;
-  }
-  double previous = objective(moments);
-  // Keep the last two angle vectors in opposite triangles. Leave enough
-  // ordinary sweeps between trials for the slow mode to re-emerge.
-  constexpr int period = 12;
-  Matrix angles;
-  for (int sweep = 0; sweep < options.loc_max_iter; ++sweep) {
-    const bool trial = sweep % period == period - 1;
-    const bool record = sweep % period == period - 2;
-    if (record) angles.resize(n, n);
-    double largest = 0;
-    for (Index i = 0; i < n; ++i) {
-      for (Index j = i + 1; j < n; ++j) {
-        const double angle = boys_angle(moments, i, j);
-        if (record) angles(j, i) = angle;
-        if (trial) angles(i, j) = angle;
-        largest = std::max(largest, std::abs(angle));
-        rotate(moments, result.rotation, i, j, angle);
-      }
-    }
-    double current = objective(moments);
-    if (trial && largest > options.loc_tol) {
-      const double step = extrapolate(moments, result.rotation, angles, largest, current);
-      if (step > 0) {
-        largest = step;
-        current = objective(moments);
-      }
-    }
-    if (!std::isfinite(current + offset))
-      throw std::runtime_error("Nonfinite Boys centroid");
-    result.sweeps.push_back({current + offset, largest});
-    if (largest <= options.loc_tol &&
-        std::abs(current - previous) <= options.loc_tol_rel * current)
-      return;
-    previous = current;
-  }
-  throw std::runtime_error("Foster–Boys localization exceeded LocMaxIter");
-}
 
 // Checks the RHF orbital layout used by both preparation and domain solves.
 void check_reference(const AoIntegrals& ao, const RhfResult& ref) {
@@ -145,6 +33,9 @@ void check_reference(const AoIntegrals& ao, const RhfResult& ref) {
 Eigen::Index detail::validate_orbitals(const AoIntegrals& ao, const RhfResult& ref,
                                        const DlpnoOptions& options) {
   check_reference(ao, ref);
+  if (options.optimizer != LocOptimizer::automatic && options.optimizer != LocOptimizer::jacobi &&
+      options.optimizer != LocOptimizer::trust_region)
+    throw std::invalid_argument("Unknown Boys optimizer");
   for (double value : {options.loc_tol, options.loc_tol_rel, options.pao_overlap_thresh})
     if (!std::isfinite(value) || value <= 0)
       throw std::invalid_argument("DLPNO tolerances must be finite and positive");
@@ -165,7 +56,7 @@ Eigen::Index detail::validate_orbitals(const AoIntegrals& ao, const RhfResult& r
 }
 
 DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref,
-                                     const DlpnoOptions& options) {
+                                     const DlpnoOptions& options, const ProgressCallback& progress) {
   const detail::ScopedThreads threads(ao.threads());
   DlpnoOrbitals result;
   result.pao_overlap_thresh = options.pao_overlap_thresh;
@@ -175,12 +66,29 @@ DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref
     result.rotation = *options.initial_rotation;
   else
     result.rotation = Matrix::Identity(n, n);
-  const auto active = ref.coefficients.middleCols(result.frozen, n);
-  if (options.localize && n > 1) localize(ao, active * result.rotation, options, result);
+  result.active_indices =
+      detail::correlation_order(ao, ref, result.frozen, progress).segment(result.frozen, n);
+  const auto active = ref.coefficients(Eigen::placeholders::all, result.active_indices);
+  const auto retained = detail::rhf_reference_bytes(ao, ref);
+  const auto memory = detail::checked_sum(retained,
+      detail::orbital_bytes(active.rows(), n, options.optimizer));
+  if (options.localize && n > 1) {
+    detail::Step localization(progress, "Foster-Boys localization", memory);
+    const Matrix initial = active * result.rotation;
+    auto moments = ao.position();
+    for (auto& m : moments) m = initial.transpose() * m * initial;
+    detail::optimize_boys(std::move(moments), options, result, progress, memory);
+    localization.finish(DlpnoStep::Boundary::localization);
+  }
+  const auto projection = detail::checked_sum(retained,
+      detail::checked_product(6, detail::matrix_bytes(active.rows(), active.rows())));
+  detail::Step fock(progress, "Occupied Fock transformation", projection);
   result.occupied = active * result.rotation;
-  const auto energies = ref.orbital_energies.segment(result.frozen, n);
+  const auto energies = ref.orbital_energies(result.active_indices);
   result.fock = result.rotation.transpose() * energies.asDiagonal() * result.rotation;
 
+  fock.finish();
+  detail::Step pao(progress, "PAO construction", projection);
   // In the orthonormal RHF virtual basis Cᵥ, PAOs have coordinates Cᵥᵀ S.
   // Their Euclidean norms are the AO metric norms, even after RHF rank loss.
   const Index nv = ref.coefficients.cols() - ref.occupied;
@@ -202,6 +110,7 @@ DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref
       }
   });
   result.paos.conservativeResize(nv, count);
+  pao.finish();
   return result;
 }
 

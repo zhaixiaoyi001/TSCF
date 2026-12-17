@@ -151,6 +151,7 @@ add_library(tscf_objects OBJECT
     src/common/progress_report.cpp
     src/correlation/correlation_space.cpp
     src/dlpno/orbitals.cpp
+    src/dlpno/boys.cpp
     src/dlpno/options.cpp
     src/dlpno/domains.cpp
     src/dlpno/pno.cpp
@@ -245,6 +246,11 @@ if(BUILD_TESTING)
         TSCF_LIBINT2_DERIVATIVE_ORDER=${tscf_libint2_derivative_order})
     target_link_libraries(tscf_libint2_test PRIVATE ${LIBINT2_CXX_TARGET})
     add_test(NAME libint2_${tscf_libint2_shell}_derivatives COMMAND tscf_libint2_test)
+
+    add_executable(tscf_boys_benchmark EXCLUDE_FROM_ALL
+        test/boys_benchmark.cpp src/cli/input.cpp src/cli/memory_limit.cpp)
+    target_include_directories(tscf_boys_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_boys_benchmark PRIVATE tscf_objects)
 
     add_executable(tscf_scf_ri_test test/scf_ri.cpp)
     target_include_directories(tscf_scf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

@@ -6,9 +6,14 @@
 #include "tscf/dlpno.hpp"
 
 #include <iosfwd>
+#include <vector>
+#include <utility>
 #include <string_view>
 
 namespace tscf::cli {
+
+// Disjoint wall intervals, in chronological order, for the final summary.
+using JobTimes = std::vector<std::pair<std::string_view, double>>;
 
 // Writes report sections to a stream owned by the caller.
 class Report {
@@ -53,6 +58,8 @@ class Report {
   void hf_orbitals_written(std::string_view filename) const;
   // Confirms where the MP2 natural orbital file was written.
   void mp2_natural_orbitals_written(std::string_view filename) const;
+  // Lists completed phases, with unassigned work in a separate row.
+  void timing_summary(const JobTimes& times, double seconds) const;
   // Reports elapsed wall time for the whole job in seconds.
   void job_wall_time(double seconds) const;
 

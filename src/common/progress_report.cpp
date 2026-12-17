@@ -19,6 +19,7 @@ std::string_view memory_stage_name(MemoryStage stage) {
     case MemoryStage::mp2: return "MP2";
     case MemoryStage::ccsd: return "CCSD";
     case MemoryStage::triples: return "(T)";
+    case MemoryStage::mp2_molden: return "MP2 Molden export";
     case MemoryStage::hf_molden: return "HF Molden export";
   }
   return {};
@@ -44,6 +45,12 @@ struct FormatProgress {
     output << '\n';
   }
 
+  // Show the original RHF indices in one-based notation.
+  void operator()(const FrozenCoreSwap& event) const {
+    output << "Frozen core correction (1-based): MO " << event.released + 1
+           << " now active, MO " << event.frozen + 1 << " now frozen\n";
+  }
+
   // Reports estimated peak and its components in the units used by %mem.
   void operator()(const MemoryEstimate& event) const {
     const auto flags = output.flags();
@@ -53,9 +60,36 @@ struct FormatProgress {
     output << "Estimated peak memory (" << memory_stage_name(event.stage) << ") = "
            << std::defaultfloat << std::setprecision(6) << retained + workspace << " GB"
            << " (retained " << retained << " GB, workspace " << workspace << " GB)\n"
+           << "Estimated peak disk (" << memory_stage_name(event.stage) << ") = "
+           << event.peak_disk_bytes / bytes_per_gb << " GB\n"
            << std::flush;
     output.flags(flags);
     output.precision(digits);
+  }
+
+  // Reports resource requirements before dispatch and wall time on return.
+  void operator()(const DlpnoStep& e) const {
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    if (e.seconds) {
+      output << e.name << " wall time = " << std::fixed << std::setprecision(9)
+             << *e.seconds << " s\n";
+    } else {
+      output << "\n=== " << e.name << " ===\n" << std::defaultfloat << std::setprecision(6)
+             << "Estimated peak memory = " << e.memory_bytes / bytes_per_gb << " GB\n"
+             << "Estimated peak disk = " << e.disk_bytes / bytes_per_gb << " GB\n";
+    }
+    output.flags(flags);
+    output.precision(digits);
+    output.flush();
+  }
+
+  // Print the convergence diagnostics even when localization later fails.
+  void operator()(const BoysProgress& e) const {
+    output << "Boys " << e.sweep << (e.second_order ? " TrustRegion" : " Jacobi")
+           << "  objective = " << e.objective << "  change = " << e.change
+           << "  max angle = " << e.max_angle << "  gradient = " << e.gradient
+           << "  " << e.seconds << " s\n" << std::flush;
   }
 
   // Opens and flushes the shell-pair screening status line.
@@ -267,32 +301,36 @@ struct FormatProgress {
   // Reports the uncorrected energy and Jacobi update norm.
   void operator()(const DlpnoIteration& e) const {
     output << "PNO-MP2 " << e.iteration << "  " << e.energy << "  " << e.energy_change
-           << "  " << e.update_norm << '\n' << std::flush;
+           << "  " << e.update_norm << "  " << e.elapsed_seconds << " s\n" << std::flush;
   }
 
   // Reports elapsed wall times in seconds.
   void operator()(const DlpnoTiming& e) const {
+    output << "\n=== PNO-MP2 statistics ===\n";
     if (debug && e.grid_points)
       output << "Grid points " << e.grid_points << ", blocks " << e.grid_blocks
-             << ", screened AO values " << 100 * e.grid_screened_fraction
-             << "%, generation " << e.grid_generation_seconds << " s, partition / AO and DOI "
-             << e.grid_partition_worker_seconds << " / " << e.grid_contraction_worker_seconds
-             << " worker-s\n";
-    output << "Grid " << e.grid_seconds << " s, fitting " << e.fitting_seconds
-           << " s";
+             << ", screened AO values " << 100 * e.grid_screened_fraction << "%\n"
+             << "Grid generation = " << e.grid_generation_seconds << " s\n"
+             << "Partition = " << e.grid_partition_worker_seconds << " worker-s\n"
+             << "AO and DOI = " << e.grid_contraction_worker_seconds << " worker-s\n";
+    if (e.grid_points) write_timing(output, "Grid and DOI", e.grid_seconds);
+    if (e.fitting_seconds) write_timing(output, "Local fitting", e.fitting_seconds);
     if (debug)
-      output << ", grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
-             << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes;
-    output << '\n';
-    if (e.cache_bytes)
-      output << "RI cache bytes " << e.cache_bytes << ", metric " << e.cache_metric_seconds
-             << " s, AO three-center " << e.cache_three_center_seconds << " s\n";
+      output << "grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
+             << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';
+    if (e.cache_bytes) {
+      output << "RI cache bytes " << e.cache_bytes << '\n';
+      write_timing(output, "RI cache metric", e.cache_metric_seconds);
+      write_timing(output, "AO three-center", e.cache_three_center_seconds);
+    }
     storage("Packed AO through MP2", e.ao);
     if (!e.ao.logical) output << "Local MP2 needs no scratch\n";
-    output << "MP2 transform workers " << e.workers << ", tile " << e.tile
-           << ", pair batch " << e.batch << '\n';
-    output << "PNO-MP2 transform " << e.transform_seconds << " s, PNO construction "
-           << e.pno_seconds << " s, iterations " << e.iteration_seconds << " s\n";
+    if (e.workers)
+      output << "MP2 transform workers " << e.workers << ", tile " << e.tile
+             << ", pair batch " << e.batch << '\n';
+    if (e.transform_seconds) write_timing(output, "PNO-MP2 transform", e.transform_seconds);
+    if (e.pno_seconds) write_timing(output, "PNO construction and reconstruction", e.pno_seconds);
+    if (e.iteration_seconds) write_timing(output, "PNO-MP2 iterations", e.iteration_seconds);
   }
 
   // Shows all three local CC convergence checks at the evaluated amplitudes.
@@ -304,6 +342,7 @@ struct FormatProgress {
 
   // Reports stage wall times and cumulative scratch transfers.
   void operator()(const DlpnoCcsdTiming& e) const {
+    output << "\n=== DLPNO-CCSD statistics ===\n";
     storage("Packed AO through CCSD", e.ao);
     storage("Local CC factors", e.factors);
     output << "Local CC workers " << e.workers << ", tile " << e.tile
@@ -312,8 +351,8 @@ struct FormatProgress {
            << "Scratch bytes read / written = " << e.bytes_read << " / "
            << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
     write_timing(output, "Local MP2 preparation", e.mp2_seconds);
-    write_timing(output, "Local CC integral transformation", e.integral_seconds);
-    write_timing(output, "Local CC iterations", e.iteration_seconds);
+    if (e.workers) write_timing(output, "Local CC integral transformation", e.integral_seconds);
+    if (e.workers) write_timing(output, "Local CC iterations", e.iteration_seconds);
   }
 
   // Flush progress even when a batch scheduler redirects stdout to a file.
@@ -359,6 +398,7 @@ struct FormatProgress {
 
   // Reports the peak plan and total I/O over all triples passes.
   void operator()(const DlpnoTriplesTiming& e) const {
+    output << "\n=== Local triples statistics ===\n";
     storage("Packed AO through projection", e.ao);
     storage("Triples W/V", e.numerators);
     storage("Triples T3", e.amplitudes);
@@ -374,20 +414,21 @@ struct FormatProgress {
              << (e.stopped_early ? ", refine all" : ", continue screening") << '\n';
     // Projection and contraction counters sum across workers, unlike stage times.
     const auto profile = [&](const char* name, const TriplesProfile& p) {
-      if (p.groups)
-        output << name << " groups " << p.groups << ", TNO " << p.tno_seconds
-               << " s, metric " << p.metric_seconds << " s, integral transform "
-               << p.transform_worker_seconds << " worker-s, contraction "
-               << p.contraction_worker_seconds << " worker-s, workers " << p.workers
-               << ", tile " << p.tile << '\n';
+      if (!p.groups) return;
+      output << name << " groups " << p.groups << ", workers " << p.workers
+             << ", tile " << p.tile << '\n'
+             << name << " TNO construction = " << p.tno_seconds << " s\n";
+      if (p.metric_seconds) output << name << " metric = " << p.metric_seconds << " s\n";
+      output << name << " integral transform = " << p.transform_worker_seconds << " worker-s\n"
+             << name << " contraction = " << p.contraction_worker_seconds << " worker-s\n";
     };
     profile("Preliminary", e.preliminary);
     profile("Refined", e.refined);
     profile("Iterative", e.coupled);
-    write_timing(output, "Preliminary (T0)", e.pre_seconds);
-    write_timing(output, "Refined (T0)", e.refined_seconds);
-    write_timing(output, "Local (T) setup", e.setup_seconds);
-    write_timing(output, "Local (T) iterations", e.iteration_seconds);
+    if (e.preliminary.groups) write_timing(output, "Preliminary (T0)", e.pre_seconds);
+    if (e.refined.groups) write_timing(output, "Refined (T0)", e.refined_seconds);
+    if (e.coupled.groups) write_timing(output, "Local (T) setup", e.setup_seconds);
+    if (e.coupled.groups) write_timing(output, "Local (T) iterations", e.iteration_seconds);
   }
 
   // Reports MP2 stage times and the method total.

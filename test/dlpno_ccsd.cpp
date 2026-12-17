@@ -167,6 +167,13 @@ void projection_loss(const AoIntegrals& ao, const RhfResult& ref, DlpnoCcsdOptio
   const auto dense = run_mp2(ao, ref, conventional);
   const auto r = run_dlpno_ccsd(ao, ref, o);
   check(r.converged && r.mp2.pno_correction < -1e-6, "nontrivial CC truncation");
+  // CC reconstructs the localized orbitals from the original reference.
+  auto crossed = ref;
+  crossed.coefficients.col(0).swap(crossed.coefficients.col(2));
+  std::swap(crossed.orbital_energies[0], crossed.orbital_energies[2]);
+  const auto corrected = run_dlpno_ccsd(ao, crossed, o);
+  near(corrected.corrected_energy.value(), r.corrected_energy.value(), 1e-10,
+       "DLPNO-CCSD after core exchange");
   double projected = 0;
   for (const auto& p : r.mp2.cc_pairs) {
     if (p.i == p.j)

@@ -1,5 +1,7 @@
 // Differential overlap quadrature, modified Mulliken populations and
 // transition-dipole estimates for distant occupied pairs.
+#include "common/step.hpp"
+#include "rhf/rhf_memory.hpp"
 #include "domains.hpp"
 #include "common/array_size.hpp"
 #include "runtime/execution.hpp"
@@ -81,7 +83,11 @@ size_t TriplesPreparation::bytes() const {
 }
 
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
-                          const DlpnoMp2Options& opts, DlpnoTiming& timing, bool triples_doi) {
+                          const DlpnoMp2Options& opts, DlpnoTiming& timing, bool triples_doi,
+                          const ProgressCallback& progress) {
+  const auto retained = rhf_reference_bytes(ao, ref);
+  Step setup(progress, "Orbital domain populations", checked_sum(retained,
+      checked_product(10, matrix_bytes(o.occupied.rows(), o.occupied.rows()))));
   Locality data;
   const auto& basis = ao.basis();
   const auto atoms = basis.shell2atom(ao.molecule().atoms);
@@ -96,6 +102,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   const Index n = o.occupied.cols(), p = o.paos.cols(), a = o.occupied.rows();
   data.pao_doi = Matrix::Zero(n, p);
   data.occupied_doi = Matrix::Zero(n, n);
+  setup.finish();
   if (!triples_doi && !opts.t_cut_do && !(opts.t_cut_do_ij && opts.t_cut_pre)) return data;
 
   const auto start = omp_get_wtime();
@@ -108,6 +115,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
                               fixed, local, matrix_bytes(1, 64 + 3 * a + 2 * n + p));
   const int workers = plan.workers;
   timing.grid_bytes = plan.bytes;
+  Step grid(progress, "Grid and DOI", checked_sum(retained, plan.bytes));
   const GridEvaluator evaluator(ao, options);
   std::vector<double> contraction(workers), active_values(workers);
   Matrix coefficients(a, n + p);
@@ -135,6 +143,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   if (!sums.allFinite()) throw std::runtime_error("Nonfinite differential overlap");
   data.pao_doi = sums.rightCols(p).cwiseMax(0).cwiseSqrt();
   data.occupied_doi = sums.leftCols(n).cwiseMax(0).cwiseSqrt();
+  grid.finish();
   timing.grid_seconds = omp_get_wtime() - start;
   return data;
 }

@@ -106,9 +106,21 @@ keeps convergence tables, stage timings, memory estimates and warnings.
 ### Core correlation and orbital export
 
 Use `full` to correlate all explicitly treated electrons. Electrons replaced by
-an ECP remain excluded. The default `frozen-core` count depends on the element,
-orbital basis and ECP. Check the reported number of frozen occupied orbitals
-when comparing results across programs.
+an ECP remain excluded. The default `frozen-core` counts follow
+[ORCA 6.1, Table 2.69](https://www.faccts.de/docs/orca/6.1/manual/contents/essentialelements/frozencore.html)
+through Cn, independent of the orbital basis family. TSCF keeps 55 frozen
+pairs for Nh–Og. Sc–Zn, Y–Cd and Lu–Hg contribute 5, 14 and 23 frozen
+spatial orbitals per atom. Each atom's count is reduced by its own ECP
+electron pairs, with a minimum of zero.
+
+Before frozen-core correlation, TSCF checks for occupied orbitals crossing
+the core boundary. It projects each occupied MO onto the lowest states of
+each atom’s one-electron Hamiltonian block in the AO overlap metric and
+sums the squared projections. TSCF exchanges a nominally frozen MO scoring
+below 0.2 with an active occupied MO scoring above 0.8, pairing the clearest
+cases first. These thresholds are TSCF choices. Ambiguous orbitals retain
+their assignments. The CLI reports each swap using one-based RHF indices.
+The original RHF orbitals, virtual space and `full` calculations are unchanged.
 
 For MP2 or RI-MP2, this block also requests natural orbitals in `mp2-no.molden`.
 Local MP2 accepts the core setting only.
@@ -397,7 +409,8 @@ For standalone MP2, place individual overrides after the preset.
 | TightPNO | 5e-3 | 1e-9 | 1e-7 | 1e-5 | 1e-3 |
 | VeryTightPNO | 5e-3 | 1e-10 | 1e-8 | 1e-6 | 1e-4 |
 
-- `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`. Every 12 sweeps, the solver can extrapolate slowly decaying rotations. It accepts a trial only if the centered Boys objective increases. Convergence still requires both the maximum rotation and the relative objective change to meet their tolerances.
+- `Localize true` selects Foster–Boys localization (`LocMet FB`). `Localize false` retains canonical occupied orbitals. Defaults are `LocTol 1e-6`, `LocTolRel 1e-8` and `LocMaxIter 128`. The final Jacobi sweep must satisfy both the maximum-angle and relative centered-objective tests.
+- `LocOptimizer Auto` starts with up to 12 Jacobi sweeps and switches to matrix-free trust-region steps for slow cases. `LocOptimizer Jacobi` keeps cyclic sweeps with periodic extrapolation. `LocOptimizer TrustRegion` starts with the second-order solver. All modes count outer steps, including verification sweeps, against `LocMaxIter`.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
@@ -562,7 +575,17 @@ scratch transfers, the planner reports the stage, requested thread count,
 storage mode, limiting data and required and available bytes. Increase
 `%mem` or explicitly lower `%np` to retry.
 
-TSCF reports stage timings, estimated memory use and scratch I/O.
+TSCF prints peak memory and disk estimates in GB. Disk estimates count
+simultaneously live scratch data, including cached disk rows. Molden estimates
+cover the new output file during atomic replacement. Cumulative read and
+write counts describe traffic and may exceed the space used.
+
+Local jobs report each domain, batch and iteration before dispatch and print
+its elapsed time on completion. An initial estimate can use the full PAO
+rank. Later plans use the retained ranks, selected tile widths and storage
+mode. Parallel domains share a batch footprint. Nested times include child
+tasks and can overlap. Use the final wall-time summary for disjoint totals.
+Initialization, input and remaining reporting costs appear under Other overhead.
 Local triples report the number of triples and fitting groups before each
 dispatch. TNO construction and metric times are wall seconds. Integral
 transforms and contractions sum elapsed seconds across workers, including
@@ -924,7 +947,3 @@ See [third-party notices](THIRD_PARTY_NOTICES.md) for the bundled source archive
 The [atomic grid data](src/integrals/grid_scales.hpp) use PySCF 2.15.1
 Treutler scales in bohr and ratios of Bragg radii tabulated in angstrom.
 For Z > 103, TSCF extends the last tabulated Treutler scale of 1.5 bohr.
-
-Xiaoyi Zhai adapted Libint2's `hartree-fock++.cc` example for MP2 and developed
-it into TSCF in November 2026. The original example is copyright © 2004–2026
-Edward F. Valeev.

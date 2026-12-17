@@ -23,14 +23,15 @@ def sample(executable, directory, method):
         return float(match.group(1))
 
     local = "DLPNO" in method
-    transform = "PNO-MP2 transform " if local else "MP2 AO-to-MO transformation time = "
+    fit = "Local fitting = " if local else "fitting "
+    transform = "PNO-MP2 transform = " if local else "MP2 AO-to-MO transformation time = "
     return (
         value("MP2 correction energy = "),
         1000 * value(transform),
-        1000 * value("fitting ") if method.startswith("RI-") else 0,
-        1000 * value("Grid ") if local else 0,
-        1000 * value("PNO construction ") if local else 0,
-        1000 * value("iterations ") if local else 0,
+        1000 * value(fit) if method.startswith("RI-") else 0,
+        1000 * value("Grid and DOI = ") if local else 0,
+        1000 * value("PNO construction and reconstruction = ") if local else 0,
+        1000 * value("PNO-MP2 iterations = ") if local else 0,
         1000 * value("Total job wall time = "),
         int(result.stderr.splitlines()[-1]),
     )

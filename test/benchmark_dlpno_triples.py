@@ -37,10 +37,8 @@ def run(binary, directory, atoms, ri, full):
         return float(re.search(re.escape(label) + r"([-0-9.eE+]+)", job.stdout)[1])
 
     t0 = field("** Screened (T0) = ") + field("** Refined (T0) = ")
-    times = sum(field(stage + " = ") for stage in
-                ("Preliminary (T0)", "Refined (T0)", "Local (T) setup", "Local (T) iterations"))
-    if ri:
-        times += field(", projection ")
+    # This interval includes screening and shared preparation exactly once.
+    times = field("\nLocal triples = ")
     workspace = re.search(r"Triples workers .*?workspace bytes (\d+)", job.stdout)[1]
     io = re.search(r"Triples bytes read / written = (\d+) / (\d+)", job.stdout)
     return (t0, field("** (T) correction = "), field("DLPNO-CCSD(T) correlation energy = "),

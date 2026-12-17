@@ -70,6 +70,22 @@ std::size_t hf_molden_workspace_bytes(const AoIntegrals& integrals, std::size_t 
   return bytes;
 }
 
+// Estimate the temporary output file before atomic rename. Allow a dense
+// coefficient table, atom records, shell headers and primitive pairs.
+std::size_t molden_disk_bytes(const AoIntegrals& ao, std::size_t columns,
+                              const Representations& representations) {
+  using namespace detail;
+  std::size_t rows = 0;
+  auto bytes = checked_sum(256, checked_product(128, ao.molecule().atoms.size()));
+  for (const auto& shell : ao.basis()) {
+    const auto& c = shell.contr.front();
+    const bool expand = c.l <= 4 && representations[c.l] == mixed;
+    rows = checked_sum(rows, expand ? c.cartesian_size() : c.size());
+    bytes = checked_sum(bytes, checked_sum(32, checked_product(48, shell.alpha.size())));
+  }
+  return checked_sum(bytes, checked_product(columns, checked_sum(96, checked_product(26, rows))));
+}
+
 // Writes the geometry, basis, optional ECP core counts, and molecular orbitals.
 void write_molden_orbitals(std::ostream& output,
                            const libint2::molden::Export& exporter,
@@ -128,7 +144,8 @@ void write_molden(const std::string& filename, const AoIntegrals& integrals,
   const auto& basis = integrals.basis();
   const auto representations = molden_representations(basis);
   if (progress) progress(MemoryEstimate{MemoryStage::hf_molden, retained_bytes,
-      hf_molden_workspace_bytes(integrals, coefficients.cols(), representations)});
+      hf_molden_workspace_bytes(integrals, coefficients.cols(), representations),
+      molden_disk_bytes(integrals, coefficients.cols(), representations)});
   if (std::find(representations.begin(), representations.end(), mixed) == representations.end()) {
     const libint2::molden::Export exporter(integrals.molecule().atoms, basis, coefficients,
                                             occupations, energies);
@@ -202,7 +219,8 @@ void write_hf_molden(const std::string& filename, const AoIntegrals& integrals,
 
 void write_mp2_natural_molden(const std::string& filename,
                               const AoIntegrals& integrals,
-                              const RhfResult& reference, const Mp2Result& mp2) {
+                              const RhfResult& reference, const Mp2Result& mp2,
+                              const ProgressCallback& progress) {
   const Matrix& C = reference.coefficients;
   const auto n_frozen = mp2.frozen;
   const Matrix& density_mo = mp2.density;
@@ -215,14 +233,35 @@ void write_mp2_natural_molden(const std::string& filename,
 
   const detail::ScopedThreads scope(integrals.threads());
   const Eigen::Index n_active = density_mo.rows();
+  if (progress) {
+    using namespace detail;
+    const auto representations = molden_representations(integrals.basis());
+    const auto retained = checked_sum(rhf_reference_bytes(integrals, reference),
+        checked_sum(array_bytes<double>(density_mo.size()),
+                    array_bytes<Eigen::Index>(mp2.mo_order.size())));
+    // Density eigensolver, unsorted and sorted coefficients and exporter.
+    const auto workspace = checked_sum(checked_product(4, matrix_bytes(n_active, n_active)),
+        checked_sum(checked_product(2, matrix_bytes(C.rows(), C.cols())),
+                    hf_molden_workspace_bytes(integrals, C.cols(), representations)));
+    progress(MemoryEstimate{MemoryStage::mp2_molden, retained, workspace,
+                            molden_disk_bytes(integrals, C.cols(), representations)});
+  }
   Eigen::SelfAdjointEigenSolver<Matrix> solver(density_mo);
   if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
     throw std::runtime_error("Could not diagonalize the MP2 density");
 
   Matrix natural_coefficients(C.rows(), C.cols());
-  natural_coefficients.leftCols(n_frozen) = C.leftCols(n_frozen);
+  if (mp2.mo_order.size() != C.cols())
+    throw std::invalid_argument("Missing MP2 density orbital order");
+  std::vector<bool> seen(C.cols());
+  for (const auto i : mp2.mo_order) {
+    if (i < 0 || i >= C.cols() || seen[i])
+      throw std::invalid_argument("Invalid MP2 density orbital order");
+    seen[i] = true;
+  }
+  natural_coefficients.leftCols(n_frozen) = C(Eigen::placeholders::all, mp2.mo_order.head(n_frozen));
   natural_coefficients.rightCols(n_active).noalias() =
-      C.rightCols(n_active) * solver.eigenvectors();
+      C(Eigen::placeholders::all, mp2.mo_order.tail(n_active)) * solver.eigenvectors();
   if (!natural_coefficients.allFinite())
     throw std::runtime_error("MP2 natural orbitals contain non-finite coefficients");
 

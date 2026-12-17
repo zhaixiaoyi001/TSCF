@@ -161,6 +161,11 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
           plan.hot_bytes = std::min(persistent / 4, o.mp2.memory_bytes - plan.bytes);
           plan.bytes += plan.hot_bytes;
         }
+        if (coupled) {
+          const auto buffers = checked_sum(checked_product(8, cube), matrix_bytes(a, a));
+          plan.iteration_bytes = checked_sum(checked_sum(fixed, plan.hot_bytes),
+                                             checked_product(plan.workers, buffers));
+        }
         return plan;
       }
       if (!aux && tile > 1) plan.tile = (tile + 1) / 2;

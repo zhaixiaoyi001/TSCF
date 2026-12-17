@@ -14,18 +14,21 @@ namespace tscf {
 // Shared by all local correlation stages. SCF chooses its own backend.
 enum class DlpnoStorageMode { automatic, memory, disk };
 
+enum class LocOptimizer { automatic, jacobi, trust_region };
+
 struct DlpnoOptions {
   bool frozen_core = true;
   bool localize = true;  // Foster–Boys, otherwise retain canonical orbitals.
   double loc_tol = 1e-6;  // Maximum Jacobi angle in radians.
   double loc_tol_rel = 1e-8;  // Relative change of centered Boys objective.
-  int loc_max_iter = 128;  // Complete sweeps.
+  int loc_max_iter = 128;  // Outer steps including verification sweeps.
   double pao_norm_thresh = 1e-10;  // Discard projected norms at or below this.
   // Absolute domain overlap eigenvalue cutoff, bounded below by the
   // eigensolver roundoff scale for each domain.
   double pao_overlap_thresh = 1e-8;
   // Optional orthogonal active-space rotation, applied before any localization.
   std::optional<Matrix> initial_rotation;
+  LocOptimizer optimizer = LocOptimizer::automatic;
 };
 
 struct BoysSweep {
@@ -42,6 +45,8 @@ struct DlpnoOrbitals {
   std::vector<BoysSweep> sweeps;  // Empty when no rotation search was needed.
   std::vector<Eigen::Index> pao_sources;  // Original AO index of each PAO.
   Matrix paos;  // Normalized PAO columns in retained canonical virtual coordinates.
+  // Original RHF column indices for the rows of rotation.
+  Eigen::VectorX<Eigen::Index> active_indices;
 };
 
 struct PaoDomain {
@@ -56,7 +61,8 @@ struct PaoDomain {
 // for invalid inputs, nonfinite results or failure to converge.
 DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& integrals,
                                      const RhfResult& reference,
-                                     const DlpnoOptions& options = {});
+                                     const DlpnoOptions& options = {},
+                                     const ProgressCallback& progress = {});
 
 // Builds independent domains in input order using the same reference and
 // orbitals as preparation. Each list selects distinct zero-based columns of
@@ -135,6 +141,8 @@ struct DlpnoMp2Result {
   std::vector<CcPairSpace> cc_pairs;  // Populated on successful CC preparation.
   Matrix occupied_fock;  // Active localized occupied block, in hartree.
   Matrix occupied_rotation;  // CC active canonical to localized columns.
+  // Original RHF column indices for the rows of occupied_rotation.
+  Eigen::VectorX<Eigen::Index> active_indices;
 };
 
 // Borrows a matching converged RHF reference. Uses the selected correlation

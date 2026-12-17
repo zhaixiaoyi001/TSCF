@@ -89,6 +89,7 @@ struct TriplesPlan {
   int workers;
   size_t ri_rows, tile, bytes, disk_bytes, persistent, hot_bytes;
   bool spill_t, reuse;
+  size_t iteration_bytes = 0;  // Excludes transient transformation panels.
 };
 
 // Returns the packed integral size for a tile of a given triple.
@@ -138,6 +139,7 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
 // amplitudes. Requires nonempty, sorted triples and their matching states.
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& options,
-                     DlpnoCcsdTResult& result, const ProgressCallback& progress);
+                     DlpnoCcsdTResult& result, const ProgressCallback& progress,
+                     size_t memory = 0, size_t disk = 0);
 
 }  // namespace tscf::detail

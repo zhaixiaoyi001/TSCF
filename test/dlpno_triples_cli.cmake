@@ -8,6 +8,18 @@ read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
 job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "AutoTriplesPre = 1" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
     "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
     "[(]T0[)] correction = -0[.]0029167" "Total energy = -76[.]24089")
+# Each local task must publish both resources before its completion line.
+foreach(step IN ITEMS "Boys step 1" "PNO-MP2 batch 1 [(][0-9]+ pairs[)]"
+                      "PNO-MP2 iteration 1" "DLPNO-CCSD iteration 1"
+                      "Refined [(]T0[)] TNO batch 1")
+    if(NOT job_output MATCHES "=== ${step} ===\nEstimated peak memory = [^\n]+ GB\nEstimated peak disk = 0 GB\n"
+       OR NOT job_output MATCHES "${step} wall time = [0-9.e+-]+ s")
+        message(FATAL_ERROR "Missing task footprint or timing for ${step}")
+    endif()
+endforeach()
+if(job_output MATCHES "Local [(]T[)] iterations =")
+    message(FATAL_ERROR "T0 reported an unexecuted iterative pass")
+endif()
 # A redirected job must identify each long pass and reach its reported total.
 foreach(stage IN ITEMS "PNO-MP2 screening domains" "PNO-MP2 construction domains"
                        "DLPNO-CCSD integral pairs" "Local triples evaluated")
@@ -26,7 +38,11 @@ job(t "${t}" 0 "TriplesMaxIter = 100" "TCutTNOStrongScale = 10" "TCutTNOWeakScal
     "Iteration-space [(]T0[)]" "max RMS" "[(]T[)] correction = -0[.]0030322"
     "Triples bytes read / written" "Total energy = -76[.]24100")
 job(ri "${ri}" 0 "RI-DLPNO-CCSD[(]T[)]" "AO three-center" "LMO/PAO RI cache bytes"
-    "Refined [(]T0[)] starting" "integral transform .* worker-s, contraction" "[(]T[)] correction = -0[.]0030437")
+    "Refined [(]T0[)] starting" "integral transform = [^\n]+ worker-s\nRefined contraction =" "[(]T[)] correction = -0[.]0030437")
+string(REPLACE "TightPNO" "TightPNO\n    Storage Disk\n    LocOptimizer Jacobi" disk "${ri}")
+job(disk "${disk}" 0 "LocOptimizer = Jacobi" "Estimated peak disk [(]DLPNO-CCSD[)] = 0[.]0*[1-9]"
+    "Local [(]T[)] iteration 1 ===\nEstimated peak memory = [^\n]+ GB\nEstimated peak disk = 0[.]0*[1-9]"
+    "Triples W/V = disk" "Triples T3 = disk" "[(]T[)] correction = -0[.]0030437")
 string(REPLACE "0 1" "%ccsd\nfull\n%end\n%DLPNO\nTCutTNO 2e-9\nTCutDOTriples 0\nLoosePNO\nTriplesMaxWeakPairs 3\nTriplesMaxIter 120\nTCutIter 0\n%end\n0 1" full "${t}")
 job(full "${full}" 0 "TCutTNO = 2e-09" "Frozen occupied orbitals = 0" "TriplesMaxIter = 120"
     "TriplesMaxWeakPairs = 3" "TCutDOTriples = 0" "TCutIter = 0")

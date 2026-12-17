@@ -88,7 +88,8 @@ Mp2Batch plan_mp2_batch(const AoIntegrals& ao, size_t n_occ, size_t n_virt, int 
     fixed = checked_sum(fixed, checked_product(n_active, n_active));
     fixed = checked_sum(fixed, checked_product(2, ov));
   }
-  fixed = checked_product(fixed, sizeof(double));
+  fixed = checked_sum(checked_product(fixed, sizeof(double)),
+                      detail::array_bytes<Eigen::Index>(n_ao));
   size_t per_virtual = detail::matrix_bytes(ov, n_occ);
   if (energy_workers > 1)
     fixed = checked_sum(fixed, detail::array_bytes<double>(energy_workers));
@@ -165,9 +166,12 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
                                      provider, provider.select());
   const auto batch_width = batch.width;
   if (progress) progress(MemoryEstimate{MemoryStage::mp2, retained, batch.workspace_bytes});
-  const Matrix C_occ = reference.coefficients.middleCols(result.frozen, result.occupied);
+  auto order = detail::correlation_order(integrals, reference, result.frozen, progress);
+  const Matrix C_occ = reference.coefficients(
+      Eigen::placeholders::all, order.segment(result.frozen, result.occupied));
   const Matrix C_virt = reference.coefficients.rightCols(result.virtuals);
-  const Eigen::VectorXd eps = reference.orbital_energies.tail(n_occ + n_virt);
+  const Eigen::VectorXd eps = reference.orbital_energies(order.tail(n_occ + n_virt));
+  if (options.compute_density) result.mo_order = std::move(order);
   double serial_energy = 0.0;
   std::vector<double> parallel_energy(energy_workers > 1 ? energy_workers : 0);
   auto* partial_energy = energy_workers > 1 ? parallel_energy.data() : &serial_energy;

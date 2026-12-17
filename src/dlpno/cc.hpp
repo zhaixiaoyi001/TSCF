@@ -71,6 +71,8 @@ class LocalStore {
   void bra(const Pair& p, Index row, Matrix& left) const;
   // True for a symmetric (whitened) factorization.
   bool ri() const { return !source_; }
+  // Returns the amplitude phase footprint before releasing any AO cache.
+  size_t iteration_bytes() const { return iteration_bytes_; }
   // Copies final cumulative scratch counters after all workers join.
   void report(DlpnoCcsdTiming& timing) const;
 
@@ -81,6 +83,7 @@ class LocalStore {
   std::unique_ptr<ScratchDirectory> directory_;
   std::unique_ptr<ScratchVolumes> volumes_;
   Index block_rows_ = 0;
+  size_t iteration_bytes_ = 0;
   // Advances a byte cursor across split volumes, even within a single row.
   void read(const LocalBlock& block, size_t& location, size_t& offset,
             std::vector<double>& buffer) const;

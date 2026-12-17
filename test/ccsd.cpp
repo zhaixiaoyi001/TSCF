@@ -3,6 +3,7 @@
 
 #include "tscf/ccsd.hpp"
 #include "tscf/mp2.hpp"
+#include "tscf/orbitals.hpp"
 
 #include "cc/ccsd_integrals.hpp"
 #include "cc/ccsd_triples.hpp"
@@ -23,6 +24,7 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <future>
 #include <iostream>
 #include <limits>
@@ -401,11 +403,14 @@ void molecular_cases() {
           "empty virtual space gives zero triples correction");
   require(empty_estimates == 3, "one reference-only memory estimate per skipped correlation run");
   const tscf::AoIntegrals li_ion({{atom(3, 0, 0, 0)}, 1}, {"sto-3g"});
-  const auto li_rhf = tscf::run_rhf(li_ion);
-  const auto li = tscf::run_ccsd(li_ion, li_rhf);
-  require(li.converged && li.frozen == 1 && li.occupied == 0 && li.energy == 0,
+  const auto li = tscf::run_ccsd(li_ion, tscf::run_rhf(li_ion));
+  require(li.converged && li.frozen == 0 && li.occupied == 1, "Li+ retains its 1s pair");
+  const tscf::AoIntegrals boron({{atom(5, 0, 0, 0)}, 3}, {"sto-3g"});
+  const auto b_rhf = tscf::run_rhf(boron);
+  const auto b = tscf::run_ccsd(boron, b_rhf);
+  require(b.converged && b.frozen == 1 && b.occupied == 0 && b.energy == 0,
           "empty active occupied space");
-  require(tscf::run_ccsd_t(li_ion, li_rhf).triples_energy == 0.0,
+  require(tscf::run_ccsd_t(boron, b_rhf).triples_energy == 0.0,
           "empty active occupied space gives zero triples correction");
 
   const tscf::AoIntegrals hi({{atom(1, 0, 0, 0), atom(53, 0, 0, 1.61)}}, {"lanl2dz"});
@@ -439,8 +444,8 @@ void mixed_basis(const fs::path& test_directory) {
   const tscf::AoIntegrals ibr_integrals(ibr, ibr_options);
   require(ibr_integrals.ecp_core_electrons() == std::vector<int>{28, 0},
           "ECP comes only from the basis selected for each element");
-  require(tscf::detail::count_frozen_core_orbitals(ibr_integrals) == 18,
-          "I ECP and Br Pople frozen-core rules both apply");
+  require(tscf::detail::count_frozen_core_orbitals(ibr_integrals) == 13,
+          "I ECP leaves four pairs and Br contributes nine regardless of basis");
 
   const auto override_path = test_directory / "iodine.ecp";
   // A minimal potential with a different core count to exercise override precedence.
@@ -450,6 +455,81 @@ void mixed_basis(const fs::path& test_directory) {
   const tscf::AoIntegrals overridden(hi, override_options);
   require(overridden.ecp_core_electrons() == std::vector<int>{0, 46} &&
           overridden.electron_count() == 8, "explicit ECP overrides the selected basis ECP");
+}
+
+// Compares closed-shell group 12 atoms with PySCF 2.15.1 RHF/MP2 using
+// def2-SVP, its matching ECPs and frozen=elements.chemcore(mol).
+void metal_cores() {
+  struct Reference {
+    int z, ecp, frozen;
+    double correlation;
+  };
+  for (const auto& ref : {Reference{30, 0, 5, -.3500528144368943},
+                          Reference{48, 28, 0, -.3636207254620696},
+                          Reference{80, 60, 0, -.3724488427310190}}) {
+    const tscf::AoIntegrals ao({{atom(ref.z, 0, 0, 0)}}, {"def2-svp"});
+    const auto hf = tscf::run_rhf(ao, {100, 1e-11});
+    const auto mp2 = tscf::run_mp2(ao, hf);
+    require(ao.ecp_core_electrons()[0] == ref.ecp && mp2.frozen == ref.frozen,
+            "group 12 ECP and core size");
+    near(mp2.energy, ref.correlation, 1e-7, "group 12 MP2 correlation");
+  }
+}
+
+// Tests ORCA table boundaries and the recovery of an occupied core orbital
+// misplaced among valence orbitals, including the mapping used for export.
+void core_ordering(const fs::path& directory) {
+  using tscf::detail::atomic_core_size;
+  for (int z = 21; z <= 30; ++z) require(atomic_core_size(z) == 5, "3d core");
+  for (int z = 39; z <= 48; ++z) require(atomic_core_size(z) == 14, "4d core");
+  for (int z = 71; z <= 80; ++z) require(atomic_core_size(z) == 23, "5d core");
+  require(atomic_core_size(4) == 0 && atomic_core_size(11) == 1 &&
+          atomic_core_size(12) == 1 && atomic_core_size(13) == 5 &&
+          atomic_core_size(37) == 9 && atomic_core_size(38) == 9, "s-block cores");
+  const tscf::AoIntegrals water({{atom(8, 0, 0, 0), atom(1, .76, .58, 0),
+                                  atom(1, -.76, .58, 0)}}, {"sto-3g"});
+  const auto ref = tscf::run_rhf(water);
+  auto crossed = ref;
+  crossed.coefficients.col(0).swap(crossed.coefficients.col(3));
+  std::swap(crossed.orbital_energies[0], crossed.orbital_energies[3]);
+  tscf::Mp2Options options;
+  options.compute_density = true;
+  const auto expected = tscf::run_mp2(water, ref, options);
+  int swaps = 0;
+  const auto corrected = tscf::run_mp2(water, crossed, options,
+      [&](const tscf::ProgressEvent& event) {
+        if (const auto* swap = std::get_if<tscf::FrozenCoreSwap>(&event)) {
+          require(swap->released == 0 && swap->frozen == 3, "reported core exchange");
+          ++swaps;
+        }
+      });
+  require(swaps == 1 && corrected.mo_order[0] == 3 && corrected.mo_order[3] == 0,
+          "freeze oxygen 1s in the crossed reference");
+  near(corrected.energy, expected.energy, 1e-12, "corrected MP2 energy");
+  require(corrected.density.isApprox(expected.density, 1e-12), "corrected MP2 density");
+  const auto original = directory / "original.molden", reordered = directory / "corrected.molden";
+  tscf::write_mp2_natural_molden(original, water, ref, expected);
+  tscf::write_mp2_natural_molden(reordered, water, crossed, corrected);
+  std::ifstream first(original), second(reordered);
+  using Reader = std::istreambuf_iterator<char>;
+  require(first && second && std::equal(Reader(first), Reader(), Reader(second), Reader()),
+          "corrected natural orbital export");
+  const auto cc = tscf::run_ccsd_t(water, ref);
+  const auto recovered = tscf::run_ccsd_t(water, crossed);
+  near(recovered.ccsd_energy, cc.ccsd_energy, 1e-11, "corrected CCSD");
+  near(recovered.triples_energy.value(), cc.triples_energy.value(), 1e-11, "corrected triples");
+  options.frozen_core = false;
+  const auto full = tscf::run_mp2(water, crossed, options);
+  require(full.frozen == 0 && full.mo_order[0] == 0 && full.mo_order[3] == 3,
+          "full correlation preserves occupied order");
+
+  // Equal mixtures on either side of the boundary should not cause a swap.
+  Eigen::Matrix2d mix;
+  mix << 1, 1, -1, 1;
+  crossed.coefficients.leftCols(2) = ref.coefficients.leftCols(2) * (mix / std::sqrt(2.0));
+  crossed.coefficients.col(3) = ref.coefficients.col(3);
+  require(tscf::detail::correlation_order(water, crossed, 1)[0] == 0,
+          "ambiguous character preserves energy order");
 }
 
 // Checks the last iterate of capped water RHF, then compares in-memory and
@@ -689,12 +769,14 @@ void water_triples(const fs::path& test_directory) {
           if (memory->stage == tscf::MemoryStage::ccsd) {
             require(!disk_ccsd_reported && transforms == 0 &&
                     memory->retained_bytes == retained &&
+                    memory->peak_disk_bytes > 0 && !ram_ccsd_memory->peak_disk_bytes &&
                     memory->workspace_bytes < ram_ccsd_memory->workspace_bytes,
                     "CCSD reports the reduced workspace for its selected disk layout");
             disk_ccsd_reported = true;
           } else if (memory->stage == tscf::MemoryStage::triples) {
             require(starts == 1 && !disk_triples_reported &&
                     memory->retained_bytes == triples_retained &&
+                    !memory->peak_disk_bytes &&
                     memory->workspace_bytes == ram_triples_memory->workspace_bytes,
                     "(T) holds the same data after releasing RAM or disk virtual integrals");
             disk_triples_reported = true;
@@ -766,6 +848,8 @@ int main() {
     amplitude_update();
     molecular_cases();
     mixed_basis(suite.path());
+    metal_cores();
+    core_ordering(suite.path());
     scratch_offsets(suite.path());
     water_storage(suite.path());
     water_triples(suite.path());

@@ -10,7 +10,7 @@
 namespace tscf {
 
 // Identifies a calculation module or export that reports its estimated peak.
-enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, dlpno_mp2, dlpno_ccsd, dlpno_triples };
+enum class MemoryStage { ao_integrals, rhf, mp2, ccsd, triples, hf_molden, mp2_molden, dlpno_mp2, dlpno_ccsd, dlpno_triples };
 
 // Estimated peak storage in bytes, split into retained inputs and this stage's
 // working set. The sum excludes process overhead and disk scratch files.
@@ -18,6 +18,24 @@ struct MemoryEstimate {
   MemoryStage stage;
   std::size_t retained_bytes;
   std::size_t workspace_bytes;
+  std::size_t peak_disk_bytes = 0;  // Live scratch or output payload.
+};
+
+// Synchronous start (resources) and completion (elapsed wall seconds) of
+// a local task. Names and indices identify nested passes in redirected logs.
+struct DlpnoStep {
+  enum class Boundary { none, localization, domains };
+  std::string name;
+  std::size_t memory_bytes, disk_bytes;
+  std::optional<double> seconds;
+  Boundary boundary = Boundary::none;  // End of a disjoint CLI summary interval.
+};
+
+// Diagnostic after an accepted localization step or verification sweep.
+struct BoysProgress {
+  int sweep;
+  bool second_order;
+  double objective, max_angle, gradient, change, seconds;
 };
 
 struct ShellPairsStarted { std::size_t basis_functions = 0; };
@@ -261,6 +279,12 @@ struct DlpnoTriplesTiming {
   int workers = 0;
 };
 
+// Zero-based RHF columns exchanged across the frozen boundary for correlation.
+struct FrozenCoreSwap {
+  std::size_t released;
+  std::size_t frozen;
+};
+
 using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    SchwarzBoundsStarted, SchwarzBoundsCompleted,
                                    OverlapConditioning, ScfIntegralMode, ScfFitPlan, ScfFockTiming,
@@ -269,10 +293,10 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    CcsdIntegralPlan, CcsdIntegralProgress, CcsdIteration,
                                    CcsdTriplesStarted, CcsdTriplesCompleted, Mp2Timing,
                                    CcsdIterationsTiming, CcsdTiming, MemoryEstimate,
-                                   DlpnoSpace, DlpnoIteration, DlpnoTiming, DlpnoProgress,
+                                   DlpnoStep, BoysProgress, DlpnoSpace, DlpnoIteration, DlpnoTiming, DlpnoProgress,
                                    DlpnoCcsdIteration, DlpnoCcsdTiming,
                                    TriplesDispatch, DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
-                                   CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains>;
+                                   CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains, FrozenCoreSwap>;
 
 // Solvers deliver each event synchronously on the calling thread. The event
 // reference is valid for the call. An empty callback disables reporting.

@@ -1,6 +1,7 @@
 // Static integrals for the T1-transformed local equations. An exact row is
 // (mu nu|xy) times the symmetric AO product on the other leg. An RI row
 // uses the same whitened factor on both legs. Neither requires a vvvv array.
+#include "common/step.hpp"
 #include "common/workspace.hpp"
 #include "pass_progress.hpp"
 #include "cc.hpp"
@@ -40,7 +41,7 @@ void edges(const PairGraph& graph, const Pair& p, Visit visit) {
 // factor read buffer on disk. Shrink tiles while retaining the requested team.
 bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& graph,
           CorrelationIntegrals& fit, bool disk, DlpnoCcsdTiming& t, size_t retained_bytes,
-          std::string& limiting) {
+          std::string& limiting, size_t& iteration_bytes) {
   const size_t a = ao.overlap().rows(), aa = matrix_bytes(a, a);
   size_t base = checked_sum(retained_bytes, checked_product(12, aa)), packed = 0, total = 0, largest = 0;
   size_t max_m = 0, max_rows = 0, max_fit = 0, metadata = 0;
@@ -100,6 +101,7 @@ bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& gra
         checked_sum(fit.fit_bytes(t.workers), checked_sum(matrix_bytes(max_rows, checked_product(max_m, a)),
             checked_product(2, matrix_bytes(max_rows, checked_product(t.tile, a))))) :
         ovov_workspace_bytes(ao, t.tile, max_m, max_m, t.workers);
+    iteration_bytes = checked_sum(base, iteration);
     t.workspace_bytes = checked_sum(base, std::max(iteration, checked_sum(transform, disk ? largest : 0)));
     if (t.workspace_bytes <= o.mp2.memory_bytes) return true;
     if (t.factors.block_rows > 1 && iteration > checked_sum(transform, disk ? largest : 0))
@@ -166,14 +168,19 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   const auto mode = o.storage_mode();
   std::string limiting;
   const auto feasible = [&](bool disk) {
-    return plan(ao, o, graph, fit, disk, t, checked_sum(retained_bytes, fit.cache_bytes()), limiting);
+    return plan(ao, o, graph, fit, disk, t, checked_sum(retained_bytes, fit.cache_bytes()),
+                limiting, iteration_bytes_);
+  };
+  const auto retained = rhf_reference_bytes(ao, ref);
+  const auto shrink = [&] {
+    return fit.shrink_ao(progress, checked_sum(retained, checked_sum(retained_bytes, fit.cache_bytes())));
   };
   bool memory = mode != DlpnoStorageMode::disk && feasible(false);
-  while (!memory && mode == DlpnoStorageMode::automatic && fit.shrink_ao())
+  while (!memory && mode == DlpnoStorageMode::automatic && shrink())
     memory = feasible(false);
   if (!memory) {
     bool disk = mode != DlpnoStorageMode::memory && feasible(true);
-    while (!disk && mode == DlpnoStorageMode::disk && fit.shrink_ao()) disk = feasible(true);
+    while (!disk && mode == DlpnoStorageMode::disk && shrink()) disk = feasible(true);
     if (!disk)
       insufficient_memory("DLPNO-CCSD", ao.threads(), o.mp2.memory_bytes, t.workspace_bytes,
                           mode == DlpnoStorageMode::memory ? "memory" : "disk",
@@ -190,16 +197,20 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   const auto slack = o.mp2.memory_bytes - t.workspace_bytes;
   const size_t batch_bytes = ao_stats.disk && slack < ao_stats.logical - ao_stats.resident
                                  ? slack / 2 : 0;
-  t.workspace_bytes += batch_bytes + fit.grow_ao(slack - batch_bytes);
-  if (progress) progress(MemoryEstimate{MemoryStage::dlpno_ccsd, rhf_reference_bytes(ao, ref),
-                                         t.workspace_bytes});
+  const auto growth = fit.grow_ao(slack - batch_bytes);
+  t.workspace_bytes += batch_bytes + growth;
+  iteration_bytes_ = checked_sum(iteration_bytes_, growth);
+  const auto disk = checked_sum(disk_bytes(ao_stats), memory ? 0 : t.integral_bytes);
+  const auto peak = checked_sum(retained, t.workspace_bytes);
+  if (progress) progress(MemoryEstimate{MemoryStage::dlpno_ccsd, retained, t.workspace_bytes, disk});
+  Step setup(progress, "Local CC pair overlaps", peak, disk);
   const ScopedThreads team(t.workers);
   ScratchLayout layout(o.volume_bytes);
   // The preflight uses the untruncated auxiliary dimension as an upper bound.
   // Report the actual factor payload after numerical rank selection.
   t.integral_bytes = 0;
   const Index a = ref.coefficients.rows();
-  const Matrix occ = ref.coefficients.middleCols(result.mp2.frozen, result.mp2.occupied_fock.rows()) *
+  const Matrix occ = ref.coefficients(Eigen::placeholders::all, result.mp2.active_indices) *
                      result.mp2.occupied_rotation;
   const Matrix virt = ref.coefficients.rightCols(ref.coefficients.cols() - ref.occupied);
   if (!o.mp2.integrals.ri) source_ = std::make_unique<AoPairSource>(ao);
@@ -219,8 +230,15 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   };
   Matrix projected;
   Index offset = 0;
+  setup.finish();
+  size_t pair = 0, domain = 0;
+  std::optional<Step> domain_step;
   PassProgress status(progress, DlpnoProgress::Stage::cc_integrals, order.size());
   for (auto it = order.begin(); it != order.end(); ++it) {
+    if (!source_ && !domain_step)
+      domain_step.emplace(progress, "CC fitting domain " + std::to_string(++domain), peak, disk);
+    Step transform(progress, "CC integral pair " + std::to_string(++pair) +
+                   " / " + std::to_string(order.size()), peak, disk);
     const auto& [atoms, id] = *it;
     const auto& p = graph.pairs[id];
     auto& b = blocks_[id];
@@ -243,6 +261,8 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
           width = next;
         }
         if (width > size_t(x.cols())) {
+          Step batch(progress, "CC shared projection batch from pair " +
+                     std::to_string(pair), peak, disk);
           Matrix joined(a, width);
           Index col = 0;
           for (auto k = it; k != end; ++k) {
@@ -253,6 +273,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
           fit.factor(t.workers, progress);
           projected = fit.factors(joined, Matrix::Identity(a, a), t.workers);
           offset = 0;
+          batch.finish();
         }
       }
     }
@@ -269,12 +290,15 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     } else {
       if (!source_) raw.resize(b.rows, m * a);
       for (Index first = 0; first < m; first += t.tile) {
+        Step tile(progress, "CC transform tile " + std::to_string(first / t.tile + 1),
+                  peak, disk);
         const Index count = std::min<Index>(t.tile, m - first);
         const Matrix part = x.middleCols(first, count);
         if (source_)
           b.factors.middleCols(first * m, count * m) = source_->half_transform(part, x, t.workers);
         else
           raw.middleCols(first * a, count * a) = fit.factors(part, Matrix::Identity(a, a), t.workers);
+        tile.finish();
       }
     }
     if (!source_)
@@ -290,6 +314,11 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
         volumes_->write(b.locations.back(), 0, b.factors.data() + pos, count);
       }
       b.factors.resize(0, 0);
+    }
+    transform.finish();
+    if (domain_step && (std::next(it) == order.end() || std::next(it)->first != atoms)) {
+      domain_step->finish();
+      domain_step.reset();
     }
     status.advance();
   }

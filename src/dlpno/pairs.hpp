@@ -53,6 +53,6 @@ Matrix project_pair(const Matrix& target, const Matrix& source,
 // returns the converged amplitudes in each pair's initial field.
 void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
                    const DlpnoMp2Options& options, const ProgressCallback& progress,
-                   DlpnoMp2Result& result, DlpnoTiming& timing);
+                   DlpnoMp2Result& result, DlpnoTiming& timing, size_t memory, size_t disk);
 
 }  // namespace tscf::detail

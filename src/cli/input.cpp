@@ -279,6 +279,11 @@ void read_local(Input& input, Job& job) {
     } else if (key == "localize" || key == "finegrid") {
       if (value != "true" && value != "false") input.fail("expected true or false");
       (key == "localize" ? loc.localize : o.fine_grid) = value == "true";
+    } else if (key == "locoptimizer") {
+      if (value == "auto") loc.optimizer = LocOptimizer::automatic;
+      else if (value == "jacobi") loc.optimizer = LocOptimizer::jacobi;
+      else if (value == "trustregion") loc.optimizer = LocOptimizer::trust_region;
+      else input.fail("expected LocOptimizer Auto, Jacobi or TrustRegion");
     } else if (key == "locmet") {
       if (value != "fb") input.fail("only LocMet FB is supported");
     } else if (key == "locmaxiter" || key == "maxiter" ||

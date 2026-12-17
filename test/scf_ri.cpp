@@ -156,7 +156,13 @@ void correlation(const AoIntegrals& ao, const RhfResult& hf) {
     cc.frozen_core = core;
     cc.energy_convergence = 1e-12;
     cc.amplitude_convergence = 1e-9;
-    const auto result = run_ccsd_t(ao, hf, cc);
+    // The fitted Fock matrix must follow the corrected coefficient order.
+    auto reference = hf;
+    if (core) {
+      reference.coefficients.col(0).swap(reference.coefficients.col(3));
+      std::swap(reference.orbital_energies[0], reference.orbital_energies[3]);
+    }
+    const auto result = run_ccsd_t(ao, reference, cc);
     near(result.ccsd_energy, core ? -.211159487610592 : -.213255815204358, "CCSD");
     near(result.triples_energy.value(), core ? -.003031921594523 : -.003054131096491, "(T)");
   }

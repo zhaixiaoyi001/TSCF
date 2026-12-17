@@ -1,5 +1,6 @@
 // Supplies conventional or fitted MO integral blocks to correlation methods.
 #include "common/workspace.hpp"
+#include "common/step.hpp"
 #include "tscf/correlation_integrals.hpp"
 #include "ri_integrals.hpp"
 #include "ao2mo.hpp"
@@ -25,7 +26,8 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
 }
 
 void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& timing,
-                                    const DlpnoMp2Options& options, bool triples) {
+                                    const DlpnoMp2Options& options, bool triples,
+                                    const ProgressCallback& progress, size_t retained) {
   using namespace detail;
   if (!fit_) return;
   if (options.volume_bytes < sizeof(double)) throw std::invalid_argument("Invalid AO volume limit");
@@ -62,27 +64,35 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
   const bool disk = options.storage == DlpnoStorageMode::disk || rows.stats.logical > available - fixed;
   // A projected atom may need roughly twice the packed AO storage.
   const bool segmented = triples && rows.stats.logical > (available - fixed) / 4;
-  const double start = omp_get_wtime();
+  const auto memory = checked_sum(retained, fixed);
+  const auto scratch = disk ? rows.stats.logical : 0;
+  Step metric_step(progress, "RI Coulomb metric", memory);
   fit_->full_metric = metric(workers);
-  const double built = omp_get_wtime();
+  timing.cache_metric_seconds = metric_step.finish();
+  const auto block_bytes = checked_product(rows.row, rows.stats.block_rows);
+  const auto peak = checked_sum(memory, disk ? block_bytes : rows.stats.logical);
+  Step cache(progress, "RI AO three-center cache", peak, scratch);
+  size_t batch = 0;
   if (!disk && !segmented) {
     fit_->packed_ao = fit_->packed(0, pairs, workers);
   } else {
     if (disk) rows.open();
     for (auto& block : rows.blocks) {
+      Step block_step(progress, "RI cache batch " + std::to_string(++batch) +
+                      " / " + std::to_string(rows.blocks.size()), peak, scratch);
       auto data = fit_->packed_range(0, pairs, workers, block.first, block.count);
       if (disk) rows.write(block, data.data());
       else block.data = std::move(data);
+      block_step.finish();
     }
     if (!disk) rows.used = rows.stats.logical;
   }
-  timing.cache_metric_seconds = built - start;
-  timing.cache_three_center_seconds = omp_get_wtime() - built;
+  timing.cache_three_center_seconds = cache.finish();
   timing.cache_bytes = cache_bytes();
   timing.ao = ao_stats();
 }
 
-bool CorrelationIntegrals::shrink_ao() {
+bool CorrelationIntegrals::shrink_ao(const ProgressCallback& progress, size_t live_bytes) {
   if (!fit_ || !fit_->packed_rows) return false;
   auto& rows = *fit_->packed_rows;
   if (rows.volumes) {
@@ -98,6 +108,8 @@ bool CorrelationIntegrals::shrink_ao() {
     return true;
   }
   if (!rows.stats.automatic) return false;
+  detail::Step migration(progress, "RI AO cache migration to disk",
+                         std::max(live_bytes, cache_bytes()), rows.stats.logical);
   rows.open();
   for (auto& block : rows.blocks) {
     rows.write(block, fit_->packed_ao.size() ? fit_->packed_ao.row(block.first).data()
@@ -106,6 +118,7 @@ bool CorrelationIntegrals::shrink_ao() {
   }
   rows.used = 0;
   fit_->packed_ao.resize(0, 0);
+  migration.finish();
   return true;
 }
 

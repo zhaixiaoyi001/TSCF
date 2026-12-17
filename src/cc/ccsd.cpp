@@ -483,15 +483,23 @@ void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
     const double norm = residual.stableNorm();
     if (!std::isfinite(result.energy) || !std::isfinite(energy_change) || !std::isfinite(norm))
       throw std::runtime_error("CCSD produced a non-finite energy or amplitude residual");
-    const auto io_after = g.virtual_io();
-    if (progress) progress(CcsdIteration{result.iterations, result.energy, energy_change, norm,
-        io_after.bytes_read - io_before.bytes_read, io_after.seconds - io_before.seconds,
-        std::chrono::duration<double>(Clock::now() - start).count()});
+    // Time the whole iteration, including any DIIS update to the next trial.
+    const auto complete = [&] {
+      if (!progress) return;
+      const auto io_after = g.virtual_io();
+      progress(CcsdIteration{result.iterations, result.energy, energy_change, norm,
+          io_after.bytes_read - io_before.bytes_read, io_after.seconds - io_before.seconds,
+          std::chrono::duration<double>(Clock::now() - start).count()});
+    };
     if (energy_change <= options.energy_convergence && norm <= options.amplitude_convergence) {
       result.converged = true;
+      complete();
       break;
     }
-    if (result.iterations == options.max_iterations) break;
+    if (result.iterations == options.max_iterations) {
+      complete();
+      break;
+    }
     previous_energy = result.energy;
 
     try {
@@ -507,6 +515,7 @@ void iterate_ccsd(const Matrix& fock, CcsdIntegrals& g, CcsdResult& result,
     }
     packed.swap(trial);
     unpack_amplitudes(packed, result.t1, result.t2);
+    complete();
   }
 }
 
@@ -579,13 +588,16 @@ CoupledClusterResult run_coupled_cluster(const AoIntegrals& integrals, const Rhf
   auto storage = plan_ccsd_integrals(integrals, n_active, result.occupied, options.memory_bytes,
                                     iteration, triples_workspace, limits, bool(progress));
   if (progress) progress(MemoryEstimate{MemoryStage::ccsd, retained, std::max(
-      checked_sum(orbital_workspace, storage.metadata_bytes()), storage.peak_workspace_bytes)});
+      checked_sum(orbital_workspace, storage.metadata_bytes()), storage.peak_workspace_bytes),
+      storage.peak_disk_bytes});
 
-  Matrix coefficients = reference.coefficients.rightCols(n_mo - result.frozen);
+  const auto order = correlation_order(integrals, reference, result.frozen, progress);
+  const auto active = order.tail(n_active);
+  Matrix coefficients = reference.coefficients(Eigen::placeholders::all, active);
   Matrix fock;
   if (fitted) {
     // A four-center rebuild would change the fitted reference Hamiltonian.
-    fock = reference.orbital_energies.tail(n_active).asDiagonal();
+    fock = reference.orbital_energies(active).asDiagonal();
   } else {
     const auto occupied = reference.coefficients.leftCols(reference.occupied);
     const Matrix density = occupied * occupied.transpose();

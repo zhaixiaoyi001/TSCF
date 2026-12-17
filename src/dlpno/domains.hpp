@@ -57,7 +57,7 @@ struct Candidate {
 // populations only for RI. Adjusts grid caching and tile size to the budget.
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
                           const DlpnoMp2Options& options, DlpnoTiming& timing,
-                          bool triples_doi = false);
+                          bool triples_doi = false, const ProgressCallback& progress = {});
 
 // Expands selected PAOs to whole atoms and selects independent fitting atoms.
 // Uses the highest-scoring atom when a cutoff would remove every function.

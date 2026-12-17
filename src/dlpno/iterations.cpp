@@ -1,4 +1,5 @@
 // Coupled local MP2 Jacobi iterations with optional packed-vector DIIS.
+#include "common/step.hpp"
 #include "pairs.hpp"
 #include "runtime/execution.hpp"
 
@@ -45,7 +46,8 @@ void couple(Matrix& residual, const PnoPair& p, const std::vector<PnoPair>& pair
 
 void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
                    const DlpnoMp2Options& options, const ProgressCallback& progress,
-                   DlpnoMp2Result& result, DlpnoTiming& timing) {
+                   DlpnoMp2Result& result, DlpnoTiming& timing,
+                   size_t memory, size_t disk) {
   std::vector<size_t> slots(triangular_size(fock.rows()), pairs.size());
   for (size_t k = 0; k < pairs.size(); ++k) slots[pair_slot(pairs[k].i, pairs[k].j)] = k;
   Eigen::Index size = 0;
@@ -68,7 +70,8 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
   std::vector<double> projections(std::min<std::size_t>(threads, pairs.size()));
   double previous = result.initial_energy - result.pno_correction;
   while (result.iterations < options.max_iterations) {
-    const double start = omp_get_wtime();
+    detail::Step iteration(progress, "PNO-MP2 iteration " +
+                           std::to_string(result.iterations + 1), memory, disk);
     parallel_ranges(pairs.size(), threads, [&](auto first, auto end, int worker) {
       double elapsed = 0;
       for (auto n = first; n < end; ++n) {
@@ -99,8 +102,12 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
     if (!std::isfinite(change) || !std::isfinite(result.residual) || !trial.allFinite())
       throw std::runtime_error("Nonfinite PNO-MP2 iteration");
     ++result.iterations;
-    if (progress) progress(DlpnoIteration{result.iterations, result.energy, change,
-                                         result.residual, omp_get_wtime() - start});
+    // Include the update and extrapolation, including the terminal path.
+    const auto complete = [&] {
+      const double seconds = iteration.finish();
+      if (progress) progress(DlpnoIteration{result.iterations, result.energy, change,
+                                           result.residual, seconds});
+    };
     if (std::abs(change) < options.energy_convergence &&
         result.residual < options.amplitude_convergence) {
       result.converged = true;
@@ -110,9 +117,13 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
                                 result.domains.dipole_energy + result.domains.eliminated_energy;
       if (!std::isfinite(*result.corrected_energy))
         throw std::runtime_error("Nonfinite corrected PNO-MP2 energy");
+      complete();
       return;
     }
-    if (result.iterations == options.max_iterations) return;
+    if (result.iterations == options.max_iterations) {
+      complete();
+      return;
+    }
     previous = result.energy;
     if (diis) {
       // Libint skips Gram normalization below a fixed squared norm. Keep
@@ -134,6 +145,7 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
     for (const auto& p : pairs)
       if (p.fixed) trial.segment(p.offset, p.integrals.size()) = x.segment(p.offset, p.integrals.size());
     x.swap(trial);
+    complete();
   }
 }
 

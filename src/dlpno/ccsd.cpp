@@ -1,5 +1,7 @@
 // Closed-shell local CCSD driver. MP2 preparation and CC iteration have
 // separate histories, storage lifetimes and convergence tests.
+#include "common/step.hpp"
+#include "rhf/rhf_memory.hpp"
 #include "cc.hpp"
 #include "domains.hpp"
 #include "runtime/execution.hpp"
@@ -107,22 +109,28 @@ void install(const Vector& x, DlpnoCcsdResult& state) {
 // Evaluates convergence at the returned amplitudes. DIIS uses the Jacobi
 // displacement, scaled uniformly to avoid the small Gram-matrix floor.
 void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps,
-             const DlpnoCcsdOptions& o, DlpnoCcsdResult& state, const ProgressCallback& progress) {
+             const DlpnoCcsdOptions& o, DlpnoCcsdResult& state, const ProgressCallback& progress,
+             size_t memory, size_t disk) {
   const int history = std::min(o.diis_history, o.max_iterations);
   std::optional<libint2::DIIS<Vector>> diis;
   if (history > 1) diis.emplace(1, history);
   double previous = state.mp2.energy;
   Vector x(gaps.size()), error(gaps.size());
   while (state.iterations < o.max_iterations) {
-    const double start = omp_get_wtime();
+    detail::Step iteration(progress, "DLPNO-CCSD iteration " +
+                           std::to_string(state.iterations + 1), memory, disk);
     evaluate(graph, cc_residual(graph, store, state, state.timing.workers), state, x, error);
     const double energy = state.strong_energy + state.weak_energy;
     const double change = energy - previous;
     if (!std::isfinite(change) || !std::isfinite(state.r1_norm) || !std::isfinite(state.r2_norm))
       throw std::runtime_error("Nonfinite DLPNO-CCSD energy or residual");
     ++state.iterations;
-    if (progress) progress(DlpnoCcsdIteration{state.iterations, energy, change, state.r1_norm,
-                                              state.r2_norm, omp_get_wtime() - start});
+    // Include the update and extrapolation, including the terminal path.
+    const auto complete = [&] {
+      const double seconds = iteration.finish();
+      if (progress) progress(DlpnoCcsdIteration{state.iterations, energy, change, state.r1_norm,
+                                                state.r2_norm, seconds});
+    };
     if (std::abs(change) < o.energy_convergence && state.r1_norm < o.r1_convergence &&
         state.r2_norm < o.r2_convergence) {
       const auto& d = state.mp2.domains;
@@ -130,9 +138,13 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
       if (!std::isfinite(*state.corrected_energy))
         throw std::runtime_error("Nonfinite corrected DLPNO-CCSD energy");
       state.converged = true;
+      complete();
       return;
     }
-    if (state.iterations == o.max_iterations) return;
+    if (state.iterations == o.max_iterations) {
+      complete();
+      return;
+    }
     previous = energy;
     error.array() /= gaps.array();
     x += error;
@@ -149,6 +161,7 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
       }
     }
     install(x, state);
+    complete();
   }
 }
 
@@ -180,13 +193,18 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     detail::PairGraph graph(result.mp2);
     detail::LocalStore store(ao, ref, options, graph, result, progress,
                              triples ? triples->bytes() : 0, fit.get());
+    const auto released = !triples && fit ? fit->cache_bytes() : 0;
     if (triples) triples->fit = std::move(fit);
     else fit.reset();  // The final AO access was in LocalStore construction.
     const detail::ScopedThreads team(timing.workers);
     const double built = omp_get_wtime();
     timing.integral_seconds = built - prepared;
+    const auto memory = checked_sum(rhf_reference_bytes(ao, ref), store.iteration_bytes() - released);
+    const auto disk = checked_sum(triples ? disk_bytes(timing.ao) : 0, disk_bytes(timing.factors));
+    Step setup(progress, "Local CC amplitude initialization", memory, disk);
     const auto gaps = initialize(graph, result, options.denominator_threshold);
-    iterate(graph, store, gaps, options, result, progress);
+    setup.finish();
+    iterate(graph, store, gaps, options, result, progress, memory, disk);
     timing.iteration_seconds = omp_get_wtime() - built;
     store.report(timing);
   } else if (result.mp2.converged) {

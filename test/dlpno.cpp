@@ -3,6 +3,7 @@
 #include "tscf/mp2.hpp"
 
 #include "dlpno/pairs.hpp"
+#include "dlpno/boys.hpp"
 #include <Eigen/QR>
 #include <random>
 #include <iomanip>
@@ -33,6 +34,44 @@ void rejects(Work work) {
     return;
   }
   throw std::runtime_error("Expected DLPNO failure");
+}
+
+// Check directional derivatives independently using the second-order
+// Taylor expansion of the orthogonal rotation at the identity.
+void boys_derivatives() {
+  detail::Moments m;
+  for (int k = 0; k < 3; ++k) {
+    m[k].resize(4, 4);
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j)
+        m[k](i, j) = std::cos(2 * k + i + j + i * j);
+  }
+  const auto g = detail::boys_gradient(m);
+  Matrix x = Matrix::Zero(4, 4);
+  for (int i = 1; i < 4; ++i)
+    for (int j = 0; j < i; ++j) {
+      x(i, j) = std::sin(3 * i + j);
+      x(j, i) = -x(i, j);
+      const auto h = detail::boys_hessian(m, g, x);
+      const auto value = [&](double t) {
+        const Matrix u = Matrix::Identity(4, 4) + t * x + 0.5 * t * t * x * x;
+        double sum = 0;
+        for (const auto& a : m) sum += (u.transpose() * a * u).diagonal().squaredNorm();
+        return sum;
+      };
+      constexpr double step = 5e-5;
+      const double plus = value(step), minus = value(-step);
+      check(std::abs((plus - minus) / (2 * step) - 0.5 * g.cwiseProduct(x).sum()) < 2e-6,
+            "Boys directional gradient");
+      check(std::abs((plus + minus - 2 * value(0)) / (step * step)
+                     - 0.5 * h.cwiseProduct(x).sum()) < 2e-5, "Boys Hessian");
+    }
+  Matrix y = Matrix::Zero(4, 4);
+  y(1, 3) = 1;
+  y(3, 1) = -1;
+  check(std::abs(detail::boys_hessian(m, g, x).cwiseProduct(y).sum() -
+                 detail::boys_hessian(m, g, y).cwiseProduct(x).sum()) < 1e-10,
+        "Boys Hessian symmetry");
 }
 
 // Returns the indices of all normalized PAOs.
@@ -275,6 +314,7 @@ void water(bool timing) {
   AoIntegrals ao(mol, {"cc-pvdz"});
   auto ref = run_rhf(ao, {100, 1e-11});
   check(std::abs(ref.energy + 76.0268081738003) < 1e-9, "water RHF");
+  boys_derivatives();
   local_water(mol, ao, ref, timing);
   const auto r = ao.position();
   const double norms[] = {7.42096968975039, 6.66099164064397, 4.55659854197389};
@@ -282,6 +322,12 @@ void water(bool timing) {
   const auto scale = ao.overlap().diagonal().array().rsqrt().matrix().asDiagonal();
   auto o = prepare_dlpno_orbitals(ao, ref);
   check(o.frozen == 1 && !o.sweeps.empty(), "water active space");
+  auto crossed = ref;
+  crossed.coefficients.col(0).swap(crossed.coefficients.col(2));
+  std::swap(crossed.orbital_energies[0], crossed.orbital_energies[2]);
+  const auto restored = prepare_dlpno_orbitals(ao, crossed);
+  check(restored.active_indices[1] == 0 && restored.occupied.isApprox(o.occupied, 1e-10) &&
+        restored.fock.isApprox(o.fock, 1e-10), "corrected DLPNO occupied space");
   double objective = 0;
   for (int k = 0; k < 3; ++k) {
     check(std::abs((scale * r[k] * scale).norm() - norms[k]) < 1e-10, "AO position");
@@ -299,8 +345,26 @@ void water(bool timing) {
   check(std::abs(previous - objective) < 1e-10 && o.sweeps.back().max_angle <= 1e-6,
         "Boys diagnostics");
   verify(ao, ref, o);
+  DlpnoOptions trust;
+  trust.optimizer = LocOptimizer::trust_region;
+  bool used_newton = false, final_jacobi = false;
+  const auto optimized = prepare_dlpno_orbitals(ao, ref, trust, [&](const ProgressEvent& event) {
+    if (const auto* step = std::get_if<BoysProgress>(&event)) {
+      used_newton |= step->second_order;
+      final_jacobi = !step->second_order;
+      check(step->seconds >= 0 && std::isfinite(step->gradient), "Boys progress");
+    }
+  });
+  verify(ao, ref, optimized);
+  check(used_newton && final_jacobi && optimized.sweeps.back().max_angle <= trust.loc_tol,
+        "Newton step followed by Jacobi verification");
   for (auto& atom : mol.atoms) atom.z += 2;
   const AoIntegrals shifted(mol, {"cc-pvdz"});
+  const auto translated = prepare_dlpno_orbitals(shifted, ref, trust);
+  // At a symmetric geometry a translation can exchange equivalent orbitals
+  // or flip signs. Compare matched axes independently of those choices.
+  const Matrix match = (translated.rotation.transpose() * optimized.rotation).cwiseAbs();
+  check(match.rowwise().maxCoeff().minCoeff() > 1 - 1e-10, "Boys translation invariance");
   check(shifted.position()[2].isApprox(r[2] + 2 * ao.overlap(), 1e-11), "position origin");
   for (auto& atom : mol.atoms) atom.z -= 2;
   AoIntegrals parallel(mol, {"cc-pvdz"}, 4);

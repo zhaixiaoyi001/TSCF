@@ -4,6 +4,7 @@
 
 #include "common/progress_report.hpp"
 
+#include <algorithm>
 #include <iomanip>
 #include <ostream>
 
@@ -147,6 +148,10 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
           << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
           << std::defaultfloat << "LocTol = " << m.orbitals.loc_tol
           << ", LocTolRel = " << m.orbitals.loc_tol_rel << ", LocMaxIter = " << m.orbitals.loc_max_iter
+          << "\nStorage = " << (cc.storage_mode() == DlpnoStorageMode::automatic ? "Auto" :
+              cc.storage_mode() == DlpnoStorageMode::disk ? "Disk" : "Memory")
+          << ", LocOptimizer = " << (m.orbitals.optimizer == LocOptimizer::automatic ? "Auto" :
+              m.orbitals.optimizer == LocOptimizer::jacobi ? "Jacobi" : "TrustRegion")
           << "\nPAONormThresh = " << m.orbitals.pao_norm_thresh
           << ", PAOOverlapThresh = " << m.orbitals.pao_overlap_thresh
           << "\nPNO base preset = " << pno_name(m.preset)
@@ -246,6 +251,15 @@ void Report::hf_orbitals_written(std::string_view filename) const {
 
 void Report::mp2_natural_orbitals_written(std::string_view filename) const {
   output_ << "wrote MP2 natural orbitals to " << filename << '\n';
+}
+
+void Report::timing_summary(const JobTimes& times, double seconds) const {
+  output_ << "\n=== Timing summary (wall time) ===\n";
+  for (const auto& [name, duration] : times) {
+    detail::write_timing(output_, name, duration);
+    seconds -= duration;
+  }
+  detail::write_timing(output_, "Other overhead", std::max(0., seconds));
 }
 
 void Report::job_wall_time(double seconds) const {
