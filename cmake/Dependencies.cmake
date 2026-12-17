@@ -1,9 +1,39 @@
 # Declares TSCF's direct dependencies and the source recipes for cache misses.
 include("${CMAKE_CURRENT_LIST_DIR}/DependencyCache.cmake")
 
+# Use the first available installation prefix unless CMake already has one.
+# Libint2 looks up GMP under the package name Multiprecision.
+function(tscf_libint2_root variable)
+    if(DEFINED ${variable})
+        return()
+    endif()
+    foreach(hint IN ITEMS ${variable} ${ARGN})
+        if(NOT "$ENV{${hint}}" STREQUAL "")
+            file(TO_CMAKE_PATH "$ENV{${hint}}" paths)
+            set(${variable} "${paths}" PARENT_SCOPE)
+            return()
+        endif()
+    endforeach()
+endfunction()
+
 # Generates the selected Libint2 kernels, then builds the exported library with
 # the same toolchain and Eigen installation used by TSCF.
 function(tscf_build_libint2 source build prefix)
+    tscf_libint2_root(Multiprecision_ROOT GMPDIR GMP_ROOT GMP_DIR GMP_HOME)
+    # Compiler and runtime search paths are not CMake find_path/find_library
+    # hints. Keep these fallbacks local to the two Libint2 configurations.
+    foreach(hint IN ITEMS CPATH CPLUS_INCLUDE_PATH C_INCLUDE_PATH)
+        file(TO_CMAKE_PATH "$ENV{${hint}}" paths)
+        list(APPEND CMAKE_INCLUDE_PATH ${paths})
+    endforeach()
+    foreach(hint IN ITEMS LIBRARY_PATH LD_LIBRARY_PATH)
+        file(TO_CMAKE_PATH "$ENV{${hint}}" paths)
+        list(APPEND CMAKE_LIBRARY_PATH ${paths})
+    endforeach()
+
+    # A previous failed attempt can leave successful partial searches cached.
+    # Refresh both child configurations when retrying the source build.
+    file(REMOVE "${build}/generator/CMakeCache.txt" "${build}/library/CMakeCache.txt")
     set(generator_jobs 0)
     if(NOT "$ENV{CMAKE_BUILD_PARALLEL_LEVEL}" STREQUAL "")
         set(generator_jobs "${jobs}")
@@ -89,6 +119,23 @@ endif()
 
 set(tscf_libint2_check_source "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/tscf-dependencies/libint2.cpp")
 configure_file("${tscf_probe_source}/libint2.cpp.in" "${tscf_libint2_check_source}" @ONLY)
+
+# The installed Libint2 config also looks up Boost during verification and
+# final import. Prefer explicitly supplied headers over a system BoostConfig.
+if(NOT BOOST_ROOT)
+    tscf_libint2_root(Boost_ROOT BOOST_ROOT BOOSTDIR BOOST_DIR BOOST_HOME)
+endif()
+if(NOT Boost_DIR AND NOT DEFINED ENV{Boost_DIR} AND NOT DEFINED Boost_NO_BOOST_CMAKE)
+    find_path(tscf_boost_headers boost/version.hpp
+        HINTS ${Boost_ROOT} ${BOOST_ROOT} ENV BOOST_INCLUDEDIR
+            ENV CPATH ENV CPLUS_INCLUDE_PATH
+        PATH_SUFFIXES include NO_DEFAULT_PATH)
+    if(tscf_boost_headers)
+        set(Boost_INCLUDE_DIR "${tscf_boost_headers}")
+        set(Boost_NO_BOOST_CMAKE ON)
+    endif()
+    unset(tscf_boost_headers CACHE)
+endif()
 
 tscf_resolve_dependency(Libint2
     TARGETS Libint2::int-cxx-static Libint2::cxx

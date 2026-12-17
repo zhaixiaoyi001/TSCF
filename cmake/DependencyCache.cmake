@@ -34,6 +34,7 @@ set(tscf_search_variables
     CMAKE_LIBRARY_PATH CMAKE_FRAMEWORK_PATH CMAKE_FIND_ROOT_PATH
     CMAKE_IGNORE_PATH CMAKE_IGNORE_PREFIX_PATH CMAKE_SYSTEM_IGNORE_PATH
     CMAKE_SYSTEM_IGNORE_PREFIX_PATH Boost_DIR Boost_ROOT BOOST_ROOT
+    Boost_INCLUDE_DIR Boost_NO_BOOST_CMAKE
     Multiprecision_ROOT Python_ROOT_DIR Python_EXECUTABLE)
 get_cmake_property(tscf_variables VARIABLES)
 list(FILTER tscf_variables INCLUDE REGEX "^CMAKE_FIND_(USE_|ROOT_PATH_MODE_|PACKAGE_(NO_|SORT_|PREFER_))")
@@ -335,7 +336,7 @@ function(tscf_resolve_dependency package)
     if(NOT recipe_DISPLAY_NAME)
         set(recipe_DISPLAY_NAME "${package}")
     endif()
-    string(TOLOWER "${package}" name)
+    string(TOLOWER "${recipe_DISPLAY_NAME}" name)
     string(TOUPPER "${package}" uppercase_package)
     set(dependency_directories "")
     foreach(dependency IN LISTS recipe_DEPENDS)

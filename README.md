@@ -693,6 +693,11 @@ It reuses matching builds in `deps/install/` and extracted sources in `deps/src/
 If extraction is needed and the bundled archive is missing or fails its SHA-256
 check, configuration stops without downloading a replacement. System prerequisites
 and optional BLAS/LAPACK backends still follow their usual discovery rules.
+For a Libint2 source build, set `GMPDIR` and `BOOST_ROOT` to the respective
+installation prefixes if they are outside the standard search paths. The build
+also checks `CPATH`, `CPLUS_INCLUDE_PATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`
+and `LD_LIBRARY_PATH`. Eigen sources are extracted to `deps/src/eigen-<sha256>/`.
+The CMake package and target remain `Eigen3` and `Eigen3::Eigen`.
 
 With `TSCF_USE_BUNDLED_DEPS=OFF` (the default), CMake checks explicit paths
 (including `CMAKE_PREFIX_PATH`), then
