@@ -680,7 +680,22 @@ The IntegratorXX recipe builds the compiled C++17 runtime with upstream
 tests disabled. Configuration checks the factory and batching interfaces
 against `IntegratorXX::IntegratorXX`.
 
-CMake checks explicit paths (including `CMAKE_PREFIX_PATH`), then
+To build all four dependencies from the pinned archives in `deps/archives/`,
+enable `TSCF_USE_BUNDLED_DEPS` during configuration.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build -DTSCF_USE_BUNDLED_DEPS=ON
+cmake --build build --parallel 1
+```
+
+This mode skips explicit and system package searches for the four dependencies.
+It reuses matching builds in `deps/install/` and extracted sources in `deps/src/`.
+If extraction is needed and the bundled archive is missing or fails its SHA-256
+check, configuration stops without downloading a replacement. System prerequisites
+and optional BLAS/LAPACK backends still follow their usual discovery rules.
+
+With `TSCF_USE_BUNDLED_DEPS=OFF` (the default), CMake checks explicit paths
+(including `CMAKE_PREFIX_PATH`), then
 `deps/install/`, then system installations. An explicit `Eigen_DIR` must
 contain a usable Eigen package. For example, set these variables before
 configuring to try existing installations.

@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.18)
 
+option(TSCF_USE_BUNDLED_DEPS "Build direct dependencies exclusively from deps/archives" OFF)
 option(TSCF_USE_LAPACK "Use OpenMP OpenBLAS and LAPACKE for Eigen operations" OFF)
 option(TSCF_USE_MKL "Use Intel oneMKL with the Intel oneAPI C++ compiler" OFF)
 option(TSCF_USE_AOCL "Use AMD AOCL with the AMD AOCC C++ compiler" OFF)
