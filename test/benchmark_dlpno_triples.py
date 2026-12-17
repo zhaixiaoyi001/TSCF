@@ -9,9 +9,11 @@ import tempfile
 import time
 
 
-def job_input(atoms, ri, full, threads, storage=None):
+def job_input(atoms, ri, full, threads, storage=None, debug=False):
     """Construct a frozen-core job, omitting Storage for older binaries."""
     method = "RI-DLPNO-CCSD(T) cc-pVDZ cc-pVDZ/C" if ri else "DLPNO-CCSD(T) cc-pVDZ"
+    if debug:
+        method += " debug"
     controls = f"Storage {storage}\n" if storage else ""
     if full:
         keys = ("TCutDO TCutDOij TCutPre TCutPNO TCutPairs TCutPairsMP2 "
@@ -26,7 +28,7 @@ def job_input(atoms, ri, full, threads, storage=None):
 
 def run(binary, directory, atoms, ri, full):
     """Return the two triples corrections, total correlation and resource costs."""
-    Path(directory, "job.inp").write_text(job_input(atoms, ri, full, 4))
+    Path(directory, "job.inp").write_text(job_input(atoms, ri, full, 4, debug=True))
     job = subprocess.run(["/usr/bin/time", "-f", "%M", str(binary), "job.inp"],
                          cwd=directory, capture_output=True, text=True)
     if job.returncode:
@@ -80,7 +82,7 @@ def benchmark(binary):
 
 
 def measure(binary, directory, text, log):
-    """Save complete stage timings, I/O and cache counters with sampled scratch usage."""
+    """Save the job report with sampled scratch usage."""
     Path(directory, "job.inp").write_text(text)
     peak = 0
     with log.open("w") as output:

@@ -3,6 +3,7 @@
 #include "progress_report.hpp"
 
 #include <iomanip>
+#include <optional>
 #include <ostream>
 
 namespace tscf::detail {
@@ -367,12 +368,17 @@ struct FormatProgress {
     output << " completed = " << e.completed << " / " << e.total << '\n' << std::flush;
   }
 
+  // Returns the pass label used by both report formats.
+  static const char* pass_name(const TriplesDispatch& e) {
+    using Stage = TriplesDispatch::Stage;
+    return e.stage == Stage::preliminary ? "Preliminary (T0)" :
+           e.stage == Stage::refined ? "Refined (T0)" : "Local (T) setup";
+  }
+
   // Identifies each pass before its local metric reports.
   void operator()(const TriplesDispatch& e) const {
-    using Stage = TriplesDispatch::Stage;
-    const char* name = e.stage == Stage::preliminary ? "Preliminary (T0)" :
-                       e.stage == Stage::refined ? "Refined (T0)" : "Local (T) setup";
-    output << name << " starting, " << e.triples << " triples, " << e.groups << " groups\n" << std::flush;
+    output << pass_name(e) << " starting, " << e.triples << " triples, " << e.groups
+           << " groups\n" << std::flush;
   }
 
   // Prints each actual domain population and its rank range.
@@ -381,6 +387,7 @@ struct FormatProgress {
            << e.candidates << " / " << e.excluded << " / " << e.screened << " / "
            << e.strong << " / " << e.weak << '\n';
     const auto ranks = [&](const char* name, const TnoSpace& s) {
+      if (!debug && !s.triples) return;
       output << name << " TNO ranks " << s.min_rank << " to " << s.max_rank
              << ", sum " << s.total_rank << " for " << s.triples << " triples\n";
     };
@@ -396,6 +403,13 @@ struct FormatProgress {
            << e.elapsed_seconds << " s\n";
   }
 
+  // Show the screening decision only when a sample was taken.
+  void screening_summary(const DlpnoTriplesTiming& e) const {
+    if (e.sampled)
+      output << "AutoTriplesPre hits " << e.sample_hits << " / " << e.sampled
+             << (e.stopped_early ? ", refine all" : ", continue screening") << '\n';
+  }
+
   // Reports the peak plan and total I/O over all triples passes.
   void operator()(const DlpnoTriplesTiming& e) const {
     output << "\n=== Local triples statistics ===\n";
@@ -409,9 +423,7 @@ struct FormatProgress {
     if (e.orbital_cache_bytes)
       output << "LMO/PAO RI cache bytes " << e.orbital_cache_bytes << ", projection "
              << e.orbital_cache_seconds << " s\n";
-    if (e.sampled)
-      output << "AutoTriplesPre hits " << e.sample_hits << " / " << e.sampled
-             << (e.stopped_early ? ", refine all" : ", continue screening") << '\n';
+    screening_summary(e);
     // Projection and contraction counters sum across workers, unlike stage times.
     const auto profile = [&](const char* name, const TriplesProfile& p) {
       if (!p.groups) return;
@@ -452,7 +464,161 @@ struct FormatProgress {
   }
 };
 
+// Keep the SCF and export formats while grouping local work by solver.
+// The full visitor remains available for per-task diagnostics in debug jobs.
+struct TriplesReport : FormatProgress {
+  using FormatProgress::operator();
+  std::optional<BoysProgress> last_sweep;
+  bool mp2_space_reported = false;
+  bool triples_started = false;
+
+  // RI projection may precede dispatch, and screening can remove all triples.
+  void start_triples() {
+    if (!triples_started) output << "\n=== Local triples correction ===\n";
+    triples_started = true;
+  }
+
+  // Identify each nonempty pass before the corresponding resource estimate.
+  void operator()(const TriplesDispatch& e) {
+    start_triples();
+    output << pass_name(e) << " triples = " << e.triples << ", groups = " << e.groups
+           << '\n' << std::flush;
+  }
+
+  // Report classification even when there are no active triples.
+  void operator()(const DlpnoTriplesSpace& e) {
+    start_triples();
+    FormatProgress::operator()(e);
+  }
+
+  // Retain the final localization diagnostic until the outer task completes.
+  void operator()(const BoysProgress& e) { last_sweep = e; }
+
+  // Nested tasks share resources and overlap in time. Only report the outer
+  // localization result here. The job summary accounts for elapsed time.
+  void operator()(const DlpnoStep& e) const {
+    if (e.boundary == DlpnoStep::Boundary::localization && last_sweep) {
+      output << "Boys localization sweeps = " << last_sweep->sweep
+             << ", final gradient = " << last_sweep->gradient << '\n' << std::flush;
+    }
+  }
+
+  // Show the plan for each pass before dispatch, including scratch if used.
+  void operator()(const MemoryEstimate& e) {
+    if (e.stage == MemoryStage::dlpno_triples) start_triples();
+    if (e.stage != MemoryStage::dlpno_mp2 && e.stage != MemoryStage::dlpno_ccsd &&
+        e.stage != MemoryStage::dlpno_triples)
+      return FormatProgress::operator()(e);
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    output << std::defaultfloat << std::setprecision(6)
+           << "Estimated peak memory (" << memory_stage_name(e.stage) << ") = "
+           << (e.retained_bytes + e.workspace_bytes) / bytes_per_gb << " GB";
+    if (e.peak_disk_bytes)
+      output << ", peak disk = " << e.peak_disk_bytes / bytes_per_gb << " GB";
+    output << '\n' << std::flush;
+    output.flags(flags);
+    output.precision(digits);
+  }
+
+  // Keep periodic updates for slow passes. Dispatch already gives the triple count.
+  void operator()(const DlpnoProgress& e) const {
+    using Stage = DlpnoProgress::Stage;
+    if (e.completed == 0) {
+      if (e.stage == Stage::triples) return;
+      const char* label = e.stage == Stage::screening ? "Screening domains" :
+                          e.stage == Stage::pno ? "PNO construction domains" : "Integral pairs";
+      output << label << " = " << e.total << '\n' << std::flush;
+      return;
+    }
+    if (e.completed == e.total) return;
+    FormatProgress::operator()(e);
+  }
+
+  // The MP2 driver first reports the solver space, then the reconstructed
+  // CC space after MP2 convergence. Their truncation thresholds can differ.
+  void operator()(const DlpnoSpace& e) {
+    if (mp2_space_reported) output << "\n=== DLPNO-CCSD ===\n";
+    output << "Pairs = " << e.pairs << ", PNO ranks = " << e.min_rank << " to " << e.max_rank << '\n';
+    mp2_space_reported = true;
+  }
+
+  // Omit fitting dimensions for four-center jobs and keep the pair counts
+  // together with the reconstructed CC space.
+  void operator()(const LocalDomains& e) const {
+    output << "Domains = " << e.domains << ", max PAOs = " << e.max_paos;
+    if (e.max_fit_atoms) output << ", max fitting atoms = " << e.max_fit_atoms;
+    output << "\nPairs distant / eliminated / weak / strong = " << e.distant << " / "
+           << e.eliminated << " / " << e.weak << " / " << e.strong << '\n';
+  }
+
+  // Use the same column widths and precision conventions as the SCF table.
+  template<class Iteration>
+  void row(const Iteration& e, const char* energy, const char* residual, double norm,
+           std::optional<double> r2 = {}) const {
+    if (e.iteration == 1) {
+      output << "\nIter" << std::setw(21) << energy << std::setw(15) << "Delta E"
+             << std::setw(15) << residual;
+      if (r2) output << std::setw(15) << "R2";
+      output << std::setw(11) << "Time(s)" << '\n';
+    }
+    const auto flags = output.flags();
+    const auto digits = output.precision();
+    output << std::setw(4) << e.iteration << std::fixed << std::setprecision(12)
+           << std::setw(21) << e.energy << std::scientific << std::setprecision(6)
+           << std::setw(15) << e.energy_change << std::setw(15) << norm;
+    if (r2) output << std::setw(15) << *r2;
+    output << std::fixed << std::setprecision(5) << std::setw(11) << e.elapsed_seconds
+           << '\n' << std::flush;
+    output.flags(flags);
+    output.precision(digits);
+  }
+
+  // Show the uncorrected MP2 energy and update norm.
+  void operator()(const DlpnoIteration& e) const {
+    row(e, "E(PNO-MP2)", "Update norm", e.update_norm);
+  }
+
+  // Show the pair energy before the additive corrections.
+  void operator()(const DlpnoCcsdIteration& e) const {
+    row(e, "E(CCSD pairs)", "R1", e.r1_norm, e.r2_norm);
+  }
+
+  // The iteration-space energy is only one part of the final correction.
+  void operator()(const DlpnoTriplesIteration& e) const {
+    row(e, "E(T) iterative", "max RMS", e.residual);
+  }
+
+  // Identify disk-backed data without repeating cache and worker counters.
+  void scratch(const char* name, const DlpnoStorageStats& s) const {
+    if (s.disk) output << name << " = disk" << (s.automatic ? " (automatic)" : "") << '\n';
+  }
+
+  // The final summary already includes MP2 wall time.
+  void operator()(const DlpnoTiming& e) const { scratch("Packed AO through MP2", e.ao); }
+
+  // Identify any disk stores used during CC iterations.
+  void operator()(const DlpnoCcsdTiming& e) const {
+    scratch("Packed AO through CCSD", e.ao);
+    scratch("Local CC factors", e.factors);
+  }
+
+  // Report actual disk use and the screening decision once for all passes.
+  void operator()(const DlpnoTriplesTiming& e) const {
+    scratch("Packed AO through projection", e.ao);
+    scratch("Triples W/V", e.numerators);
+    scratch("Triples T3", e.amplitudes);
+    screening_summary(e);
+  }
+};
+
 }  // namespace
+
+ProgressCallback local_triples_progress(std::ostream& output) {
+  return [formatter = TriplesReport{{output, false}, {}}](const ProgressEvent& event) mutable {
+    std::visit(formatter, event);
+  };
+}
 
 ProgressCallback stream_progress(std::ostream* output, bool debug) {
   if (!output) return {};

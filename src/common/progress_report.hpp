@@ -16,6 +16,9 @@ inline constexpr double bytes_per_gb = 1024.0 * 1024 * 1024;
 // Stream API callers retain detailed output. The CLI passes its debug flag.
 ProgressCallback stream_progress(std::ostream* output, bool debug = true);
 
+// Binds the compact local triples CLI report to a stream that outlives it.
+ProgressCallback local_triples_progress(std::ostream& output);
+
 // Writes a timing in seconds and restores the stream's numeric formatting.
 void write_timing(std::ostream& output, std::string_view label, double seconds);
 

@@ -580,14 +580,22 @@ simultaneously live scratch data, including cached disk rows. Molden estimates
 cover the new output file during atomic replacement. Cumulative read and
 write counts describe traffic and may exceed the space used.
 
-Local jobs report each domain, batch and iteration before dispatch and print
-its elapsed time on completion. An initial estimate can use the full PAO
+For DLPNO-CCSD(T0), DLPNO-CCSD(T) and their RI variants, the default report
+groups local orbital preparation, PNO-MP2, CCSD and triples by stage.
+Convergence tables show the energies evaluated during iteration. Use the
+energy summary for the corrected correlation energy and final total.
+Add `debug` to the method line (for example, `! DLPNO-CCSD(T) cc-pVDZ debug`)
+for all effective thresholds, individual pair and triples energy terms,
+per-task memory and timing estimates, and detailed I/O and worker statistics.
+
+Detailed local reports show each domain, batch and iteration before dispatch
+and print its elapsed time on completion. An initial estimate can use the full PAO
 rank. Later plans use the retained ranks, selected tile widths and storage
 mode. Parallel domains share a batch footprint. Nested times include child
 tasks and can overlap. Use the final wall-time summary for disjoint totals.
 Initialization, input and remaining reporting costs appear under Other overhead.
 Local triples report the number of triples and fitting groups before each
-dispatch. TNO construction and metric times are wall seconds. Integral
+dispatch. In detailed reports, TNO construction and metric times are wall seconds. Integral
 transforms and contractions sum elapsed seconds across workers, including
 their block I/O. Do not add worker seconds to wall times. The initial
 LMO/PAO projection is shared across passes and timed separately. When

@@ -36,7 +36,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
     start = now;
   };
   report.resources(job.threads, job.memory_limit);
-  const auto format = report.progress_callback(job.debug);
+  const auto format = report.progress_callback(job);
   const tscf::ProgressCallback progress = [&](const tscf::ProgressEvent& event) {
     format(event);
     // Only close outer intervals here. Nested domain and worker times overlap.
@@ -97,7 +97,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
     report.mp2_result(hf, mp2, job.mp2.frozen_core);
   } else if (job.local.ccsd.mp2.prepare_cc) {
     job.local.ccsd.mp2.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
-    report.local_cc_started(job.local, job.local_triples);
+    report.local_cc_started(job);
     start = Clock::now();
     tscf::DlpnoCcsdTResult local_result;
     if (job.local_triples)
@@ -116,7 +116,7 @@ int run_job(tscf::cli::Job job, const tscf::cli::Report& report,
                    std::to_string(local_result.iterations) + " iterations");
       return 1;
     }
-    report.local_cc_result(hf, local_result, job.local_triples, job.local.mode);
+    report.local_cc_result(hf, local_result, job);
   } else if (job.method == tscf::cli::Method::ccsd) {
     job.ccsd.memory_bytes = tscf::cli::working_memory_budget(job.memory_limit);
     report.ccsd_started(job.ccsd, false);

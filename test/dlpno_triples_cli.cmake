@@ -5,6 +5,35 @@ read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd-t0.inp" t0)
 read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t0.inp" ri0)
 read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd-t.inp" t)
 read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd-t.inp" ri)
+# Default reports keep the solver tables and the final energy decomposition.
+job(summary "${t}" 0 "PNO base preset = NormalPNO" "=== Local orbitals and PNO-MP2 ==="
+    "Boys localization sweeps =" "Iter +E[(]PNO-MP2[)] +Delta E +Update norm"
+    "=== DLPNO-CCSD ===" "Iter +E[(]CCSD pairs[)] +Delta E +R1 +R2"
+    "=== Local triples correction ===" "Refined [(]T0[)] triples = 16"
+    "Iter +E[(]T[)] iterative +Delta E +max RMS" "=== Energy summary [(]hartree[)] ==="
+    "Hartree-Fock reference = -76[.]02680" "DLPNO-CCSD correlation energy = -0[.]21116"
+    "[(]T[)] correction = -0[.]0030322" "Total energy = -76[.]24100"
+    "=== Timing summary [(]wall time[)] ===")
+if(job_output MATCHES "Boys step|CC transform tile|TNO batch|iteration 1 ===|worker-s|workspace bytes|Iteration-space")
+    message(FATAL_ERROR "Task diagnostics leaked into the default triples report")
+endif()
+job(summary_t0 "${t0}" 0 "=== Local triples correction ===" "[(]T0[)] correction = -0[.]0029167")
+if(job_output MATCHES "Iterative TNO|E[(]T[)] iterative|TriplesEnergyTol")
+    message(FATAL_ERROR "T0 reported an iterative triples pass")
+endif()
+string(REPLACE "TightPNO" "TightPNO\n    Storage Disk" compact_disk "${ri}")
+job(summary_disk "${compact_disk}" 0 "peak disk = 0[.]0*[1-9]" "Triples W/V = disk"
+    "Triples T3 = disk" "[(]T[)] correction = -0[.]0030437")
+string(REPLACE "0 1" "%DLPNO\nTriplesMaxIter 1\n%end\n0 1" limited "${t}")
+job(summary_limit "${limited}" 1 "max RMS" "did not converge after 1")
+if(job_output MATCHES "Energy summary|Total energy =")
+    message(FATAL_ERROR "Unconverged triples reported a final energy")
+endif()
+
+# Detailed mode retains effective options, task progress and profiling counters.
+foreach(input IN ITEMS t0 ri0 t ri)
+    string(REPLACE "! " "! debug " ${input} "${${input}}")
+endforeach()
 job(t0 "${t0}" 0 "PNO base preset = NormalPNO" "AutoTriplesPre = 1" "TCutTNOPre = 1e-07" "TCutTNO = 1e-09" "MinTNOs = 9"
     "TriplesMaxWeakPairs = 1" "Preliminary TNO ranks" "Refined TNO ranks"
     "[(]T0[)] correction = -0[.]0029167" "Total energy = -76[.]24089")

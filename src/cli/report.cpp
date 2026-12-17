@@ -1,6 +1,7 @@
 // Writes terminal reports for single-point jobs.
 
 #include "report.hpp"
+#include "input.hpp"
 
 #include "common/progress_report.hpp"
 
@@ -47,14 +48,15 @@ void write_threshold(std::ostream& output, std::string_view label, double value,
 
 }  // namespace
 
-ProgressCallback Report::progress_callback(bool debug) const {
-  return detail::stream_progress(&output_, debug);
+ProgressCallback Report::progress_callback(const Job& job) const {
+  if (job.local_triples && !job.debug) return detail::local_triples_progress(output_);
+  return detail::stream_progress(&output_, job.debug);
 }
 
 void Report::usage(std::string_view program) const {
   output_ << "Usage: " << program << " job.inp\n\n"
           << "Start with ! METHOD BASIS (either order) or ! METHOD with a %basis block.\n"
-          << "Add debug anywhere on the ! line for detailed integral and grid diagnostics.\n"
+          << "Add debug anywhere on the ! line for detailed integral, grid and local task diagnostics.\n"
           << "Then give %np N, %mem NMB or NGB,\n"
           << "and two integers for charge and multiplicity. End with coordinates in\n"
           << "angstrom, enclosed by two standalone %xyz lines.\n\n"
@@ -137,7 +139,9 @@ void Report::ccsd_started(const CcsdOptions& options, bool with_triples) const {
   output_ << std::flush;
 }
 
-void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
+void Report::local_cc_started(const Job& job) const {
+  const auto& t = job.local;
+  const bool triples = job.local_triples;
   const auto& cc = t.ccsd;
   const bool iterative = t.mode == DlpnoTriplesMode::iterative;
   const auto& m = cc.mp2;
@@ -145,8 +149,24 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
   output_ << "=== " << (m.integrals.ri ? "RI-" : "") << "DLPNO-CCSD"
           << (triples ? (iterative ? "(T)" : "(T0)") : "") << " ===\n"
           << "Core mode = " << (m.orbitals.frozen_core ? "Frozen core" : "Full")
-          << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
-          << std::defaultfloat << "LocTol = " << m.orbitals.loc_tol
+          << std::defaultfloat;
+  if (triples && !job.debug) {
+    output_ << ", PNO base preset = " << pno_name(m.preset)
+            << "\nTCutPairs = " << m.t_cut_pairs << ", TCutPNO = " << m.t_cut_pno
+            << ", TCutTNO = " << t.t_cut_tno
+            << "\nCCEnergyTol = " << cc.energy_convergence << ", CCR1Tol = " << cc.r1_convergence
+            << ", CCR2Tol = " << cc.r2_convergence << '\n';
+    if (iterative)
+      output_ << "Iterative TNO cutoffs (strong / weak) = " << t.iterative_tno_cutoff(false)
+              << " / " << t.iterative_tno_cutoff(true)
+              << "\nTriplesEnergyTol = " << t.energy_convergence
+              << ", TriplesResidualTol = " << t.residual_convergence << '\n';
+    output_ << "\n=== Local orbitals and PNO-MP2 ===\n" << std::flush;
+    output_.flags(flags);
+    return;
+  }
+  output_ << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
+          << "LocTol = " << m.orbitals.loc_tol
           << ", LocTolRel = " << m.orbitals.loc_tol_rel << ", LocMaxIter = " << m.orbitals.loc_max_iter
           << "\nStorage = " << (cc.storage_mode() == DlpnoStorageMode::automatic ? "Auto" :
               cc.storage_mode() == DlpnoStorageMode::disk ? "Disk" : "Memory")
@@ -186,24 +206,33 @@ void Report::local_cc_started(const DlpnoCcsdTOptions& t, bool triples) const {
   output_.flags(flags);
 }
 
-void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& t, bool triples,
-                             DlpnoTriplesMode mode) const {
+void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& t, const Job& job) const {
+  const bool triples = job.local_triples;
+  const auto mode = job.local.mode;
   const auto& r = t.ccsd;
-  const auto& d = r.mp2.domains;
-  output_ << "** Frozen occupied orbitals = " << r.mp2.frozen << '\n'
-          << "** Strong pair energy = " << r.strong_energy << '\n'
-          << "** Weak pair energy = " << r.weak_energy << '\n'
-          << "** Eliminated pair energy = " << d.eliminated_energy << '\n'
-          << "** Dipole correction = " << d.dipole_energy << '\n'
-          << "** PNO correction = " << d.pno_correction << '\n'
-          << "** DLPNO-CCSD correlation energy = " << r.corrected_energy.value() << '\n';
+  const bool compact = triples && !job.debug;
+  if (compact) output_ << "\n=== Energy summary (hartree) ===\n";
+  output_ << "** Frozen occupied orbitals = " << r.mp2.frozen << '\n';
+  if (compact) {
+    output_ << "** Hartree-Fock reference = " << hf.energy << '\n';
+  } else {
+    const auto& d = r.mp2.domains;
+    output_ << "** Strong pair energy = " << r.strong_energy << '\n'
+            << "** Weak pair energy = " << r.weak_energy << '\n'
+            << "** Eliminated pair energy = " << d.eliminated_energy << '\n'
+            << "** Dipole correction = " << d.dipole_energy << '\n'
+            << "** PNO correction = " << d.pno_correction << '\n';
+  }
+  output_ << "** DLPNO-CCSD correlation energy = " << r.corrected_energy.value() << '\n';
   if (triples) {
-    output_ << "** Screened (T0) = " << t.screened_energy << '\n'
-            << "** Refined (T0) = " << t.refined_energy << '\n';
     const bool iterative = mode == DlpnoTriplesMode::iterative;
-    if (iterative)
-      output_ << "** Iteration-space (T0) = " << t.iteration_t0_energy << '\n'
-              << "** Iteration-space (T) = " << t.iteration_energy << '\n';
+    if (job.debug) {
+      output_ << "** Screened (T0) = " << t.screened_energy << '\n'
+              << "** Refined (T0) = " << t.refined_energy << '\n';
+      if (iterative)
+        output_ << "** Iteration-space (T0) = " << t.iteration_t0_energy << '\n'
+                << "** Iteration-space (T) = " << t.iteration_energy << '\n';
+    }
     const auto* suffix = iterative ? "(T)" : "(T0)";
     output_ << "** " << suffix << " correction = " << t.triples_energy.value() << '\n'
             << "** DLPNO-CCSD" << suffix << " correlation energy = "
@@ -211,6 +240,7 @@ void Report::local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& t, boo
   }
   output_ << "** Total energy = " << hf.energy +
       (triples ? t.corrected_energy.value() : r.corrected_energy.value()) << '\n';
+  if (compact) output_ << '\n';
 }
 
 void Report::rhf_result(const RhfResult& result) const {

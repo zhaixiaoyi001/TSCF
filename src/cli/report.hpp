@@ -12,6 +12,8 @@
 
 namespace tscf::cli {
 
+struct Job;
+
 // Disjoint wall intervals, in chronological order, for the final summary.
 using JobTimes = std::vector<std::pair<std::string_view, double>>;
 
@@ -21,8 +23,8 @@ class Report {
   // Borrows `output` for the lifetime of this report.
   explicit Report(std::ostream& output) : output_(output) {}
 
-  // Borrows the output stream. Enable debug for per-domain diagnostics.
-  ProgressCallback progress_callback(bool debug) const;
+  // Borrows the stream and selects the job’s progress detail level.
+  ProgressCallback progress_callback(const Job& job) const;
 
   // Writes the command syntax and supported input directives.
   void usage(std::string_view program) const;
@@ -41,10 +43,9 @@ class Report {
   // Writes the requested coupled cluster heading and convergence thresholds.
   void ccsd_started(const CcsdOptions& options, bool with_triples) const;
   // Reports effective pair selection and convergence controls.
-  void local_cc_started(const DlpnoCcsdTOptions& options, bool triples) const;
+  void local_cc_started(const Job& job) const;
   // Prints CC and optional triples contributions and a single final total.
-  void local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& result, bool triples,
-                       DlpnoTriplesMode mode) const;
+  void local_cc_result(const RhfResult& hf, const DlpnoCcsdTResult& result, const Job& job) const;
   // Reports the RHF total energy in hartree.
   void rhf_result(const RhfResult& result) const;
   // Reports the MP2 correlation and total energies and any skip reason.
