@@ -50,6 +50,7 @@ struct TriplesWorkspace {
       : ovvv(o, v), ovoo(o * o, o), connected(o, o * o),
         numerator(o, o * o), contraction(o, o * o) {}
 
+  Index ovoo_virtual = -1;
   Matrix ovvv;
   Matrix ovoo;
   Matrix connected;
@@ -67,10 +68,15 @@ void add_permutation(const Matrix& fock, const Matrix& t1, const Matrix& doubles
   for (Index i = 0; i < o; ++i) {
     for (Index d = 0; d < v; ++d)
       work.ovvv(i, d) = g.mixed(i, o + a, o + b, o + d);
-    for (Index j = 0; j < o; ++j)
-      for (Index m = 0; m < o; ++m)
-        work.ovoo(i * o + j, m) = g.mixed(i, o + a, j, m);
+    // Consecutive permutations share a. The OVVV slice depends on the
+    // ordered pair (a,b), since a and b belong to different electron pairs.
+    if (work.ovoo_virtual != a)
+      for (Index j = 0; j < o; ++j)
+        for (Index m = 0; m < o; ++m)
+          work.ovoo(i * o + j, m) = g.mixed(i, o + a, j, m);
   }
+
+  work.ovoo_virtual = a;
 
   // W(ijk) = sum_d (ia|bd)t(jd,kc) - sum_m (ia|jm)t(mb,kc).
   work.contraction.setZero();

@@ -65,10 +65,12 @@ class CorrelationIntegrals {
   // Pairs index occupied columns and use zero-based indices. An RI domain
   // must already be factored. Workers share one ket transform per distinct j.
   // A positive tile width bounds temporary storage along the virtual axis.
+  // cache_bytes permits extra storage for four-center integrals or RI factor tiles.
   using Pair = std::pair<Eigen::Index, Eigen::Index>;
   std::vector<Matrix> pair_blocks(const Matrix& occupied, const Matrix& virtuals,
                                   const std::vector<Pair>& pairs, int workers,
-                                  Eigen::Index tile_width = 0) const;
+                                  Eigen::Index tile_width = 0,
+                                  std::size_t cache_bytes = 0) const;
   // Estimates metric and per-worker transformation payload, excluding MO factors.
   std::size_t fit_bytes(int workers) const;
 

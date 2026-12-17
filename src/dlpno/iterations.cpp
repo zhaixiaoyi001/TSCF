@@ -1,6 +1,7 @@
 // Coupled local MP2 Jacobi iterations with optional packed-vector DIIS.
 #include "common/step.hpp"
 #include "pairs.hpp"
+#include "overlaps.hpp"
 #include "runtime/execution.hpp"
 
 #include <cassert>
@@ -25,16 +26,14 @@ Eigen::Map<const Matrix> block(const PnoPair& p, const Eigen::VectorXd& x) {
   return {x.data() + p.offset, p.integrals.rows(), p.integrals.cols()};
 }
 
-// Subtracts off-diagonal occupied Fock terms from the target residual.
-// Reversing the occupied orientation commutes with projection.
-void couple(Matrix& residual, const PnoPair& p, const std::vector<PnoPair>& pairs,
-            const Eigen::VectorXd& x, const Matrix& fock, const std::vector<size_t>& slots) {
+// Visits exactly the occupied Fock couplings used by every Jacobi sweep.
+template<class Visit>
+void couplings(const PnoPair& p, size_t count, const Matrix& fock,
+               const std::vector<size_t>& slots, Visit visit) {
   const auto subtract = [&](Eigen::Index i, Eigen::Index j, double weight) {
     if (weight == 0) return;
     const auto slot = slots[pair_slot(i, j)];
-    if (slot == pairs.size()) return;
-    const auto& q = pairs[slot];
-    residual -= weight * project_pair(p.coefficients, q.coefficients, block(q, x), i > j);
+    if (slot != count) visit(slot, i > j, weight);
   };
   for (Eigen::Index k = 0; k < fock.rows(); ++k) {
     if (k != p.i) subtract(k, p.j, fock(p.i, k));
@@ -44,10 +43,23 @@ void couple(Matrix& residual, const PnoPair& p, const std::vector<PnoPair>& pair
 
 }  // namespace
 
+void cache_pair_overlaps(LocalOverlaps& overlaps, const std::vector<PnoPair>& pairs,
+                         const Matrix& fock) {
+  std::vector<size_t> slots(triangular_size(fock.rows()), pairs.size());
+  for (size_t k = 0; k < pairs.size(); ++k) slots[pair_slot(pairs[k].i, pairs[k].j)] = k;
+  for (size_t k = 0; k < pairs.size(); ++k) {
+    const auto& p = pairs[k];
+    if (p.fixed) continue;
+    couplings(p, pairs.size(), fock, slots, [&](size_t slot, bool, double) {
+      overlaps.add(k, slot, p.coefficients, pairs[slot].coefficients);
+    });
+  }
+}
+
 void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
                    const DlpnoMp2Options& options, const ProgressCallback& progress,
                    DlpnoMp2Result& result, DlpnoTiming& timing,
-                   size_t memory, size_t disk) {
+                   size_t memory, size_t disk, const LocalOverlaps& overlaps) {
   std::vector<size_t> slots(triangular_size(fock.rows()), pairs.size());
   for (size_t k = 0; k < pairs.size(); ++k) slots[pair_slot(pairs[k].i, pairs[k].j)] = k;
   Eigen::Index size = 0;
@@ -86,7 +98,14 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
         // The diagonal virtual and occupied contributions combine to -D*T.
         Matrix residual = p.integrals - p.denominators.cwiseProduct(t);
         const double begin = progress ? omp_get_wtime() : 0;
-        couple(residual, p, pairs, x, fock, slots);
+        couplings(p, pairs.size(), fock, slots, [&](size_t slot, bool reverse, double weight) {
+          const auto& q = pairs[slot];
+          Matrix tmp;
+          const auto& overlap = overlaps.get(n, slot, p.coefficients, q.coefficients, tmp);
+          Matrix projected = overlap * block(q, x) * overlap.transpose();
+          if (reverse) projected.transposeInPlace();
+          residual -= weight * projected;
+        });
         if (progress) elapsed += omp_get_wtime() - begin;
         Eigen::Map<Matrix> update(step.data() + p.offset, t.rows(), t.cols());
         update = residual.cwiseQuotient(p.denominators);

@@ -12,6 +12,7 @@
 #include "common/progress_report.hpp"
 #include "correlation/correlation_space.hpp"
 #include "integrals/ao2mo.hpp"
+#include "integrals/ri_tiles.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "runtime/execution.hpp"
 
@@ -67,6 +68,8 @@ struct Mp2Batch {
   std::size_t width;
   std::size_t workspace_bytes;
   bool cache;
+  size_t eri_bytes;
+  bool fused;
 };
 
 // Returns the largest affordable last-virtual batch and its storage sizes.
@@ -94,31 +97,60 @@ Mp2Batch plan_mp2_batch(const AoIntegrals& ao, size_t n_occ, size_t n_virt, int 
   if (energy_workers > 1)
     fixed = checked_sum(fixed, detail::array_bytes<double>(energy_workers));
   bool cache = false;
+  size_t setup = 0;
   if (auxiliary) {
     const auto factor_column = detail::matrix_bytes(auxiliary, n_occ);
-    const auto full = checked_product(2, checked_product(n_virt, factor_column));
-    fixed = checked_sum(fixed, provider.fit_bytes(threads));
-    cache = checked_sum(checked_sum(fixed, full), per_virtual) <= options.memory_bytes;
-    if (cache) fixed = checked_sum(fixed, full);
-    else per_virtual = checked_sum(per_virtual, checked_product(3, factor_column));
+    const auto full = checked_product(n_virt, factor_column);
+    setup = checked_sum(fixed, provider.fit_bytes(threads));
+    // fit_bytes includes five square metric arrays. Only the whitening
+    // matrix survives factorization. Keep the worker allowance throughout.
+    fixed = setup - detail::metric_scratch_bytes(auxiliary);
+    const auto construction = checked_sum(fixed, checked_product(2, full));
+    cache = std::max(construction, checked_sum(checked_sum(fixed, full), per_virtual))
+            <= options.memory_bytes;
+    if (cache) {
+      setup = std::max(setup, construction);
+      fixed = checked_sum(fixed, full);
+    } else {
+      // Both whitened tiles, one raw tile and a virtual coefficient slice.
+      per_virtual = checked_sum(per_virtual, checked_sum(checked_product(3, factor_column),
+                                                       detail::matrix_bytes(n_ao, 1)));
+    }
   }
-  // Four-center worker scratch depends on the batch width. Use the same
-  // monotone bound for preflight, batch selection and progress reporting.
-  const auto required = [&](size_t width) {
-    return checked_sum(fixed, auxiliary ? checked_product(width, per_virtual)
+  // Fusing the first bra contraction trades the packed half transform for
+  // one smaller accumulator per worker. Choose it only if it saves ERI passes.
+  const auto required = [&](size_t width, bool fused) {
+    if (auxiliary) return std::max(setup, checked_sum(fixed, checked_product(width, per_virtual)));
+    return checked_sum(fixed, fused
+        ? detail::fused_workspace_bytes(ao, n_occ, n_virt, width)
         : detail::ovov_workspace_bytes(ao, n_occ, n_virt, width, threads));
   };
-  if (required(1) > options.memory_bytes)
-    detail::insufficient_memory(auxiliary ? "RI-MP2" : "MP2", threads, options.memory_bytes,
-                                required(1), "memory", "one virtual orbital batch and worker buffers");
-  size_t width = 1;
-  size_t high = auxiliary ? std::min<size_t>(32, (n_virt + 1) / 2) : n_virt;
-  while (width < high) {
-    const auto mid = width + (high - width + 1) / 2;
-    if (required(mid) <= options.memory_bytes) width = mid;
-    else high = mid - 1;
+  const auto affordable = [&](bool fused) {
+    size_t low = 0;
+    size_t high = auxiliary ? std::min<size_t>(32, (n_virt + 1) / 2) : n_virt;
+    while (low < high) {
+      const auto mid = low + (high - low + 1) / 2;
+      if (required(mid, fused) <= options.memory_bytes) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  };
+  size_t width = affordable(false);
+  bool fused = false;
+  if (!auxiliary && width < n_virt) {
+    const auto candidate = affordable(true);
+    if (candidate && (!width || (n_virt - 1) / candidate < (n_virt - 1) / width)) {
+      width = candidate;
+      fused = true;
+    }
   }
-  return {width, required(width), cache};
+  if (!width)
+    detail::insufficient_memory(auxiliary ? "RI-MP2" : "MP2", threads, options.memory_bytes,
+        auxiliary ? required(1, false) : std::min(required(1, false), required(1, true)),
+        "memory", "one virtual orbital batch and worker buffers");
+  const auto bytes = required(width, fused);
+  const auto eri = auxiliary || fused ? 0 : detail::eri_cache_bytes(n_ao, options.memory_bytes - bytes);
+  return {width, bytes + eri, cache, eri, fused};
 }
 
 // Validates the reference, selects active orbitals, and computes batch sums.
@@ -194,12 +226,24 @@ Mp2Result compute_mp2(const AoIntegrals& integrals, const RhfResult& reference,
     factors = provider.factors(C_occ, C_virt, threads);
     timing.ao_to_mo_seconds += Seconds(now() - start).count();
   }
+  std::optional<detail::RiTiles> tiles;
+  if (options.integrals.ri && !batch.cache)
+    tiles.emplace(provider, C_occ, C_virt, threads, batch_width);
+  std::optional<detail::AoPairSource> source;
+  if (batch.fused) source.emplace(integrals);
   for (size_t first_b = 0; first_b < n_virt; first_b += batch_width) {
     const size_t width = std::min(batch_width, n_virt - first_b);
     const size_t o_batch = n_occ * width;
     const auto transform_start = now();
-    const auto mo_ints = provider.ovov(C_occ, C_virt, first_b, width, threads,
-                                       batch.cache ? &factors : nullptr);
+    std::vector<double> mo_ints;
+    if (source)
+      mo_ints = detail::fused_ovov(*source, C_occ, C_virt, first_b, width, threads);
+    else if (tiles)
+      mo_ints = tiles->ovov(first_b);
+    else if (batch.cache)
+      mo_ints = provider.ovov(C_occ, C_virt, first_b, width, threads, &factors);
+    else
+      mo_ints = detail::ovov_batch(integrals, C_occ, C_virt, first_b, width, batch.eri_bytes);
     const auto energy_start = now();
     timing.ao_to_mo_seconds += Seconds(energy_start - transform_start).count();
     std::fill_n(partial_energy, energy_workers, 0.0);

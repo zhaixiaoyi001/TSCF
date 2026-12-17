@@ -102,12 +102,23 @@ struct Sweep {
     // Shapes are fixed for this pair. Keep the dressing scratch across
     // rows and borrow both RI legs directly from the same whitened row.
     Matrix bra, sx(r, r), xs(n, n), correction(r, r), lvv, rvv;
-    if (!store.ri()) bra.resize(m, m);
+    Matrix expanded;
+    if (!store.ri()) {
+      bra.resize(m, m);
+      expanded.resize(m, m);
+    }
     Vector li, rj, ai, bj;
     store.rows(p, buffer, [&](Index first, Index count, const double* data) {
       for (Index q = 0; q < count; ++q) {
-        const Eigen::Map<const Matrix> right(data + q * m * m, m, m);
-        if (!store.ri()) store.bra(p, first + q, bra);
+        if (!store.ri()) {
+          store.bra(p, first + q, bra);
+          const auto* packed = data + q * upper_start(m, m);
+          for (Index i = 0; i < m; ++i) {
+            std::copy_n(packed + upper_start(i, m), m - i, &expanded(i, i));
+            for (Index j = 0; j < i; ++j) expanded(i, j) = expanded(j, i);
+          }
+        }
+        const Eigen::Map<const Matrix> right(store.ri() ? data + q * m * m : expanded.data(), m, m);
         const Eigen::Map<const Matrix> left(store.ri() ? right.data() : bra.data(), m, m);
         const auto lo = left.topLeftCorner(n, n);
         const auto ro = right.topLeftCorner(n, n);

@@ -22,6 +22,8 @@ class RiIntegrals {
   std::size_t shell_count() const { return shells.size(); }
   // Returns the selected (untruncated) metric dimension.
   std::size_t dimension() const { return offsets.back(); }
+  // Returns cumulative row boundaries in the currently selected domain.
+  const auto& shell_offsets() const { return offsets; }
   // Estimates auxiliary shell and index payload.
   std::size_t shell_bytes() const { return basis_bytes; }
   // Estimates peak correlation metric and transformation workspace.

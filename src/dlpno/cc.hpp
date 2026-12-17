@@ -33,7 +33,12 @@ struct PairGraph {
   }
 };
 
-// Each factor row is a flattened square of local occupied and PNO indices.
+// Returns the offset of (i,i) for a packed m-by-m upper triangle.
+inline Eigen::Index upper_start(Eigen::Index i, Eigen::Index m) {
+  return i * m - i * (i - 1) / 2;
+}
+
+// Four-center rows pack the upper triangle in row order. RI rows are dense.
 // Cross contains adjacent J,K column blocks for both occupied orientations.
 struct LocalBlock {
   Matrix factors, cross;

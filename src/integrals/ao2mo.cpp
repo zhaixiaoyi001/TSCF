@@ -23,6 +23,13 @@ namespace {
 
 constexpr double schwarz_threshold = 1e-12;
 
+// Counts both sorted shell lists and the packed AO-pair index for either transform.
+std::size_t pair_index_bytes(const libint2::BasisSet& basis, const AoPairCounts& pairs) {
+  return checked_sum(array_bytes<AoPair>(pairs.ao_pairs), checked_sum(
+      array_bytes<AoShellPair>(checked_product(2, pairs.shell_pairs)),
+      array_bytes<std::size_t>(basis.size())));
+}
+
 }  // namespace
 
 AoPairCounts ao_pair_counts(const libint2::BasisSet& basis) {
@@ -69,6 +76,57 @@ libint2::Engine AoPairSource::make_engine() const {
   return libint2::Engine(libint2::Operator::coulomb, basis_.max_nprim(), basis_.max_l(), 0);
 }
 
+std::size_t eri_cache_bytes(std::size_t ao, std::size_t spare) {
+  // Keep large systems on the streaming path even with unlimited %mem.
+  constexpr std::size_t limit = 64 * 1024 * 1024;
+  // Reject oversized dimensions before forming the quartic element count.
+  if (ao > limit / sizeof(double) || triangular_size(ao) > limit / sizeof(double)) return 0;
+  const auto bytes = array_bytes<double>(triangular_size(triangular_size(ao)));
+  return bytes <= std::min(spare, limit) ? bytes : 0;
+}
+
+std::size_t AoPairSource::cache_quartets(std::size_t budget, int workers) {
+  const auto bytes = eri_cache_bytes(basis_.nbf(), budget);
+  if (!bytes || !cache_.empty()) return 0;
+  // Screened blocks stay zero. Publish only after all workers succeed.
+  std::vector<double> packed(bytes / sizeof(double));
+  std::size_t calls = 0;
+  // Each worker owns complete packed bra rows. The diagonal shell
+  // quartet also contains both AO-pair orientations, so truncate it.
+  parallel_do(workers, [&](int id, int team) {
+    auto engine = make_engine();
+    std::size_t count = 0;
+    for (std::size_t s = id; s < shell_pairs_.size(); s += team) {
+      const auto& bra = shell_pairs_[s];
+      const auto n2 = basis_[bra.second].size();
+      for (const auto& ket : ket_pairs_) {
+        if (bra.bound * ket.bound < schwarz_threshold) break;
+        if (ket.begin > bra.begin) continue;
+        ++count;
+        engine.compute2<libint2::Operator::coulomb, libint2::BraKet::xx_xx, 0>(
+            basis_[bra.first], basis_[bra.second], basis_[ket.first], basis_[ket.second]);
+        const auto* values = engine.results()[0];
+        if (!values) continue;
+        const auto n3 = basis_[ket.first].size(), n4 = basis_[ket.second].size();
+        for (auto i = bra.begin; i < bra.begin + bra.count; ++i) {
+          const auto [mu, nu] = ao_pairs_[i];
+          const auto offset = (mu - shell2bf_[bra.first]) * n2 + nu - shell2bf_[bra.second];
+          const auto* block = values + offset * n3 * n4;
+          auto* row = packed.data() + triangular_size(i);
+          for (auto j = ket.begin; j < ket.begin + ket.count && j <= i; ++j) {
+            const auto [rho, sigma] = ao_pairs_[j];
+            row[j] = block[(rho - shell2bf_[ket.first]) * n4 + sigma - shell2bf_[ket.second]];
+          }
+        }
+      }
+    }
+#pragma omp atomic update
+    calls += count;
+  });
+  cache_.swap(packed);
+  return calls;
+}
+
 std::vector<Matrix> AoPairSource::ket_matrices(const AoShellPair& bra,
                                               libint2::Engine& engine) const {
   const auto ket_end = std::partition_point(
@@ -77,13 +135,28 @@ std::vector<Matrix> AoPairSource::ket_matrices(const AoShellPair& bra,
       });
   if (ket_end == ket_pairs_.cbegin()) return {};
 
+  if (!cache_.empty()) {
+    std::vector<Matrix> matrices;
+    matrices.reserve(bra.count);
+    for (auto i = bra.begin; i < bra.begin + bra.count; ++i) {
+      auto& matrix = matrices.emplace_back(basis_.nbf(), basis_.nbf());
+      const auto* row = cache_.data() + triangular_size(i);
+      for (std::size_t j = 0; j < ao_pairs_.size(); ++j) {
+        const auto [mu, nu] = ao_pairs_[j];
+        matrix(mu, nu) = j <= i ? row[j] : cache_[j * (j + 1) / 2 + i];
+      }
+    }
+    return matrices;
+  }
+
   const auto n_ao = basis_.nbf();
   const auto n1 = basis_[bra.first].size();
   const auto n2 = basis_[bra.second].size();
   std::vector<Matrix> matrices;
   matrices.reserve(bra.count);
+  // Schwarz and engine screening can both leave holes in the lower triangle.
   for (std::size_t pair = 0; pair < bra.count; ++pair)
-    matrices.emplace_back(Matrix::Zero(n_ao, n_ao));
+    matrices.emplace_back(n_ao, n_ao).triangularView<Eigen::Lower>().setZero();
 
   const auto& buffers = engine.results();
   for (auto ket = ket_pairs_.cbegin(); ket != ket_end; ++ket) {
@@ -120,9 +193,7 @@ std::size_t ovov_workspace_bytes(const AoIntegrals& integrals, std::size_t occup
   const std::size_t threads = workers ? workers : integrals.threads();
   const auto ao_square = matrix_bytes(ao, ao);
   const auto batch_pairs = checked_product(occupied, width);
-  const auto metadata = checked_sum(array_bytes<AoPair>(pairs.ao_pairs), checked_sum(
-      array_bytes<AoShellPair>(checked_product(2, pairs.shell_pairs)),
-      array_bytes<std::size_t>(basis.size())));
+  const auto metadata = pair_index_bytes(basis, pairs);
   const auto half = matrix_bytes(pairs.ao_pairs, batch_pairs);
   const auto ket_worker = checked_sum(checked_product(pairs.max_shell_pairs, ao_square),
       checked_sum(matrix_bytes(ao, std::min(occupied, width)),
@@ -135,6 +206,62 @@ std::size_t ovov_workspace_bytes(const AoIntegrals& integrals, std::size_t occup
   const auto bra = checked_sum(checked_sum(half, output),
       checked_product(std::min(threads, batch_pairs), bra_worker));
   return checked_sum(metadata, std::max(ket, bra));
+}
+
+std::size_t fused_workspace_bytes(const AoIntegrals& integrals, std::size_t occupied,
+                                  std::size_t virtuals, std::size_t width) {
+  const auto& basis = integrals.basis();
+  const auto pairs = ao_pair_counts(basis);
+  const std::size_t ao = basis.nbf();
+  const auto workers = std::min<std::size_t>(integrals.threads(), pairs.shell_pairs);
+  const auto metadata = pair_index_bytes(basis, pairs);
+  const auto batch = checked_product(occupied, width);
+  const auto partial = matrix_bytes(checked_product(ao, occupied), batch);
+  const auto scratch = checked_sum(checked_product(pairs.max_shell_pairs, matrix_bytes(ao, ao)),
+      checked_sum(matrix_bytes(ao, std::min(occupied, width)), array_bytes<double>(batch)));
+  const auto ket = checked_product(workers, checked_sum(partial, scratch));
+  const auto bra = checked_sum(partial, matrix_bytes(checked_product(occupied, virtuals), batch));
+  return checked_sum(metadata, std::max(ket, bra));
+}
+
+std::vector<double> fused_ovov(const AoPairSource& source, const Matrix& occ,
+                               const Matrix& virt, Eigen::Index first,
+                               Eigen::Index width, int workers) {
+  const auto ao = occ.rows(), n = occ.cols(), v = virt.cols(), batch = n * width;
+  const auto& shells = source.shell_pairs();
+  workers = std::min<std::size_t>(workers, shells.size());
+  std::vector<Matrix> partial(workers);
+  parallel_do(workers, [&](int id, int team) {
+    auto engine = source.make_engine();
+    auto& sum = partial[id];
+    sum.setZero(n * ao, batch);
+    for (std::size_t s = id; s < shells.size(); s += team) {
+      const auto& bra = shells[s];
+      const auto blocks = source.ket_matrices(bra, engine);
+      for (std::size_t k = 0; k < blocks.size(); ++k) {
+        const auto [mu, nu] = source.ao_pairs()[bra.begin + k];
+        const Matrix ket = transform_ao_pair(blocks[k], occ, virt.middleCols(first, width));
+        const Eigen::Map<const Eigen::RowVectorXd> row(ket.data(), batch);
+        // Each unique AO pair supplies both orientations except on the diagonal.
+        for (Eigen::Index i = 0; i < n; ++i) {
+          sum.row(i * ao + mu) += occ(nu, i) * row;
+          if (mu != nu) sum.row(i * ao + nu) += occ(mu, i) * row;
+        }
+      }
+    }
+  });
+  // Reduce in worker order and release private copies before allocating OVOV.
+  Matrix sum = std::move(partial.front());
+  for (std::size_t i = 1; i < partial.size(); ++i)
+    if (partial[i].size()) sum += partial[i];
+  partial.clear();
+  std::vector<double> out(checked_product(n * v, batch));
+  Eigen::Map<Matrix> result(out.data(), n * v, batch);
+  parallel_ranges(n, workers, [&](auto begin, auto end, int) {
+    for (auto i = begin; i < end; ++i)
+      result.middleRows(i * v, v).noalias() = virt.transpose() * sum.middleRows(i * ao, ao);
+  });
+  return out;
 }
 
 Matrix AoPairSource::half_transform(const Matrix& occupied,
@@ -178,6 +305,12 @@ std::vector<double> transform_ovov(const AoIntegrals& integrals, const Matrix& C
 std::vector<double> transform_ovov(const AoIntegrals& integrals, const Matrix& C_occ,
                                    const Matrix& C_virt, Eigen::Index first_virtual,
                                    Eigen::Index width) {
+  return detail::ovov_batch(integrals, C_occ, C_virt, first_virtual, width, SIZE_MAX);
+}
+
+std::vector<double> detail::ovov_batch(const AoIntegrals& integrals, const Matrix& C_occ,
+                                       const Matrix& C_virt, Eigen::Index first_virtual,
+                                       Eigen::Index width, std::size_t cache_bytes) {
   const auto n_ao = integrals.overlap().rows();
   if (C_occ.rows() != n_ao || C_virt.rows() != n_ao ||
       !C_occ.allFinite() || !C_virt.allFinite())
@@ -191,9 +324,12 @@ std::vector<double> transform_ovov(const AoIntegrals& integrals, const Matrix& C
   if (ov == 0 || o_batch == 0) return {};
   const auto threads = integrals.threads();
   const detail::ScopedThreads scope(threads);
-  const detail::AoPairSource source(integrals);
+  detail::AoPairSource source(integrals);
+  source.cache_quartets(cache_bytes, threads);
   const auto& pairs = source.ao_pairs();
   const auto half_mo = source.half_transform(C_occ, C_virt.middleCols(first_virtual, width), threads);
+
+  source.release_cache();
 
   // Reassemble the AO bra triangle for each (jb) and transform it to all (ia).
   std::vector<double> mo_ints(detail::checked_product(ov, o_batch));

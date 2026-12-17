@@ -54,10 +54,12 @@ struct Candidate {
 };
 
 // Evaluates DOI blocks only for active screens. Computes modified atomic
-// populations only for RI. Adjusts grid caching and tile size to the budget.
+// populations only for RI. Drops optional position matrices if the grid
+// needs their workspace.
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
                           const DlpnoMp2Options& options, DlpnoTiming& timing,
-                          bool triples_doi = false, const ProgressCallback& progress = {});
+                          bool triples_doi = false, const ProgressCallback& progress = {},
+                          std::array<Matrix, 3>* position = nullptr);
 
 // Expands selected PAOs to whole atoms and selects independent fitting atoms.
 // Uses the highest-scoring atom when a cutoff would remove every function.
@@ -70,6 +72,6 @@ Indices domain_union(const Indices& a, const Indices& b);
 // once, with both occupied orientations included in the dipole estimate.
 std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoOrbitals& o, const Locality& data, const DlpnoMp2Options& options,
-    LocalDomains& stats);
+    LocalDomains& stats, const std::array<Matrix, 3>* position = nullptr);
 
 }  // namespace tscf::detail

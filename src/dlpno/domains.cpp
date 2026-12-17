@@ -84,9 +84,10 @@ size_t TriplesPreparation::bytes() const {
 
 Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const DlpnoOrbitals& o,
                           const DlpnoMp2Options& opts, DlpnoTiming& timing, bool triples_doi,
-                          const ProgressCallback& progress) {
+                          const ProgressCallback& progress, std::array<Matrix, 3>* position) {
   const auto retained = rhf_reference_bytes(ao, ref);
-  Step setup(progress, "Orbital domain populations", checked_sum(retained,
+  const auto saved = position ? checked_product(3, array_bytes<double>((*position)[0].size())) : 0;
+  Step setup(progress, "Orbital domain populations", checked_sum(checked_sum(retained, saved),
       checked_product(10, matrix_bytes(o.occupied.rows(), o.occupied.rows()))));
   Locality data;
   const auto& basis = ao.basis();
@@ -115,7 +116,9 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
                               fixed, local, matrix_bytes(1, 64 + 3 * a + 2 * n + p));
   const int workers = plan.workers;
   timing.grid_bytes = plan.bytes;
-  Step grid(progress, "Grid and DOI", checked_sum(retained, plan.bytes));
+  if (saved <= opts.memory_bytes - plan.bytes) timing.grid_bytes += saved;
+  else *position = {};
+  Step grid(progress, "Grid and DOI", checked_sum(retained, timing.grid_bytes));
   const GridEvaluator evaluator(ao, options);
   std::vector<double> contraction(workers), active_values(workers);
   Matrix coefficients(a, n + p);
@@ -192,14 +195,19 @@ Indices domain_union(const Indices& a, const Indices& b) {
 
 std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoOrbitals& o, const Locality& data, const DlpnoMp2Options& opts,
-    LocalDomains& stats) {
+    LocalDomains& stats, const std::array<Matrix, 3>* cached) {
   const Index n = o.occupied.cols();
   std::vector<Candidate> pairs;
   std::vector<Transition> transitions;
   const bool screen = opts.t_cut_do_ij && opts.t_cut_pre;
   if (screen) {
     const auto pre = select_domains(data, opts.t_cut_do_pre, 0);
-    const auto position = ao.position();
+    std::array<Matrix, 3> generated;
+    if (!cached || !(*cached)[0].size()) {
+      generated = ao.position();
+      cached = &generated;
+    }
+    const auto& position = *cached;
     transitions.resize(n);
     for (Index i = 0; i < n; ++i) {
       // A fallback atom keeps the physical PAO space usable, but it is not

@@ -4,9 +4,11 @@
 #include "common/workspace.hpp"
 #include "pass_progress.hpp"
 #include "pairs.hpp"
+#include "overlaps.hpp"
 #include "domains.hpp"
 #include "orbitals.hpp"
 #include "integrals/ao2mo.hpp"
+#include "integrals/ri_tiles.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "runtime/execution.hpp"
 #include "tscf/correlation_integrals.hpp"
@@ -74,7 +76,7 @@ struct Preparation {
   // batches. Shrinks batches and tiles before rejecting the budget.
   void group(const std::string& name, const Indices& fit, const Indices& paos, const std::vector<size_t>& slots,
              const std::vector<Candidate>& candidates, const DlpnoMp2Options& controls,
-             std::vector<PnoPair>& pairs, bool coarse, size_t& retained) {
+             std::vector<PnoPair>& pairs, bool coarse, size_t& retained, PaoDomain& d) {
     const auto reference = rhf_reference_bytes(ao, ref);
     const size_t aux = provider.select(fit);
     const size_t v = orbitals.paos.rows(), n = orbitals.occupied.cols();
@@ -99,11 +101,12 @@ struct Preparation {
     const auto [transform_bound, build_bound] = footprint(rank, slots.size(), rank);
     const auto bound = std::min(options.memory_bytes, std::max(transform_bound, build_bound));
     Step domain(progress, name, checked_sum(reference, bound), disk_bytes(provider.ao_stats()));
-    Step span(progress, "PAO semicanonicalization", checked_sum(reference, retained),
-              disk_bytes(provider.ao_stats()));
-    const auto domains = semicanonicalize_domains(ao, ref, orbitals, {paos});
-    span.finish();
-    const auto& d = domains.front();
+    if (!d.energies.size()) {
+      Step span(progress, "PAO semicanonicalization", checked_sum(reference, retained),
+                disk_bytes(provider.ao_stats()));
+      d = solve_domain(ref, orbitals, paos, true);
+      span.finish();
+    }
     const size_t r = d.energies.size();
     if (!r || (!options.t_cut_do && r != v))
       throw std::runtime_error("Empty or incomplete PAO domain");
@@ -111,7 +114,7 @@ struct Preparation {
     size_t batch_id = 0;
     for (size_t first = 0; first < slots.size(); first += batch) {
       batch = std::min(batch, slots.size() - first);
-      size_t transform_peak = 0, build_peak = 0;
+      size_t transform_peak = 0, build_peak = 0, eri = 0;
       for (;;) {
         const auto [transform, build] = footprint(r, batch, width);
         if (std::max(transform, build) <= options.memory_bytes) {
@@ -121,9 +124,10 @@ struct Preparation {
           timing.workers = workers;
           timing.batch = batch;
           timing.tile = width;
-          transform_peak = checked_sum(reference, transform + extra);
+          if (!aux) eri = eri_cache_bytes(ao.overlap().rows(), options.memory_bytes - transform - extra);
+          transform_peak = checked_sum(reference, transform + extra + eri);
           build_peak = checked_sum(reference, build + extra);
-          timing.transform_bytes = std::max(timing.transform_bytes, transform + extra);
+          timing.transform_bytes = std::max(timing.transform_bytes, transform + extra + eri);
           timing.pno_bytes = std::max(timing.pno_bytes, build + extra);
           break;
         }
@@ -149,8 +153,11 @@ struct Preparation {
         timing.fitting_seconds += metric.finish();
       }
       Step transform_step(progress, "Pair integral transformation", transform_peak, disk);
+      // During contraction, reuse the eigensolver allowance in fit_bytes
+      // for distant RI tiles. The fixed budget still covers whitening.
+      const auto cache = aux ? metric_scratch_bytes(aux) : eri;
       const auto blocks = provider.pair_blocks(orbitals.occupied, d.coefficients, requests,
-                                               workers, width);
+                                               workers, width, cache);
       timing.transform_seconds += transform_step.finish();
       Step build_step(progress, coarse ? "Pair screening energy" : "PNO construction",
                       build_peak, disk);
@@ -225,6 +232,10 @@ struct Preparation {
     std::vector<PnoPair> pairs(candidates.size());
     using Stage = DlpnoProgress::Stage;
     detail::PassProgress status(progress, coarse ? Stage::screening : Stage::pno, groups.size());
+    // Consecutive fitting domains can share the same PAO span. Retain
+    // just one solve in the existing domain workspace.
+    const Indices* previous = nullptr;
+    PaoDomain solved;
     for (const auto& [key, slots] : groups) {
       if (!coarse) {
         ++stats.domains;
@@ -233,7 +244,9 @@ struct Preparation {
       }
       const auto name = std::string(coarse ? "Screening" : "PNO") +
           " domain " + std::to_string(++domain) + " / " + std::to_string(groups.size());
-      group(name, key.first, key.second, slots, candidates, controls, pairs, coarse, retained);
+      if (previous && *previous != key.second) solved = {};
+      group(name, key.first, key.second, slots, candidates, controls, pairs, coarse, retained, solved);
+      previous = &key.second;
       status.advance();
     }
     return pairs;
@@ -336,12 +349,17 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     throw std::runtime_error("PNO-MP2 requires a positive RHF gap");
   const auto a = ao.overlap().rows();
   const auto reference = rhf_reference_bytes(ao, ref);
-  const auto preparation = orbital_bytes(a, n, options.orbitals.optimizer);
+  auto preparation = orbital_bytes(a, n, options.orbitals.optimizer);
   auto base = preparation;
   if (base > options.memory_bytes)
     insufficient_memory("PNO-MP2 preparation", ao.threads(), options.memory_bytes, base,
                         "memory", "PAO and localization matrices");
-  auto o = prepare_dlpno_orbitals(ao, ref, options.orbitals, progress);
+  Moments position;
+  const auto saved = checked_product(3, matrix_bytes(a, a));
+  const bool reuse = options.t_cut_do_ij && options.t_cut_pre && options.orbitals.localize &&
+                     n > 1 && saved <= options.memory_bytes - preparation;
+  if (reuse) preparation += saved;
+  auto o = prepare_orbitals(ao, ref, options.orbitals, progress, reuse ? &position : nullptr);
   base = checked_product(20, matrix_bytes(a, a));
   if (!o.paos.cols()) throw std::runtime_error("Empty PAO space");
   DlpnoTiming timing;
@@ -349,12 +367,14 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
   std::vector<PnoPair> pairs;
   {
     const auto memory = checked_sum(reference, base);
-    Step auxiliary(progress, "Correlation integral setup", memory);
+    Step auxiliary(progress, "Correlation integral setup", checked_sum(reference, preparation));
     auto provider = std::make_unique<CorrelationIntegrals>(ao, options.integrals, progress);
     auxiliary.finish();
-    auto data = measure_locality(ao, ref, o, options, timing, triples && triples->need_doi, progress);
+    auto data = measure_locality(ao, ref, o, options, timing, triples && triples->need_doi,
+                                 progress, &position);
     Step screening(progress, "Pair prescreening", memory);
-    auto candidates = prescreen(ao, ref, o, data, options, stats);
+    auto candidates = prescreen(ao, ref, o, data, options, stats, &position);
+    position = {};
     screening.finish(DlpnoStep::Boundary::domains);
     provider->cache_ao(ao.threads(), options.memory_bytes - base, timing, options,
                        triples != nullptr, progress, memory);
@@ -403,6 +423,10 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     base = checked_sum(base, timing.cache_bytes);
     timing.ao = (*handoff)->ao_stats();
   }
+  LocalOverlaps overlaps(options.memory_bytes - timing.iteration_bytes);
+  if (options.max_iterations > 1) cache_pair_overlaps(overlaps, pairs, o.fock);
+  timing.iteration_bytes += overlaps.bytes();
+  timing.projection_bytes += overlaps.bytes();
   if (progress) {
     const auto peak = std::max({preparation, timing.grid_bytes, timing.transform_bytes, timing.pno_bytes,
                                 timing.iteration_bytes});
@@ -412,7 +436,7 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
   const auto memory = checked_sum(reference, timing.iteration_bytes);
   const auto disk = handoff ? disk_bytes(timing.ao) : 0;
   Step iterations(progress, "PNO-MP2 amplitude solver", memory, disk);
-  detail::iterate_pairs(pairs, o.fock, workers, options, progress, result, timing, memory, disk);
+  detail::iterate_pairs(pairs, o.fock, workers, options, progress, result, timing, memory, disk, overlaps);
   timing.iteration_seconds = iterations.finish();
   if (result.converged && options.prepare_cc) {
     Step rebuild(progress, "CC pair space reconstruction", memory, disk);

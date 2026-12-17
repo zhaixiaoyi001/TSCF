@@ -10,11 +10,11 @@ namespace tscf::detail {
 namespace {
 
 // Rows enumerate (i,a) for the three positions and one virtual tile.
-// Each row stores (ia|xy), x in [i,j,k,TNOs], y in [neighbors,TNOs].
+// Use the RI layout: three occupied rows followed by a dense TNO square.
 Matrix transform(const Matrix& occ, const Matrix& part, const Matrix& x, const Matrix& y,
                  const AoPairSource& source) {
-  const Index m = x.cols(), n = y.cols();
-  Matrix g(3 * part.cols(), m * n);
+  const Index r = x.cols() - 3, n = y.cols();
+  Matrix g(3 * part.cols(), 3 * n + r * r);
   const Matrix half = source.half_transform(occ, part, 1);
   Matrix ao(x.rows(), x.rows());
   for (Index u = 0; u < half.cols(); ++u) {
@@ -22,7 +22,11 @@ Matrix transform(const Matrix& occ, const Matrix& part, const Matrix& x, const M
       const auto [mu, nu] = source.ao_pairs()[z];
       ao(mu, nu) = half(z, u);
     }
-    Eigen::Map<Matrix>(g.row(u).data(), m, n) = transform_ao_pair(ao, x, y);
+    const Matrix projected = ao.selfadjointView<Eigen::Lower>() * x;
+    auto* dst = g.row(u).data();
+    Eigen::Map<Matrix>(dst, 3, n).noalias() = projected.leftCols(3).transpose() * y;
+    Eigen::Map<Matrix>(dst + 3 * n, r, r).noalias() =
+        projected.rightCols(r).transpose() * y.rightCols(r);
   }
   return g;
 }
@@ -141,11 +145,7 @@ void add_terms(const Triple& p, const Matrix& g, Index first, Index i, Index j, 
   for (Index a = 0; a < width; ++a) {
     const double* ptr = g.row(i * width + a).data();
     const Eigen::Map<const Matrix> row(ptr, 3, n + r);
-    // Four-center transforms retain the extra occupied columns on each
-    // virtual row. The RI layout places the square immediately after row.
-    const Index pitch = (g.cols() - row.size()) / r;
-    const Eigen::Map<const Matrix, 0, Eigen::OuterStride<>> square(
-        ptr + row.size() + pitch - r, r, r, Eigen::OuterStride<>(pitch));
+    const Eigen::Map<const Matrix> square(ptr + row.size(), r, r);
     connected.noalias() = square * tjk;
     Eigen::Map<Eigen::RowVectorXd>(connected.data(), r * r).noalias() -= row.row(j).head(n) * tmk;
     for (Index b = 0; b < r; ++b)

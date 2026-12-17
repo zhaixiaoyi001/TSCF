@@ -2,6 +2,7 @@
 // block visits. Parallel contractions only borrow an already pinned block.
 #pragma once
 
+#include <algorithm>
 #include "common/array_size.hpp"
 #include "common/scratch.hpp"
 #include "tscf/dlpno.hpp"
@@ -26,7 +27,8 @@ struct PackedRows {
 
   // Repartition a linear file without rewriting it. Only the index and
   // evictable read buffers change when a later stage needs smaller blocks.
-  void partition(size_t limit) {
+  // During generation, prefer complete shells. File reads need no alignment.
+  void partition(size_t limit, const std::vector<Eigen::Index>& shells = {}) {
     blocks.clear();
     lru.clear();
     atoms.clear();
@@ -36,7 +38,14 @@ struct PackedRows {
     for (size_t i = 1; i < offsets.size(); ++i) {
       atoms.push_back(blocks.size());
       while (index.size() < offsets[i]) {
-        const auto count = std::min(limit, offsets[i] - index.size());
+        auto count = std::min(limit, offsets[i] - index.size());
+        if (!shells.empty()) {
+          const auto end = std::upper_bound(shells.begin(), shells.end(),
+                                            Eigen::Index(index.size() + count));
+          // A shell wider than the hard limit must still be split.
+          if (end != shells.begin() && size_t(end[-1]) > index.size())
+            count = size_t(end[-1]) - index.size();
+        }
         stats.block_rows = std::max(stats.block_rows, count);
         blocks.push_back({index.size(), count, {}, {}});
         index.insert(index.end(), count, blocks.size() - 1);

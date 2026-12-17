@@ -277,9 +277,14 @@ void local_water(const Molecule& mol, const AoIntegrals& ao, const RhfResult& re
     check(truncated.converged && truncated.space.total_rank == cut.space.total_rank &&
           std::abs(truncated.energy - cut.energy) < 1e-10, "truncated thread consistency");
     opts = {};
-    // The packed iteration storage cannot be tiled or spilled.
+    // Overlap caching is optional. Drop at least one edge before rejecting
+    // a budget too small even for packed Jacobi and DIIS storage.
     if (workers > 1) {
       opts.memory_bytes = times.iteration_bytes - 1;
+      const auto reduced = run_dlpno_mp2(parallel, ref, opts);
+      check(reduced.converged && std::abs(reduced.energy - energy) < 1e-10,
+            "bounded pair overlaps");
+      opts.memory_bytes = times.iteration_bytes - times.projection_bytes - 1;
       rejects<std::runtime_error>([&] { run_dlpno_mp2(parallel, ref, opts); });
     }
     opts.memory_bytes = 1;

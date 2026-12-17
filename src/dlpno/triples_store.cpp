@@ -78,7 +78,8 @@ void TripleStore::report(DlpnoTriplesTiming& timing) const {
 }
 
 size_t integral_bytes(size_t rank, size_t neighbors, size_t width) {
-  return matrix_bytes(checked_product(3, width), checked_product(3 + rank, neighbors + rank));
+  const auto prefix = checked_product(3, checked_sum(neighbors, rank));
+  return matrix_bytes(checked_product(3, width), checked_sum(prefix, checked_product(rank, rank)));
 }
 
 TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
@@ -141,8 +142,7 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
       // transform overlap only when keeping all three projected panels.
       const auto common = checked_sum(checked_product(12, matrix_bytes(a, a)),
                                      checked_product(2, cube));
-      const auto integrals = aux ? matrix_bytes(3 * r, checked_sum(3 * (n + r), checked_product(r, r)))
-                                 : integral_bytes(r, n, tile);
+      const auto integrals = integral_bytes(r, n, aux ? r : tile);
       auto worker = checked_sum(common, std::max(checked_sum(integrals,
           std::max(transform, packed)), cube));
       if (coupled) worker = std::max(worker, checked_sum(checked_product(8, cube), matrix_bytes(a, a)));
@@ -157,6 +157,10 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
         const auto extra = checked_product(plan.workers, checked_product(3, packed));
         plan.reuse = tile < r && extra <= o.mp2.memory_bytes - plan.bytes;
         if (plan.reuse) plan.bytes += extra;
+        if (!aux) {
+          plan.eri_bytes = eri_cache_bytes(a, o.mp2.memory_bytes - plan.bytes);
+          plan.bytes += plan.eri_bytes;
+        }
         if (plan.spill_t) {
           plan.hot_bytes = std::min(persistent / 4, o.mp2.memory_bytes - plan.bytes);
           plan.bytes += plan.hot_bytes;

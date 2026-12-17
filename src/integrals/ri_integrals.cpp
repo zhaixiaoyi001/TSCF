@@ -1,5 +1,6 @@
 // Evaluates two- and three-center Coulomb integrals in a shared fitting domain.
 #include "ri_integrals.hpp"
+#include "ri_tiles.hpp"
 #include "tscf/ri.hpp"
 #include "basis_data.hpp"
 #include "integral_memory.hpp"
@@ -93,7 +94,7 @@ std::size_t RiIntegrals::fit_bytes(int workers) const {
   const auto n = offsets.back(), a = ao_.overlap().rows();
   // The AO leg is contracted into occupied columns one fitting shell at a
   // time. Bound the number of occupied columns by the AO dimension.
-  return checked_sum(checked_sum(basis_bytes, checked_product(5, matrix_bytes(n, n))),
+  return checked_sum(checked_sum(basis_bytes, checked_sum(metric_scratch_bytes(n), matrix_bytes(n, n))),
       checked_product(workers, checked_product(2 * basis.max_l() + 4, matrix_bytes(a, a))));
 }
 

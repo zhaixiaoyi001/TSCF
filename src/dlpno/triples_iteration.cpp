@@ -105,15 +105,17 @@ void substitutions(const Triple& p, const Matrix& fock, double cutoff,
 }
 
 // Projects one amplitude cube and restores the target axis order.
-void subtract_neighbor(Matrix& residual, const Triple& p, const TripleNeighbor& edge,
+void subtract_neighbor(Matrix& residual, size_t z, const TripleNeighbor& edge,
                        const std::vector<Triple>& triples, const std::vector<TripleState>& state,
-                       TripleStore& store, int current) {
+                       TripleStore& store, int current, const LocalOverlaps& overlaps) {
+  const auto& p = triples[z];
   const auto& [index, order, f] = edge;
   const auto* q = &triples[index];
   const Index r = p.energies.size(), s = q->energies.size();
   Matrix buffer;
   const auto& t = store.get(state[index].amplitudes[current], buffer, s, s * s);
-  const Matrix projected = project(p.coefficients.transpose() * q->coefficients, t);
+  Matrix tmp;
+  const Matrix projected = project(overlaps.get(z, index, p.coefficients, q->coefficients, tmp), t);
   TripleKey stride{};
   stride[order[0]] = r * r;
   stride[order[1]] = r;
@@ -129,7 +131,7 @@ void subtract_neighbor(Matrix& residual, const Triple& p, const TripleNeighbor& 
 
 Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& triples,
                        const std::vector<TripleState>& state, TripleStore& store, int current,
-                       const Matrix& t, double cutoff) {
+                       const Matrix& t, double cutoff, const LocalOverlaps& overlaps) {
   const auto& p = triples[z];
   const auto& e = p.energies;
   const Index r = e.size();
@@ -140,7 +142,7 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
       for (Index c = 0; c < r; ++c)
         residual(a, b * r + c) += (e[a] + e[b] + e[c] - p.occupied_sum) * t(a, b * r + c);
   const auto subtract = [&](const TripleNeighbor& edge) {
-    subtract_neighbor(residual, p, edge, triples, state, store, current);
+    subtract_neighbor(residual, z, edge, triples, state, store, current, overlaps);
   };
   if (store.disk_amplitudes()) {
     for (const auto& edge : state[z].accesses) subtract(edge);
@@ -153,7 +155,7 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& o,
                      DlpnoCcsdTResult& result, const ProgressCallback& progress,
-                   size_t memory, size_t disk) {
+                     size_t memory, size_t disk, size_t overlap_budget) {
   const auto& fock = result.ccsd.mp2.occupied_fock;
   const size_t count = triples.size();
   std::vector<double> energies(count), rms(count);
@@ -192,6 +194,19 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
     resident -= remaining;
     std::stable_sort(order.begin(), order.end(),
                      [&](auto a, auto b) { return cluster[a] < cluster[b]; });
+  }
+  LocalOverlaps overlaps(overlap_budget);
+  if (overlap_budget && o.max_iterations > 1) {
+    for (size_t z = 0; z < count; ++z) {
+      const auto cache = [&](const TripleNeighbor& edge) {
+        overlaps.add(z, edge.index, triples[z].coefficients, triples[edge.index].coefficients);
+      };
+      if (store.disk_amplitudes()) {
+        for (const auto& edge : state[z].accesses) cache(edge);
+      } else {
+        substitutions(triples[z], fock, o.f_cut_t, triples, cache);
+      }
+    }
   }
   double previous = result.iteration_t0_energy;
   int current = 0;
@@ -233,7 +248,7 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
           if (!last) store.put(s.amplitudes[1 - current], t);
           return;
         }
-        Matrix update = triple_residual(z, fock, triples, state, store, current, t, o.f_cut_t);
+        Matrix update = triple_residual(z, fock, triples, state, store, current, t, o.f_cut_t, overlaps);
         rms[z] = std::sqrt(update.squaredNorm() / update.size());
         if (!std::isfinite(rms[z])) throw std::runtime_error("Nonfinite local triples residual");
         if (last) return;

@@ -22,6 +22,8 @@
 namespace tscf::detail {
 namespace {
 
+constexpr std::size_t pair_tile = 16;
+
 using Clock = std::chrono::steady_clock;
 
 // Converts a double count to bytes with overflow checking.
@@ -120,7 +122,8 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
                                                  checked_sum(coefficient_count, mo_square)));
   const auto mixed = checked_sum(payload, array_bytes<std::size_t>(checked_sum(p_mixed, 1)));
   const auto resident = checked_sum(mixed, layout_bytes);
-  const auto per_worker_transform = checked_sum(coefficient_count, mo_square);
+  const auto per_worker_transform = checked_sum(coefficient_count,
+                                                 checked_product(std::min(n_mo, pair_tile), n_mo));
   const auto first_workers = std::min<std::size_t>(threads, pairs.shell_pairs);
   const auto second_workers = std::min<std::size_t>(threads, p_mo);
   const auto first_scratch = double_bytes(checked_product(first_workers, checked_sum(
@@ -201,9 +204,12 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
   storage.iteration_workers = iteration.max_workers;
   const auto iteration_bytes = checked_sum(iteration_work, storage.max_virtual_block_bytes);
   storage.peak_disk_bytes = disk_peak(storage, p_mixed);
+  // Reserve the optional ERI cache only after selecting the disk layout.
+  const auto panel = disk_half ? matrix_bytes(ao_panel_rows, checked_sum(p_mo, width)) : half_bytes;
+  storage.eri_bytes = eri_cache_bytes(n_ao, half_available - first_scratch - panel);
   if (estimate_memory) {
     const auto working_set = checked_sum(resident, disk_virtuals ? 0 : virtual_bytes);
-    const auto ket = checked_sum(first_scratch,
+    const auto ket = checked_sum(first_scratch + storage.eri_bytes,
         disk_half ? matrix_bytes(ao_panel_rows, checked_sum(p_mo, width)) : 0);
     const auto bra_workers = std::min<std::size_t>(threads, width);
     const auto bra_scratch = double_bytes(checked_product(bra_workers,
@@ -215,6 +221,32 @@ CcsdIntegralStorage plan_storage(const libint2::BasisSet& basis, std::size_t n_m
     storage.peak_workspace_bytes = checked_sum(working_set, std::max(transform, iteration_bytes));
   }
   return storage;
+}
+
+// Writes only the requested interval of the OO/OV/VV pair list. Tile
+// adjacent first indices together to retain dense matrix products. The
+// first index restarts at zero for OV, so never span that boundary.
+void project_pairs(const Matrix& ao, const Matrix& c, const std::vector<AoPair>& pairs,
+                   std::size_t first, std::size_t end, double* output) {
+  // VV rows only need the prefix up to the current virtual orbital.
+  const auto left = first ? pairs[first].first : 0;
+  const auto right = pairs[end - 1].first + 1;
+  // Mixed rows can cross the OO/OV boundary and need all occupied columns.
+  const auto start = end == pairs.size() ? 0 : left;
+  const Matrix projected = ao.selfadjointView<Eigen::Lower>() * c.middleCols(start, right - start);
+  for (auto p = first; p < end;) {
+    const auto i = pairs[p].first;
+    auto low = pairs[p].second, high = low;
+    auto q = p + 1;
+    while (q < end && pairs[q].first >= pairs[q - 1].first && pairs[q].first < i + pair_tile) {
+      low = std::min(low, pairs[q].second);
+      high = std::max(high, pairs[q].second);
+      ++q;
+    }
+    const Matrix block = projected.middleCols(i - start, pairs[q - 1].first - i + 1).transpose() *
+                         c.middleCols(low, high - low + 1);
+    for (; p < q; ++p) output[p] = block(pairs[p].first - i, pairs[p].second - low);
+  }
 }
 
 // Produces AO-by-MO pair integrals in `half` or, if `files` is supplied,
@@ -249,10 +281,8 @@ void transform_ket(const AoPairSource& source, const Matrix& coefficients,
         const auto& shell = shells[s];
         const auto matrices = source.ket_matrices(shell, engine);
         for (std::size_t i = 0; i < matrices.size(); ++i) {
-          const auto transformed = transform_ao_pair(matrices[i], coefficients, coefficients);
           auto* row = output + (shell.begin - begin + i) * mo_pairs.size();
-          for (std::size_t p = 0; p < mo_pairs.size(); ++p)
-            row[p] = transformed(mo_pairs[p].first, mo_pairs[p].second);
+          project_pairs(matrices[i], coefficients, mo_pairs, 0, mo_pairs.size(), row);
         }
       }
     });
@@ -309,9 +339,10 @@ void transform_bra(const AoPairSource& source, const Matrix& coefficients,
       for (std::size_t p = id; p < width; p += team) {
         for (std::size_t ab = 0; ab < ao_pairs.size(); ++ab)
           ao_pair(ao_pairs[ab].first, ao_pairs[ab].second) = input[ab * stride + p];
-        const auto transformed = transform_ao_pair(ao_pair, coefficients, coefficients);
-        for (std::size_t q = 0; q < mo_pairs.size(); ++q)
-          output(p, q) = transformed(mo_pairs[q].first, mo_pairs[q].second);
+        const auto pair = block.begin + p;
+        const bool mixed = pair < first_virtual_pair;
+        project_pairs(ao_pair, coefficients, mo_pairs, mixed ? pair : first_virtual_pair,
+                      mixed ? mo_pairs.size() : pair + 1, output.row(p).data());
       }
     });
 
@@ -438,7 +469,7 @@ CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& co
                                   CcsdIntegralStorage storage, const ProgressCallback& progress) {
   const auto start = Clock::now();
   const auto threads = integrals.threads();
-  const AoPairSource source(integrals);
+  AoPairSource source(integrals);
   auto scratch = storage.peak_disk_bytes ? std::make_unique<ScratchDirectory>(
       options.scratch_directory, storage.peak_disk_bytes) : nullptr;
   if (progress) progress(CcsdIntegralPlan{storage.half_layout.volume_sizes().size(),
@@ -452,7 +483,9 @@ CcsdIntegrals make_ccsd_integrals(const AoIntegrals& integrals, const Matrix& co
   const auto mo_pairs = mo_pair_order(occupied, coefficients.cols() - occupied);
   std::vector<double> half(storage.disk_half ? 0 :
       checked_product(source.ao_pairs().size(), mo_pairs.size()));
+  source.cache_quartets(storage.eri_bytes, threads);
   transform_ket(source, coefficients, mo_pairs, threads, storage, half, half_files.get());
+  source.release_cache();
   transform_bra(source, coefficients, mo_pairs, threads, storage, half, half_files.get(), result);
   const auto half_io = half_files ? half_files->io() : ScratchIo{};
   const auto virtual_io = result.virtual_io();

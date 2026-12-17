@@ -48,11 +48,18 @@ CcPairSpace rebuild_cc(const PnoPair& p, double occupied_sum, const DlpnoMp2Opti
 Matrix project_pair(const Matrix& target, const Matrix& source,
                     const Eigen::Ref<const Matrix>& amplitudes, bool reverse);
 
+class LocalOverlaps;
+
+// Caches the nonzero couplings of nonfixed targets within the supplied budget.
+void cache_pair_overlaps(LocalOverlaps& overlaps, const std::vector<PnoPair>& pairs,
+                         const Matrix& fock);
+
 // Packs and consumes initial amplitudes, then updates the result and projection
 // timing. Missing neighbors contribute zero. Successful CC preparation
 // returns the converged amplitudes in each pair's initial field.
 void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
                    const DlpnoMp2Options& options, const ProgressCallback& progress,
-                   DlpnoMp2Result& result, DlpnoTiming& timing, size_t memory, size_t disk);
+                   DlpnoMp2Result& result, DlpnoTiming& timing, size_t memory, size_t disk,
+                   const LocalOverlaps& overlaps);
 
 }  // namespace tscf::detail

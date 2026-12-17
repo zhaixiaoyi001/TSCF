@@ -11,6 +11,7 @@
 #include "common/scratch.hpp"
 #include "correlation/correlation_space.hpp"
 #include "runtime/execution.hpp"
+#include "integrals/ao2mo.hpp"
 
 #include <libint2/atom.h>
 #ifdef TSCF_USE_MKL
@@ -271,7 +272,15 @@ void mp2_timing(const tscf::AoIntegrals& integrals, const tscf::RhfResult& rhf) 
   tscf::Mp2Options batched_options;
   batched_options.compute_density = true;
   const auto single_with_density = timed_mp2(batched_options, false);
-  batched_options.memory_bytes = single_with_density.second - 1;
+  // Drop the optional ERI cache before forcing the virtual batch to shrink.
+  const auto eri = tscf::detail::eri_cache_bytes(integrals.overlap().rows(), SIZE_MAX);
+  batched_options.memory_bytes = single_with_density.second - eri;
+  const auto direct = timed_mp2(batched_options, false);
+  near(direct.first, single_batch.first, 1e-12, "cached and direct MP2 energy");
+  // Force batching even when the fused bra contraction fits more columns.
+  const auto full = tscf::detail::ovov_workspace_bytes(integrals, 1, 3, 3);
+  const auto fused = tscf::detail::fused_workspace_bytes(integrals, 1, 3, 3);
+  batched_options.memory_bytes -= full - std::min(full, fused) + 1;
   const auto batched = timed_mp2(batched_options, true);
   require(batched.second < single_with_density.second && single_batch.second < single_with_density.second,
           "MP2 workspace reflects batch width and optional density arrays");
@@ -532,6 +541,33 @@ void core_ordering(const fs::path& directory) {
           "ambiguous character preserves energy order");
 }
 
+// Compares every packed OO, OV and VV block with a direct dense transform.
+// The virtual space crosses a projection tile and ends with a partial tile.
+void check_pair_projection(const tscf::AoIntegrals& ao, const Matrix& coefficients) {
+  constexpr std::size_t occupied = 4, active = 23;
+  const Matrix c = coefficients.middleCols(1, active);
+  const auto reference = tscf::detail::ovov_batch(ao, c, c, 0, active, 0);
+  auto plan = tscf::detail::plan_ccsd_integrals(ao, active, occupied, 64 * 1024 * 1024,
+                                              {0, 0, 1}, 0, {}, true);
+  auto integrals = tscf::detail::make_ccsd_integrals(ao, c, occupied, {}, std::move(plan), {});
+  require(integrals.virtual_blocks().size() == 1 && !integrals.virtual_read_buffer_size(),
+          "single resident VV triangle");
+  const auto* vv = integrals.read_virtual_block(integrals.virtual_blocks().front(), nullptr);
+  for (std::size_t i = 0; i < active; ++i)
+    for (std::size_t j = 0; j <= i; ++j)
+      for (std::size_t k = 0; k <= i; ++k)
+        for (std::size_t l = 0; l <= (k == i ? j : k); ++l) {
+          const auto expected = reference[((i * active + j) * active + k) * active + l];
+          if (j < occupied || l < occupied) {
+            near(integrals.mixed(i, j, k, l), expected, 1e-11, "mixed MO pair");
+          } else {
+            const auto p = triangular_size(i - occupied) + j - occupied;
+            const auto q = triangular_size(k - occupied) + l - occupied;
+            near(vv[triangular_size(p) + q], expected, 1e-11, "VV pair triangle");
+          }
+        }
+}
+
 // Checks the last iterate of capped water RHF, then compares in-memory and
 // disk-backed CCSD and checks scratch ownership, I/O accounting, and cleanup.
 void water_storage(const fs::path& test_directory) {
@@ -556,6 +592,7 @@ void water_storage(const fs::path& test_directory) {
          0.0, 1e-12, "capped RHF density matches its occupied orbitals");
   }
   const auto rhf = tscf::run_rhf(water);
+  check_pair_projection(water, rhf.coefficients);
   tscf::CcsdOptions options;
   options.scratch_directory = test_directory / "water-scratch";
   const auto frozen = tscf::run_ccsd(water, rhf, options);

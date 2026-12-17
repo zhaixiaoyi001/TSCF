@@ -57,6 +57,12 @@ Eigen::Index detail::validate_orbitals(const AoIntegrals& ao, const RhfResult& r
 
 DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref,
                                      const DlpnoOptions& options, const ProgressCallback& progress) {
+  return detail::prepare_orbitals(ao, ref, options, progress, nullptr);
+}
+
+DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& ref,
+                                       const DlpnoOptions& options, const ProgressCallback& progress,
+                                       std::array<Matrix, 3>* position) {
   const detail::ScopedThreads threads(ao.threads());
   DlpnoOrbitals result;
   result.pao_overlap_thresh = options.pao_overlap_thresh;
@@ -70,17 +76,22 @@ DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref
       detail::correlation_order(ao, ref, result.frozen, progress).segment(result.frozen, n);
   const auto active = ref.coefficients(Eigen::placeholders::all, result.active_indices);
   const auto retained = detail::rhf_reference_bytes(ao, ref);
-  const auto memory = detail::checked_sum(retained,
+  const auto saved = position ? checked_product(3, matrix_bytes(active.rows(), active.rows())) : 0;
+  const auto memory = detail::checked_sum(checked_sum(retained, saved),
       detail::orbital_bytes(active.rows(), n, options.optimizer));
   if (options.localize && n > 1) {
     detail::Step localization(progress, "Foster-Boys localization", memory);
     const Matrix initial = active * result.rotation;
     auto moments = ao.position();
-    for (auto& m : moments) m = initial.transpose() * m * initial;
+    for (size_t k = 0; k < moments.size(); ++k) {
+      Matrix projected = initial.transpose() * moments[k] * initial;
+      if (position) (*position)[k] = std::move(moments[k]);
+      moments[k] = std::move(projected);
+    }
     detail::optimize_boys(std::move(moments), options, result, progress, memory);
     localization.finish(DlpnoStep::Boundary::localization);
   }
-  const auto projection = detail::checked_sum(retained,
+  const auto projection = detail::checked_sum(checked_sum(retained, saved),
       detail::checked_product(6, detail::matrix_bytes(active.rows(), active.rows())));
   detail::Step fock(progress, "Occupied Fock transformation", projection);
   result.occupied = active * result.rotation;

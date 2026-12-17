@@ -2,6 +2,9 @@
 #include "tscf/correlation_integrals.hpp"
 #include "tscf/grid.hpp"
 #include "common/scratch.hpp"
+#include "integrals/ao2mo.hpp"
+#include "integrals/packed_rows.hpp"
+#include "integrals/ri_tiles.hpp"
 #include "tscf/dlpno.hpp"
 #include "tscf/mp2.hpp"
 #include "dlpno/domains.hpp"
@@ -98,24 +101,67 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const auto result = run_dlpno_mp2(ao, hf, local);
   check(result.converged && std::abs(*result.corrected_energy - frozen.energy) < 1e-9,
         "full-domain RI recovery");
+  if (ref.name == "aug-cc-pvdz") {
+    // With all five occupied orbitals and a smaller fitting basis the full
+    // factor construction exceeds even the metric eigensolver peak.
+    opts.integrals.auxiliary.name = "def2-svp/C";
+    CorrelationIntegrals small(ao, opts.integrals);
+    const auto expected = run_mp2(ao, hf, opts);
+    opts.memory_bytes = small.fit_bytes(1) + 36000;
+    const auto streamed = run_mp2(ao, hf, opts);
+    check(streamed.density.isApprox(expected.density, 1e-11) &&
+          std::abs(streamed.energy - expected.energy) < 1e-12, "streamed RI-MP2 density");
+  }
   if (mixed || ref.name != "cc-pvdz") return;
 
-  // Force recomputation of narrow three-center blocks under a small budget.
+  // The metric eigensolver and full factor construction peak separately.
+  // This budget formerly forced repeated narrow three-center transforms.
   opts.frozen_core = true;
   opts.memory_bytes = ri.fit_bytes(1) + 36000;
   size_t width = 0;
   const auto tiled = run_mp2(ao, hf, opts, [&](const ProgressEvent& e) {
     if (auto b = std::get_if<Mp2BatchPlan>(&e)) width = b->width;
   });
-  check(width && width < 5 && tiled.density.isApprox(frozen.density, 1e-11) &&
-        std::abs(tiled.energy - frozen.energy) < 1e-12, "streamed RI density");
+  check(width == 10 && tiled.density.isApprox(frozen.density, 1e-11) &&
+        std::abs(tiled.energy - frozen.energy) < 1e-12, "RI density after metric workspace reuse");
   const AoIntegrals four(mol, {ref.name}, 4);
   rejects([&] { run_mp2(four, hf, opts); });
   opts.memory_bytes = ri.fit_bytes(4) + 36000;
   check(std::abs(run_mp2(four, hf, opts).energy - frozen.energy) < 1e-12,
-        "four-worker RI-MP2 recomputation");
+        "four-worker RI-MP2 workspace reuse");
   opts.memory_bytes = 1;
   rejects([&] { run_mp2(ao, hf, opts); });
+
+  // Compare whole, unaligned and short final batches to the full factor path.
+  for (const auto& [first, count] : std::vector<std::pair<int, int>>{{0, 19}, {5, 7}, {16, 3}}) {
+    const auto expected = ri.ovov(occ, virt, first, count, 1, &l);
+    const auto actual = ri.ovov(occ, virt, first, count, 2);
+    for (size_t k = 0; k < expected.size(); ++k)
+      check(std::abs(expected[k] - actual[k]) < 1e-12, "streamed RI OVOV");
+  }
+  detail::PackedRows rows;
+  rows.offsets = {0, 8, 15};
+  rows.partition(4, {0, 3, 6, 8, 14, 15});
+  check(rows.blocks.size() == 5 && rows.blocks[0].count == 3 && rows.blocks[1].count == 3 &&
+        rows.blocks[2].count == 2 && rows.blocks[3].count == 4 && rows.blocks[4].count == 3,
+        "whole fitting shells except oversized shells");
+
+  Mp2Options exact_options;
+  exact_options.compute_density = true;
+  const auto full = run_mp2(ao, hf, exact_options);
+  exact_options.memory_bytes = 120000;
+  const auto fused = run_mp2(ao, hf, exact_options, [&](const ProgressEvent& e) {
+    if (auto b = std::get_if<Mp2BatchPlan>(&e)) width = b->width;
+    if (auto m = std::get_if<MemoryEstimate>(&e))
+      check(m->workspace_bytes <= exact_options.memory_bytes, "fused MP2 memory");
+  });
+  check(width > 3 && width < 19 && fused.density.isApprox(full.density, 1e-11) &&
+        std::abs(fused.energy - full.energy) < 1e-12, "fused MP2 density");
+  detail::AoPairSource source(ao);
+  const auto parallel = detail::fused_ovov(source, occ, virt, 2, 7, 4);
+  const auto direct_batch = detail::ovov_batch(ao, occ, virt, 2, 7, 0);
+  for (size_t k = 0; k < direct_batch.size(); ++k)
+    check(std::abs(parallel[k] - direct_batch[k]) < 1e-12, "parallel fused OVOV");
 
   // O and the second H form a noncontiguous principal submatrix.
   const Matrix raw = ri.three_center(occ, virt, 1);
@@ -127,9 +173,12 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   }
   check(ri.select({0, 2}) == 70 && ri.metric(1).isApprox(sub), "metric subblock");
   ri.factor(1);
-  const auto blocks = ri.pair_blocks(occ, virt, {{0, 3}}, 1, 7);
+  const auto blocks = ri.pair_blocks(occ, virt, {{0, 3}, {0, 0}}, 2, 7);
   const Matrix direct = b.leftCols(19).transpose() * sub.ldlt().solve(b.rightCols(19));
   check(blocks.front().isApprox(direct, 1e-10), "local direct solve");
+
+  const Matrix diagonal = b.leftCols(19).transpose() * sub.ldlt().solve(b.leftCols(19));
+  check(blocks[1].isApprox(diagonal, 1e-10), "diagonal RI pair with uneven tiles");
 
   // Cached AO slices must preserve the shell order of a disjoint domain.
   DlpnoTiming cache;
@@ -158,6 +207,20 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const auto first_read = ri.ao_stats().read;
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12) &&
         ri.ao_stats().hits && ri.ao_stats().read == first_read, "packed AO hits");
+  // Each factor generation visits the same hot AO blocks exactly once.
+  // Count real visits, including the short last tile, without timing thresholds.
+  ri.factor(1);
+  auto hits = ri.ao_stats().hits;
+  ri.factors(occ, virt, 1);
+  const auto visits = ri.ao_stats().hits - hits;
+  hits += visits;
+  detail::RiTiles tiles(ri, occ, virt, 1, 5);
+  for (Index first = 0; first < virt.cols(); first += 5) tiles.ovov(first);
+  check(visits && ri.ao_stats().hits - hits == 13 * visits, "four RI batches reuse adjacent factors");
+  hits = ri.ao_stats().hits;
+  const auto pinned = ri.pair_blocks(occ, virt, {{0, 3}, {0, 0}}, 1, 5, 100000);
+  check(ri.ao_stats().hits - hits == 4 * visits && pinned[0].isApprox(direct, 1e-10) &&
+        pinned[1].isApprox(diagonal, 1e-10), "generate each pinned pair tile once");
   while (ri.shrink_ao()) {}
   check(ri.ao_stats().block_rows == 1 && ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
         "single-row eviction across volumes");
@@ -214,11 +277,22 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   check(std::filesystem::is_empty(root.path()), "limited MP2 cleanup");
 
   CorrelationIntegrals exact(ao, {});
+  const auto bytes = detail::eri_cache_bytes(occ.rows(), SIZE_MAX);
+  check(bytes && !source.cache_quartets(bytes - 1, 2), "ERI cache respects budget");
+  const auto streamed = source.half_transform(occ, virt, 2);
+  size_t expected = 0;
+  for (const auto& bra : source.shell_pairs())
+    for (const auto& ket : source.shell_pairs())
+      expected += ket.begin <= bra.begin && bra.bound * ket.bound >= 1e-12;
+  check(expected == 3081 && source.cache_quartets(bytes, 2) == expected, "one Libint call per surviving quartet");
+  check(source.half_transform(occ, virt, 2).isApprox(streamed, 1e-11),
+        "cached and streamed half transforms");
   const auto conventional = transform_ovov(ao, occ, virt);
   const Eigen::Map<const Matrix> k(conventional.data(), 76, 76);
-  const auto pair = exact.pair_blocks(occ, virt, {{1, 3}, {0, 3}}, 1, 8);
+  const auto pair = exact.pair_blocks(occ, virt, {{1, 3}, {0, 3}, {3, 3}}, 2, 8);
   check(pair[0].isApprox(k.block(19, 57, 19, 19), 1e-11) &&
-        pair[1].isApprox(k.block(0, 57, 19, 19), 1e-11), "tiled four-center pairs");
+        pair[1].isApprox(k.block(0, 57, 19, 19), 1e-11) &&
+        pair[2].isApprox(k.block(57, 57, 19, 19), 1e-11), "tiled four-center pairs");
   grid(ao);
   const auto o = prepare_dlpno_orbitals(ao, hf);
   apply_pno_preset(local, PnoPreset::normal);

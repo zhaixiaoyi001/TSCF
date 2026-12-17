@@ -57,6 +57,7 @@ struct CcsdIntegralStorage {
   std::vector<HalfTransformBlock> half_blocks;
   std::vector<VirtualIntegralBlock> virtual_blocks;
   int iteration_workers = 1;
+  std::size_t eri_bytes = 0;
 
   // Returns the bytes occupied by the plan's block and volume vectors.
   std::size_t metadata_bytes() const;

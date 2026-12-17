@@ -396,11 +396,13 @@ void storage(const Molecule& water, const RhfResult& hf) {
         // Sample at synchronization points when all writers have returned.
         // Include coexisting AO and CC files, but never sum successive passes.
         std::size_t peak = 0, actual = 0, iterations = 0;
+        bool reused = false;
         const auto r = run_dlpno_ccsd_t(ao, hf, o, [&](const ProgressEvent& event) {
           if (const auto* estimate = std::get_if<MemoryEstimate>(&event))
             peak = std::max(peak, estimate->peak_disk_bytes);
           if (const auto* step = std::get_if<DlpnoStep>(&event)) {
             check(step->memory_bytes > 0, "nonzero task memory");
+            if (step->name == "Local (T) cached PAO domain 1") reused = true;
             if (step->seconds)
               check(std::isfinite(*step->seconds) && *step->seconds >= 0, "task wall time");
           }
@@ -413,6 +415,8 @@ void storage(const Molecule& water, const RhfResult& hf) {
           actual = std::max(actual, live);
         });
         check(iterations == size_t(r.iterations), "terminal triples iteration");
+        check(reused && (!ri || r.timing.coupled.metric_seconds == 0),
+              "shared refined and iterative domains");
         check(disk ? (peak >= actual && actual > 0) : (!peak && !actual), "peak disk estimate");
         check(r.converged && r.ccsd.timing.workers == workers &&
               r.timing.refined.workers == workers && r.timing.coupled.workers == workers &&

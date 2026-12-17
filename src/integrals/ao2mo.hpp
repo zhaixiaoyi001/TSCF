@@ -43,6 +43,10 @@ struct AoPairCounts {
 // Computes pair counts from the basis without allocating any pair lists.
 AoPairCounts ao_pair_counts(const libint2::BasisSet& basis);
 
+// Returns the bytes for one packed eightfold-symmetric ERI cache, or zero
+// when it would exceed the spare workspace or the per-source size limit.
+std::size_t eri_cache_bytes(std::size_t ao, std::size_t spare);
+
 // Generates the lower triangle of a symmetric ket matrix for each unique
 // AO pair in the bra shell pair. Borrows the caller's prepared AO basis.
 class AoPairSource {
@@ -50,6 +54,13 @@ class AoPairSource {
   // Builds pair lists and borrows the basis. `integrals` must
   // outlive this source.
   explicit AoPairSource(const AoIntegrals& integrals);
+
+  // Builds the optional read-only cache before concurrent use. Returns
+  // the number of Libint calls. Zero budget keeps direct generation.
+  std::size_t cache_quartets(std::size_t budget, int workers);
+
+  // Releases cached integrals after the last projection, retaining AO indices.
+  void release_cache() { std::vector<double>().swap(cache_); }
 
   // Returns the bra shell pairs in AO-pair storage order.
   const auto& shell_pairs() const { return shell_pairs_; }
@@ -71,7 +82,24 @@ class AoPairSource {
   std::vector<AoShellPair> shell_pairs_;
   std::vector<AoShellPair> ket_pairs_;
   std::vector<AoPair> ao_pairs_;
+  std::vector<double> cache_;
 };
+
+// Estimates worker-private (i,AO|jb) accumulators and final OVOV storage
+// for the fused transform, excluding coefficients and integral engines.
+std::size_t fused_workspace_bytes(const AoIntegrals& ao, std::size_t occupied,
+                                  std::size_t virtuals, std::size_t width);
+
+// Contracts each bra AO pair immediately into occupied rows. Requires
+// validated coefficients and a nonempty virtual batch within their range.
+std::vector<double> fused_ovov(const AoPairSource& source, const Matrix& occupied,
+                               const Matrix& virtuals, Eigen::Index first,
+                               Eigen::Index width, int workers);
+
+// Transforms a validated virtual batch using up to cache_bytes extra storage.
+std::vector<double> ovov_batch(const AoIntegrals& integrals, const Matrix& occupied,
+                               const Matrix& virtuals, Eigen::Index first, Eigen::Index width,
+                               std::size_t cache_bytes);
 
 // Contracts the lower triangle of a symmetric AO integral matrix with two
 // coefficient matrices. Returns left MO rows and right MO columns.

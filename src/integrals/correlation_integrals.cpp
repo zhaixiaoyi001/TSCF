@@ -3,6 +3,7 @@
 #include "common/step.hpp"
 #include "tscf/correlation_integrals.hpp"
 #include "ri_integrals.hpp"
+#include "ri_tiles.hpp"
 #include "ao2mo.hpp"
 #include "common/array_size.hpp"
 #include "runtime/execution.hpp"
@@ -58,9 +59,9 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
   rows.offsets.push_back(0);
   for (Index atom = 0; atom < Index(ao_.molecule().atoms.size()); ++atom)
     rows.offsets.push_back(checked_sum(rows.offsets.back(), select({atom})));
-  rows.partition(limit);
-  if (rows.index.size() != q) throw std::logic_error("Incomplete auxiliary atom map");
   select();
+  rows.partition(limit, fit_->shell_offsets());
+  if (rows.index.size() != q) throw std::logic_error("Incomplete auxiliary atom map");
   const bool disk = options.storage == DlpnoStorageMode::disk || rows.stats.logical > available - fixed;
   // A projected atom may need roughly twice the packed AO storage.
   const bool segmented = triples && rows.stats.logical > (available - fixed) / 4;
@@ -223,27 +224,17 @@ std::vector<double> CorrelationIntegrals::ovov(const Matrix& occ, const Matrix& 
       first < 0 || width <= 0 || first > v - width || !fit_->inverse_root().size() ||
       (cached && (cached->cols() != n * v || cached->rows() != fit_->inverse_root().rows())))
     throw std::invalid_argument("Invalid RI OVOV batch or factor dimensions");
+  if (!cached) return detail::RiTiles(*this, occ, virt, workers, width).ovov(first);
   std::vector<double> out(detail::checked_product(n * v, n * width));
   Eigen::Map<Matrix> k(out.data(), n * v, n * width);
-  if (cached) {
-    for (Index j = 0; j < n; ++j)
-      k.middleCols(j * width, width).noalias() =
-          cached->transpose() * cached->middleCols(j * v + first, width);
-  } else {
-    const Matrix right = factors(occ, virt.middleCols(first, width), workers);
-    for (Index a = 0; a < v; a += width) {
-      const Index count = std::min(width, v - a);
-      const Matrix left = factors(occ, virt.middleCols(a, count), workers);
-      for (Index i = 0; i < n; ++i)
-        k.middleRows(i * v + a, count).noalias() =
-            left.middleCols(i * count, count).transpose() * right;
-    }
-  }
+  for (Index j = 0; j < n; ++j)
+    k.middleCols(j * width, width).noalias() =
+        cached->transpose() * cached->middleCols(j * v + first, width);
   return out;
 }
 
 std::vector<Matrix> CorrelationIntegrals::pair_blocks(const Matrix& occ, const Matrix& virt,
-    const std::vector<Pair>& requests, int workers, Index tile_width) const {
+    const std::vector<Pair>& requests, int workers, Index tile_width, size_t cache_bytes) const {
   detail::validate_threads(workers);
   const Index n = occ.cols(), v = virt.cols(), a = ao_.overlap().rows();
   if (tile_width == 0) tile_width = v;
@@ -268,38 +259,31 @@ std::vector<Matrix> CorrelationIntegrals::pair_blocks(const Matrix& occ, const M
   for (auto& k : result) k.resize(v, v);
   if (fit_) {
     // Each off-diagonal tile pair supplies both occupied orientations.
-    // Visit the adjacent tile last to reuse it as the next right factor.
-    Matrix right;
+    detail::RiTiles tiles(*this, selected, virt, workers, tile_width, cache_bytes,
+                          fit_->inverse_root().rows());
     for (Index b = 0; b < v; b += tile_width) {
       const Index nb = std::min(tile_width, v - b);
-      if (!b) right = factors(selected, virt.leftCols(nb), workers);
-      const Index last = (v - 1) / tile_width * tile_width;
-      for (Index u = b;; u = u == b ? last : u - tile_width) {
-        const Index nu = std::min(tile_width, v - u);
-        Matrix extra;
-        if (u != b) extra = factors(selected, virt.middleCols(u, nu), workers);
-        const Matrix& left = u == b ? right : extra;
+      tiles.visit(b, false, [&](Index u, Index nu, const Matrix& left, const Matrix& right) {
         detail::parallel_ranges(requests.size(), workers, [&](auto first, auto end, int) {
           for (auto k = first; k < end; ++k) {
             const auto [i, j] = requests[k];
             result[k].block(u, b, nu, nb).noalias() =
                 left.middleCols(slot[i] * nu, nu).transpose() * right.middleCols(slot[j] * nb, nb);
-            if (u != b)
+            if (u == b) continue;
+            if (i == j)
+              result[k].block(b, u, nb, nu) = result[k].block(u, b, nu, nb).transpose();
+            else
               result[k].block(b, u, nb, nu).noalias() =
                   right.middleCols(slot[i] * nb, nb).transpose() * left.middleCols(slot[j] * nu, nu);
           }
         });
-        if (last == b) break;
-        if (u == b + tile_width) {
-          right = std::move(extra);
-          break;
-        }
-      }
+      });
     }
     return result;
   }
 
-  const detail::AoPairSource source(ao_);
+  detail::AoPairSource source(ao_);
+  source.cache_quartets(cache_bytes, workers);
   const auto& pairs = source.ao_pairs();
   std::vector<std::vector<size_t>> by_ket(columns.size());
   for (size_t k = 0; k < requests.size(); ++k) by_ket[slot[requests[k].second]].push_back(k);
@@ -314,9 +298,15 @@ std::vector<Matrix> CorrelationIntegrals::pair_blocks(const Matrix& occ, const M
         for (size_t k = 0; k < pairs.size(); ++k)
           triangle(pairs[k].first, pairs[k].second) = half(k, jb);
         for (const auto k : by_ket[jb / width]) {
-          const Index i = requests[k].first;
-          result[k].col(b + jb % width) =
-              detail::transform_ao_pair(triangle, occ.col(i), virt).transpose();
+          const auto [i, j] = requests[k];
+          const Index col = b + jb % width;
+          // For i == j each worker owns a lower column and the matching
+          // upper row. The diagonal belongs only to the column.
+          const Index start = i == j ? col : 0;
+          result[k].col(col).tail(v - start) =
+              detail::transform_ao_pair(triangle, occ.col(i), virt.rightCols(v - start)).transpose();
+          if (i == j && col + 1 < v)
+            result[k].row(col).tail(v - col - 1) = result[k].col(col).tail(v - col - 1).transpose();
         }
       }
     });

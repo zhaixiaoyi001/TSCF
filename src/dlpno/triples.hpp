@@ -3,6 +3,7 @@
 #pragma once
 
 #include "cc.hpp"
+#include "overlaps.hpp"
 #include "domains.hpp"
 #include "tscf/correlation_integrals.hpp"
 
@@ -87,7 +88,7 @@ struct TripleState {
 
 struct TriplesPlan {
   int workers;
-  size_t ri_rows, tile, bytes, disk_bytes, persistent, hot_bytes;
+  size_t eri_bytes, ri_rows, tile, bytes, disk_bytes, persistent, hot_bytes;
   bool spill_t, reuse;
   size_t iteration_bytes = 0;  // Excludes transient transformation panels.
 };
@@ -133,13 +134,14 @@ void classify_triples(std::vector<Triple>& triples, DlpnoTriplesSpace& space);
 // the other blocks in the sorted triple list. Missing neighbors contribute zero.
 Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& triples,
                        const std::vector<TripleState>& state, TripleStore& store, int current,
-                       const Matrix& t, double cutoff);
+                       const Matrix& t, double cutoff,
+                       const LocalOverlaps& overlaps = LocalOverlaps(0));
 
 // Iterates from generation zero and records diagnostics at the last evaluated
 // amplitudes. Requires nonempty, sorted triples and their matching states.
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& options,
                      DlpnoCcsdTResult& result, const ProgressCallback& progress,
-                     size_t memory = 0, size_t disk = 0);
+                     size_t memory = 0, size_t disk = 0, size_t overlap_budget = 0);
 
 }  // namespace tscf::detail
