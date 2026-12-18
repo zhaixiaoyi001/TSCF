@@ -2,6 +2,7 @@
 
 #include "progress_report.hpp"
 
+#include <cmath>
 #include <iomanip>
 #include <optional>
 #include <ostream>
@@ -114,14 +115,56 @@ struct FormatProgress {
     output << "done (" << event.elapsed_seconds << " s)" << std::endl;
   }
 
-  // Reports overlap conditioning and any AO directions removed.
+  // Reports spectral truncation separately from discarded Cholesky pivots.
   void operator()(const OverlapConditioning& event) const {
-    output << "overlap condition number = " << event.condition_number;
-    if (event.dropped > 0)
-      output << " (dropped " << event.dropped << " "
-             << (event.dropped > 1 ? "fns" : "fn") << " to reduce to "
-             << event.conditioned_number << ")";
+    // Missing full spectra and empty rejection sets have no numeric value.
+    const auto number = [&](std::optional<double> value) {
+      if (value && !std::isnan(*value)) output << *value;
+      else output << "N/A";
+    };
+    output << "overlap condition number = ";
+    number(event.condition_number);
+    output << ", orthogonalization = " << orthogonalization_name(event.selected)
+           << ", removed directions = " << event.dropped << '\n';
+    if (!event.fallback_reason.empty())
+      output << "Warning: Auto switched to PartialCholesky because " << event.fallback_reason
+             << ". Check relative energies for sensitivity to the overlap cutoff.\n";
+    if (!debug) return;
+    const auto flags = output.flags();
+    const auto precision = output.precision();
+    output << "AO overlap orthogonalization\n"
+           << "  Requested method          " << orthogonalization_name(event.requested)
+           << "\n  Selected method           " << orthogonalization_name(event.selected)
+           << "\n  Original dimension        " << event.dimension
+           << "\n  Retained dimension        " << event.dimension - event.dropped
+           << "\n  Removed directions        " << event.dropped
+           << "\n  Removed fraction          " << std::fixed << std::setprecision(2)
+           << 100.0 * event.dropped / event.dimension << '%' << std::scientific;
+    output << "\n  Minimum eigenvalue        ";
+    number(event.minimum);
+    output << "\n  Maximum eigenvalue        ";
+    number(event.maximum);
+    output << "\n  Original condition        ";
+    number(event.condition_number);
+    if (event.selected == OrthogonalizationMethod::partial_cholesky)
+      output << "\n  Removed pivots            " << event.dropped_pivots
+             << "\n  Subspace eigenvalues removed " << event.dropped - event.dropped_pivots
+             << "\n  Pivot subspace spectrum";
+    output << "\n  Effective cutoff          " << event.cutoff
+           << "\n  Largest rejected eigenvalue  ";
+    number(event.largest_rejected);
+    output << "\n  Smallest retained eigenvalue " << event.smallest_retained
+           << "\n  Retained condition        " << event.conditioned_number
+           << "\n  Orthogonality residual    " << event.residual
+           << "\n  Reorthogonalization       " << (event.reorthogonalized ? "Yes" : "No")
+           << "\n  Automatic fallback        "
+           << (event.fallback_reason.empty() ? "No" : event.fallback_reason)
+           << "\n  DiffSThresh               " << event.diff_s_thresh
+           << "\n  Fock precision cap        ";
+    number(event.fock_precision_cap);
     output << '\n';
+    output.flags(flags);
+    output.precision(precision);
   }
 
   // Reports SAD and incremental Fock milestones.

@@ -16,6 +16,11 @@ DlpnoOrbitals prepare_orbitals(const AoIntegrals& ao, const RhfResult& ref,
                               const DlpnoOptions& options, const ProgressCallback& progress,
                               std::array<Matrix, 3>* position);
 
+// Checks a nonempty retained domain Q = P X before Fock projection. Applies
+// one symmetric correction to both Q and X if needed. Throws with the first
+// PAO index and residual if the domain cannot be safely orthonormalized.
+void check_pao_orthogonality(Matrix& q, Matrix& x, Eigen::Index first_pao);
+
 // Solves a validated PAO domain on the calling thread. Triples need only
 // the virtual-space representation and may omit the AO coefficients.
 PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,

@@ -18,6 +18,17 @@ struct ScfCriteria {
   double tol_x = 5e-5;  // Largest occupied-space rotation, radians.
 };
 
+// Thresholds apply to the unit-diagonal molecular overlap. The residual
+// tolerance applies in the original AO metric.
+struct OrthogonalizationOptions {
+  OrthogonalizationMethod method = OrthogonalizationMethod::automatic;
+  double s_threshold = 1e-7;
+  double max_condition = 1e10;
+  double cholesky_threshold = 1e-8;
+  double orthogonality_tol = 1e-10;
+  double diff_s_thresh = 1e-6;  // -1 disables tighter direct Fock screening.
+};
+
 // Existing C++ callers can keep the shared relative energy and normalized
 // commutator threshold. Supplying criteria replaces that convergence test.
 struct RhfOptions {
@@ -29,6 +40,7 @@ struct RhfOptions {
   // use a private directory below scratch_directory, removed on return.
   std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
   std::filesystem::path scratch_directory = "tmp";
+  OrthogonalizationOptions orthogonalization;
 };
 
 // Owns the last SCF energy, orbitals, and density.

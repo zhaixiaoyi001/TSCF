@@ -181,6 +181,7 @@ add_library(tscf_objects OBJECT
     src/orbitals/orbitals.cpp
     src/rhf/fock.cpp
     src/rhf/rhf.cpp
+    src/rhf/orthogonalization.cpp
     src/runtime/execution.cpp
 )
 target_include_directories(tscf_objects
@@ -297,6 +298,8 @@ if(BUILD_TESTING)
     add_test(NAME ri_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         "-DRI_LIMIT=${tscf_ri_am}" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/ri_cli.cmake")
+    add_test(NAME orthogonalization_cli COMMAND ${CMAKE_COMMAND}
+        "-DTSCF=$<TARGET_FILE:TSCF>" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/orthogonalization_cli.cmake")
     add_test(NAME scf_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" -P "${CMAKE_CURRENT_SOURCE_DIR}/test/scf_cli.cmake")
     add_test(NAME dlpno_ccsd_cli COMMAND ${CMAKE_COMMAND}
@@ -305,7 +308,7 @@ if(BUILD_TESTING)
     add_test(NAME dlpno_triples_cli COMMAND ${CMAKE_COMMAND}
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_triples_cli.cmake")
-    set_tests_properties(grid dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
+    set_tests_properties(orthogonalization_cli grid dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
         ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)

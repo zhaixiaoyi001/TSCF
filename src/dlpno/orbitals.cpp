@@ -5,6 +5,7 @@
 #include "runtime/execution.hpp"
 
 #include "boys.hpp"
+#include "common/linalg.hpp"
 #include "common/step.hpp"
 #include "rhf/rhf_memory.hpp"
 
@@ -89,6 +90,8 @@ DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& r
       moments[k] = std::move(projected);
     }
     detail::optimize_boys(std::move(moments), options, result, progress, memory);
+    if (!(result.rotation.transpose() * result.rotation).isIdentity(1e-10))
+      throw std::runtime_error("Boys occupied rotation orthogonality check failed");
     localization.finish(DlpnoStep::Boundary::localization);
   }
   const auto projection = detail::checked_sum(checked_sum(retained, saved),
@@ -127,6 +130,16 @@ DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& r
 
 namespace detail {
 
+void check_pao_orthogonality(Matrix& q, Matrix& x, Index first_pao) {
+  try {
+    orthonormalize(q, nullptr, &x, 1e-12, "PAO");
+  } catch (const std::runtime_error& error) {
+    throw std::runtime_error(std::string(error.what()) + ", first PAO index " +
+        std::to_string(first_pao) + ", domain size " + std::to_string(x.rows()) +
+        ". Check PAOOverlapThresh.");
+  }
+}
+
 // Orthogonalizes one selected PAO set, then diagonalizes its projected Fock
 // matrix. The rectangular transform includes both normalization and rotation.
 PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,
@@ -156,9 +169,10 @@ PaoDomain solve_domain(const RhfResult& ref, const DlpnoOrbitals& orbitals,
   const double cutoff = std::max(orbitals.pao_overlap_thresh, noise);
   const Index rank = (solver.eigenvalues().array() >= cutoff).count();
   if (!rank) return result;
-  const Matrix x = solver.eigenvectors().rightCols(rank) *
-                   solver.eigenvalues().tail(rank).array().sqrt().inverse().matrix().asDiagonal();
-  const Matrix q = p * x;
+  Matrix x = solver.eigenvectors().rightCols(rank) *
+             solver.eigenvalues().tail(rank).array().sqrt().inverse().matrix().asDiagonal();
+  Matrix q = p * x;
+  check_pao_orthogonality(q, x, indices.front());
   solver.compute(q.transpose() * ref.orbital_energies.tail(nv).asDiagonal() * q);
   if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
     throw std::runtime_error("PAO Fock diagonalization failed");

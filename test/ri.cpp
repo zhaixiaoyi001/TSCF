@@ -2,6 +2,7 @@
 #include "tscf/correlation_integrals.hpp"
 #include "tscf/grid.hpp"
 #include "common/scratch.hpp"
+#include "common/linalg.hpp"
 #include "integrals/ao2mo.hpp"
 #include "integrals/packed_rows.hpp"
 #include "integrals/ri_tiles.hpp"
@@ -46,6 +47,39 @@ void grid(const AoIntegrals& ao) {
     const double error = (s - ao.overlap()).cwiseAbs().maxCoeff();
     std::cout << "Overlap error " << error << '\n';
     check(error < (fine ? 1e-8 : 1e-6), "grid overlap");
+  }
+}
+
+// Check the retained frame independently in the exact sum/difference
+// eigenbasis of a normalized two-function metric. This avoids cancellation
+// when directly multiplying the large inverse square roots by the metric.
+void near_dependent_metrics() {
+  for (double gap : {2.1e-8, 2.1e-10, 2.1e-12, 1e-15}) {
+    Matrix s = Matrix::Ones(2, 2);
+    s(0, 1) = s(1, 0) = 1 - gap;
+    // Evaluate Xᵀ S X by scaling the two analytic eigendirections.
+    const auto residual = [&](const Matrix& x) {
+      Matrix y(2, x.cols());
+      y.row(0) = std::sqrt((1 - s(0, 1)) / 2) * (x.row(0) - x.row(1));
+      y.row(1) = std::sqrt((1 + s(0, 1)) / 2) * (x.row(0) + x.row(1));
+      return (y.transpose() * y - Matrix::Identity(x.cols(), x.cols())).cwiseAbs().maxCoeff();
+    };
+    const auto [x, dual, rank, original, condition] = detail::gensqrtinv(s, false, 1e10);
+    check(x.cols() == (gap > 2e-10 ? 2 : 1) && condition <= 1e10 &&
+          residual(x) <= 1e-10, "near-dependent AO metric");
+    check((x.transpose() * dual).isIdentity(1e-10), "corrected AO dual frame");
+    // The molecular legacy settings must preserve the same eigenspace,
+    // including close to the condition limit where direct products lose digits.
+    OrthogonalizationOptions options;
+    options.method = OrthogonalizationMethod::canonical;
+    options.s_threshold = 0;
+    const auto [canonical, overlap] = detail::conditioning_orthogonalizer(s, options);
+    check(canonical.cols() == x.cols() && overlap.conditioned_number <= options.max_condition &&
+          residual(canonical) <= options.orthogonality_tol, "molecular legacy cutoff");
+    FitMetric info;
+    const Matrix w = whiten_metric(s, 1e-12, info);
+    check(w.rows() == (gap > 2e-12 ? 2 : 1) && residual(w.transpose()) <= 1e-8,
+          "near-dependent Coulomb metric");
   }
 }
 
@@ -392,6 +426,7 @@ int main() {
   const double x = 1.429936713982118, y = 1.1071752995432071;
   Molecule mol{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
   metric_failures();
+  near_dependent_metrics();
   grid(AoIntegrals({{{8, 0, 0, 0}}}, {"6-31g*"}));
   reference(mol, {"cc-pvdz", 84, 30, 142.05585774433717, 0.8359057008004771,
                   -0.201593839800423, -0.203933000760199});

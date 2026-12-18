@@ -7,6 +7,7 @@
 #include "common/workspace.hpp"
 #include "tscf/rhf.hpp"
 #include "fock.hpp"
+#include "residual.hpp"
 
 #include "common/array_size.hpp"
 #include "common/linalg.hpp"
@@ -26,6 +27,16 @@
 #include <stdexcept>
 
 namespace tscf {
+
+Matrix detail::occupied_residual(const Matrix& F, const Matrix& X, const Matrix& c_occ,
+                                 const Matrix& orbitals, Matrix& f_occ) {
+  // Coccᵀ S X = Uoccᵀ. Contract through the occupied index to avoid
+  // forming the AO commutator and projecting two dense square matrices.
+  f_occ.noalias() = X.transpose() * (F * c_occ);
+  const Matrix product = f_occ * orbitals.leftCols(c_occ.cols()).transpose();
+  return product - product.transpose();
+}
+
 namespace {
 
 constexpr unsigned diis_history = 5;
@@ -76,7 +87,7 @@ Matrix sad_factors(const AoIntegrals& ao, const Matrix& density) {
 // Measures the gradient of the current determinant and the proposed DIIS
 // step. Both MO frames are expressed in the retained orthonormal basis X.
 // The initial SAD density has no such frame, so call only from step two.
-void orbital_changes(const Matrix& F, const Matrix& X, const Matrix& current,
+void orbital_changes(const Matrix& f_occ, const Matrix& current,
                      const Eigen::MatrixXd& next, Eigen::Index occupied, ScfChanges& changes) {
   const auto virtuals = current.cols() - occupied;
   if (!occupied || !virtuals) return;
@@ -84,8 +95,6 @@ void orbital_changes(const Matrix& F, const Matrix& X, const Matrix& current,
   {
     // For real closed-shell orbital rotations dE/dx_ai = 4 F_ai. Use the
     // physical Fock operator before DIIS and the orbitals that generated D.
-    const Matrix c_occ = X * current.leftCols(occupied);
-    const Matrix f_occ = X.transpose() * (F * c_occ);
     const Matrix gradient = virt.transpose() * f_occ;
     if (!gradient.allFinite()) throw std::runtime_error("Nonfinite RHF orbital gradient");
     changes.orbital_gradient = 4 * gradient.cwiseAbs().maxCoeff();
@@ -124,11 +133,11 @@ std::size_t rhf_workspace_bytes(const AoIntegrals& integrals, const RhfOptions& 
   const std::size_t ao = integrals.overlap().rows();
   const auto square = detail::matrix_bytes(ao, ao);
   const auto vectors = detail::array_bytes<double>(checked_product(5, ao));
-  const auto conditioning = checked_sum(checked_product(6, square), vectors);
+  const auto conditioning = checked_sum(checked_product(8, square), vectors);
   const auto sad = checked_sum(checked_product(2, square), detail::sad_workspace_bytes(integrals));
 
-  // Allow for the overlap transforms, densities, Fock, and final coefficients,
-  // along with pairs of Fock and residual matrices held by DIIS.
+  // X, D, the density increment, F, the previous orbital frame and its
+  // occupied AO block, plus pairs of Fock and residual matrices in DIIS.
   const auto history = std::min<unsigned>(diis_history, options.max_iterations);
   const auto persistent = checked_product(6 + 2 * history, square);
   const auto shells = integrals.basis().size();
@@ -164,16 +173,21 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   const Matrix& H = integrals.core_hamiltonian();
   const double enuc = integrals.nuclear_repulsion();
   constexpr double epsilon = std::numeric_limits<double>::epsilon();
-  // Reuse the unused inverse transform storage for the previous MO frame.
-  // The two matrices have the same dimensions unless overlap directions drop.
-  auto [X, previous_orbitals, conditioned_overlap] =
-      detail::conditioning_orthogonalizer(S, 1.0 / epsilon, progress);
   RhfResult result;
   result.integral_mode = mode;
   result.occupied = integrals.electron_count() / 2;
-  if (result.occupied > X.cols())
-    throw std::invalid_argument("Orbital basis cannot accommodate " +
-                                std::to_string(result.occupied) + " occupied orbitals");
+  auto [X, overlap] =
+      detail::conditioning_orthogonalizer(S, options.orthogonalization, result.occupied);
+  const bool reduced = X.cols() < S.rows();
+  Matrix previous_orbitals;
+  // Screen direct J/K (only K for RI-J) using the spectrum before truncation.
+  // A failed full eigensolve leaves the minimum unknown even after pivoting.
+  if (mode != ScfIntegralMode::ri_jk && overlap.diff_s_thresh > 0 &&
+      (!std::isfinite(overlap.minimum) || overlap.minimum < overlap.diff_s_thresh))
+    overlap.fock_precision_cap = 1e-12;
+  if (progress) progress(overlap);
+  const double precision_limit = std::min(1e-3 / overlap.conditioned_number,
+                                          overlap.fock_precision_cap.value_or(1e-7));
 
   detail::RhfFock builder(integrals, options, base, progress);
   Matrix current_occupied;
@@ -184,7 +198,7 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
   Matrix D_diff = D;
   Matrix F = H;
   libint2::DIIS<Matrix> diis(3, diis_history);
-  const auto n2 = D.size();
+  const auto n2 = X.cols() * X.cols();
   bool reset_incremental = false;
   bool incremental_started = false;
   double next_reset_threshold = 0.0;
@@ -223,18 +237,22 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
       if (progress) progress(ScfStage::incremental_fock_reset);
     }
 
-    const double precision = std::min(std::min(1e-3 / conditioned_overlap, 1e-7),
+    const double precision = std::min(precision_limit,
                                       std::max(rms_error / 1e4, epsilon));
     F += builder.contribution(full_occupied ? D : D_diff, current_occupied, precision, progress);
     // D is per spin, so the electronic energy contracts D with H + F.
     ehf = D.cwiseProduct(H + F).sum();
     const double energy_change = ehf == 0.0 ? std::abs(last_energy)
                                              : std::abs((ehf - last_energy) / ehf);
-    Matrix commutator;
-    {
-      // F, D, and S are symmetric, so S * D * F is the transpose of F * D * S.
+    Matrix commutator, f_occ;
+    if (reduced && iter > 1) {
+      commutator = detail::occupied_residual(F, X, current_occupied, previous_orbitals, f_occ);
+    } else {
+      // SAD may have fractional occupations outside the retained space.
+      // Full-rank DIIS always uses the original AO residual.
       const Matrix FDS = F * D * S;
       commutator = FDS - FDS.transpose();
+      if (reduced) commutator = (X.transpose() * commutator * X).eval();
     }
     rms_error = commutator.norm() / n2;
     if (!std::isfinite(ehf) || !std::isfinite(energy_change) || !std::isfinite(rms_error))
@@ -254,13 +272,21 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
       changes.diis_error = 2 * commutator.cwiseAbs().maxCoeff();
       if (iter > 1) {
         changes.energy = std::abs(ehf - last_energy);
-        orbital_changes(F, X, previous_orbitals, solver.eigenvectors(), result.occupied, changes);
+        if (!reduced && result.occupied < X.cols()) {
+          const Matrix c_occ = X * previous_orbitals.leftCols(result.occupied);
+          f_occ.noalias() = X.transpose() * (F * c_occ);
+        }
+        orbital_changes(f_occ, previous_orbitals, solver.eigenvectors(), result.occupied, changes);
       }
       converged = iter > 1 && meets_criteria(*options.criteria, changes);
-      if (!converged && iter < options.max_iterations) previous_orbitals = solver.eigenvectors();
     } else {
       converged = energy_change <= options.convergence && rms_error <= options.convergence;
     }
+    // The occupied projection and DIIS inputs are no longer needed while
+    // constructing the new density and final MO coefficients.
+    f_occ.resize(0, 0);
+    commutator.resize(0, 0);
+    extrapolated.resize(0, 0);
     const bool final_iteration = converged || iter == options.max_iterations;
     // Density construction needs only occupied orbitals. Return the complete
     // retained space from the last diagonalization, including at the iteration cap.
@@ -270,7 +296,11 @@ RhfResult run_rhf(const AoIntegrals& integrals, const RhfOptions& options,
     Matrix density = occupied * occupied.transpose();
     D_diff = density - D;
     D.swap(density);
-    if (full_occupied && !final_iteration) current_occupied.swap(coefficients);
+    if (!final_iteration) {
+      if (full_occupied || reduced) current_occupied.swap(coefficients);
+      if (options.criteria) previous_orbitals = solver.eigenvectors();
+      else if (reduced) previous_orbitals = solver.eigenvectors().leftCols(result.occupied);
+    }
 
     result.energy = ehf + enuc;
     if (progress) {

@@ -6,6 +6,7 @@
 
 #include <Eigen/Eigenvalues>
 #include <cmath>
+#include <limits>
 #include <numeric>
 
 namespace tscf::detail {
@@ -47,12 +48,17 @@ struct Acceleration {
   void start(const Matrix& fock, double lowest) {
     Matrix h = -fock;
     h.diagonal().array() += lowest;
+    if (!h.allFinite() || h.diagonal().minCoeff() <= 0)
+      throw std::runtime_error("Invalid local triples preconditioner diagonal");
     const Vector scale = h.diagonal().array().sqrt().inverse();
     Eigen::SelfAdjointEigenSolver<Matrix> solver(scale.asDiagonal() * h * scale.asDiagonal(),
                                                  Eigen::EigenvaluesOnly);
-    if (solver.info() != Eigen::Success || !(solver.eigenvalues()[0] > 0))
+    if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
       throw std::runtime_error("Invalid occupied Fock spectrum for local triples");
     const double low = solver.eigenvalues().minCoeff(), high = solver.eigenvalues().maxCoeff();
+    // A numerically zero lower endpoint invalidates the Chebyshev bound.
+    if (low <= std::numeric_limits<double>::epsilon() * h.rows() * high)
+      throw std::runtime_error("Singular local triples preconditioned Fock spectrum");
     center = (low + high) / 2;
     radius = (high - low) / 2;
     step = 1 / center;
@@ -61,7 +67,10 @@ struct Acceleration {
 
   // Advances the normalized Chebyshev polynomial by one order.
   void advance() {
-    step = 1 / (center - radius * radius * step / (degree == 1 ? 2 : 4));
+    const double denominator = center - radius * radius * step / (degree == 1 ? 2 : 4);
+    if (!(denominator > 0) || !std::isfinite(denominator))
+      throw std::runtime_error("Unsafe local triples Chebyshev recurrence");
+    step = 1 / denominator;
     momentum = step * center - 1;
     ++degree;
   }

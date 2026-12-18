@@ -1,6 +1,7 @@
 // Closed-shell local CCSD driver. MP2 preparation and CC iteration have
 // separate histories, storage lifetimes and convergence tests.
 #include "common/step.hpp"
+#include "stability.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "cc.hpp"
 #include "domains.hpp"
@@ -151,10 +152,11 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
     if (!x.allFinite()) throw std::runtime_error("Nonfinite DLPNO-CCSD Jacobi trial");
     if (diis) {
       Vector trial = x;
+      const double jacobi_norm = error.norm();
       error *= 1e9;
       try {
         diis->extrapolate(trial, error);
-        if (trial.allFinite()) x.swap(trial);
+        if (safe_diis_step(trial, x, jacobi_norm)) x.swap(trial);
         else diis.emplace(1, history);
       } catch (const std::domain_error&) {
         diis.emplace(1, history);

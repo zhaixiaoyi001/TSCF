@@ -116,13 +116,21 @@ void set_scf_preset(const Input& input, Job& job, std::string name) {
   input.fail("unknown SCF convergence preset '" + name + "'");
 }
 
-// Reads positive finite decimal thresholds, including scientific notation.
+// Reads finite SCF thresholds. Only SThreshold allows zero.
 double scf_tolerance(const Input& input, const std::string& key, const std::string& value) {
   std::istringstream stream(value);
   stream.imbue(std::locale::classic());
   double x;
-  if (!(stream >> x) || !stream.eof() || !(x > 0) || !std::isfinite(x))
-    input.fail("expected a positive finite SCF threshold for " + key);
+  const bool absolute = key == "sthreshold";
+  const bool valid = (stream >> x) && stream.eof() && std::isfinite(x);
+  if (key == "diffsthresh") {
+    if (!valid || (x != -1 && x <= 0))
+      input.fail("expected -1 or a positive finite DiffSThresh");
+    return x;
+  }
+  if (!valid || (absolute ? x < 0 : x <= 0))
+    input.fail(absolute ? "expected a nonnegative finite SThreshold"
+                        : "expected a positive finite SCF threshold for " + key);
   return x;
 }
 
@@ -159,7 +167,26 @@ void read_scf(Input& input, Job& job) {
         input.fail("expected a value for SCF option '" + key + "'");
       const auto& value = tokens[i];
       auto& c = *job.rhf.criteria;
-      if (key == "convergence") {
+      auto& o = job.rhf.orthogonalization;
+      if (key == "orthogonalization") {
+        using Method = OrthogonalizationMethod;
+        if (value == "auto") o.method = Method::automatic;
+        else if (value == "symmetric") o.method = Method::symmetric;
+        else if (value == "canonical") o.method = Method::canonical;
+        else if (value == "partialcholesky") o.method = Method::partial_cholesky;
+        else input.fail("unknown orthogonalization method '" + value + "'");
+      } else if (key == "sthreshold") {
+        o.s_threshold = scf_tolerance(input, key, value);
+      } else if (key == "diffsthresh") {
+        o.diff_s_thresh = scf_tolerance(input, key, value);
+      } else if (key == "maxcondition") {
+        o.max_condition = scf_tolerance(input, key, value);
+        if (o.max_condition <= 1) input.fail("MaxCondition must exceed 1");
+      } else if (key == "choleskythreshold") {
+        o.cholesky_threshold = scf_tolerance(input, key, value);
+      } else if (key == "orthogonalitytol") {
+        o.orthogonality_tol = scf_tolerance(input, key, value);
+      } else if (key == "convergence") {
         set_scf_preset(input, job, value);
       } else if (key == "maxiter") {
         constexpr auto message = "SCF MaxIter must be a positive integer";

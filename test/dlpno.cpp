@@ -3,6 +3,8 @@
 #include "tscf/mp2.hpp"
 
 #include "dlpno/pairs.hpp"
+#include "dlpno/orbitals.hpp"
+#include "dlpno/stability.hpp"
 #include "dlpno/boys.hpp"
 #include <Eigen/QR>
 #include <random>
@@ -72,6 +74,55 @@ void boys_derivatives() {
   check(std::abs(detail::boys_hessian(m, g, x).cwiseProduct(y).sum() -
                  detail::boys_hessian(m, g, y).cwiseProduct(x).sum()) < 1e-10,
         "Boys Hessian symmetry");
+}
+
+// Distinguishes roundoff from an indefinite density and bounds finite DIIS
+// excursions even when the current iteration is nearly converged.
+void local_stability() {
+  detail::check_occupations(Eigen::Vector2d(-1e-18, 1e-3), "PNO");
+  detail::check_occupations(Eigen::Vector2d(-1e-18, 1e-20), "TNO", 1e-3);
+  rejects<std::runtime_error>([] {
+    detail::check_occupations(Eigen::Vector2d(-1e-8, 1e-3), "PNO");
+  });
+  const Eigen::VectorXd base = Eigen::Vector2d(0.1, 0.2);
+  check(detail::safe_diis_step(base, base, 0), "stationary DIIS");
+  check(detail::safe_diis_step(1.01 * base, base, 1e-3), "bounded DIIS");
+  check(!detail::safe_diis_step(2 * base, base, 1e-6), "unsafe finite DIIS");
+  check(!detail::safe_diis_step(base * std::numeric_limits<double>::infinity(), base, 1),
+        "nonfinite DIIS");
+}
+
+// Places one overlap eigenvalue just above the default cutoff and verifies
+// the corrected orbitals and the PAO transform used by triples together.
+void pao_conditioning() {
+  DlpnoOrbitals o;
+  o.pao_overlap_thresh = 1e-8;
+  o.paos = Matrix::Identity(3, 2);
+  o.paos(0, 1) = 1.0 - 1.01e-8;
+  o.paos(1, 1) = std::sqrt(1.0 - o.paos(0, 1) * o.paos(0, 1));
+  RhfResult ref;
+  ref.orbital_energies = Eigen::Vector3d(1, 2, 3);
+  const auto d = detail::solve_domain(ref, o, {0, 1}, false);
+  check(d.virtuals.cols() == 2 && (d.virtuals.transpose() * d.virtuals).isIdentity(1e-12),
+        "near-cutoff PAO orthogonality");
+  check(d.virtuals.isApprox(o.paos * d.transform, 1e-11), "corrected PAO transform");
+  check(d.energies.isApprox(Eigen::Vector2d(1, 2), 1e-12), "corrected PAO spectrum");
+
+  // Simulate loss of rank after the initial cutoff. A silent rank change
+  // would invalidate the retained domain dimensions.
+  Matrix q = Matrix::Ones(3, 2);
+  Matrix x = Matrix::Identity(2, 2);
+  try {
+    detail::check_pao_orthogonality(q, x, 7);
+  } catch (const std::runtime_error& error) {
+    const std::string_view message(error.what());
+    check(message.find("PAO orthogonality check failed") != std::string_view::npos &&
+          message.find("first PAO index 7") != std::string_view::npos &&
+          message.find("initial residual") != std::string_view::npos &&
+          message.find("tolerance") != std::string_view::npos, "PAO failure diagnostic");
+    return;
+  }
+  throw std::runtime_error("Expected rank-deficient PAO failure");
 }
 
 // Returns the indices of all normalized PAOs.
@@ -458,6 +509,8 @@ void small_molecules() {
 
 // Runs regressions and optionally reports one- and four-worker timings.
 int main(int argc, char** argv) {
+  local_stability();
+  pao_conditioning();
   pair_algebra();
   diagonal_density();
   small_molecules();

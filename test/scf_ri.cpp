@@ -5,12 +5,17 @@
 #include "integrals/basis_data.hpp"
 #include "integrals/ri_integrals.hpp"
 #include "rhf/fock.hpp"
+#include "rhf/residual.hpp"
+#include "common/linalg.hpp"
+#include "common/progress_report.hpp"
 
 #include <Eigen/Cholesky>
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <sstream>
 
 namespace {
 using namespace tscf;
@@ -48,6 +53,187 @@ RhfOptions strict_scf() {
   RhfOptions o;
   o.criteria = ScfCriteria{1e-12, 1e-11, 1e-10, 1e-10, 1e-9, 1e-9};
   return o;
+}
+
+// Exercises method selection, threshold equality, pivot embedding and
+// verification in the original metric independently of molecular integrals.
+void overlap_methods() {
+  using Method = OrthogonalizationMethod;
+  OrthogonalizationOptions o;
+  OverlapConditioning info{};
+  const auto solve = [&](const Matrix& s) {
+    auto [x, diagnostics] = detail::conditioning_orthogonalizer(s, o);
+    info = diagnostics;
+    check(info.conditioned_number <= o.max_condition && info.residual <= o.orthogonality_tol,
+          "retained metric diagnostics");
+    check((x.transpose() * s * x).isIdentity(1e-10), "original AO metric");
+    return x;
+  };
+  Matrix s = Matrix::Identity(3, 3);
+  s(0, 2) = s(2, 0) = 0.25;
+  const Matrix symmetric = solve(s);
+  check(info.selected == Method::symmetric && symmetric.isApprox(symmetric.transpose()),
+        "Lowdin transform");
+  o.s_threshold = info.minimum;
+  check(solve(s).cols() == 3, "inclusive absolute cutoff");
+  o.s_threshold = std::nextafter(info.minimum, 1.);
+  check(solve(s).cols() == 2 && info.selected == Method::canonical, "absolute cutoff");
+  o.s_threshold = 0;
+  o.max_condition = 1.5;
+  check(solve(s).cols() == 2, "condition cutoff");
+  o = {};
+  s(0, 2) = s(2, 0) = 1 - 1e-9;
+  check(solve(s).cols() == 2 && info.selected == Method::canonical, "near dependence");
+  s(0, 2) = s(2, 0) = 1;
+  s.row(0) *= 4;
+  s.col(0) *= 4;
+  check(solve(s).cols() == 2 && info.selected == Method::canonical &&
+        info.largest_rejected && info.smallest_retained > info.cutoff, "exact dependence");
+  s(0, 2) = s(2, 0) = std::nextafter(4., 5.);
+  check(solve(s).cols() == 2 && info.selected == Method::canonical, "roundoff dependence");
+  s(0, 2) = s(2, 0) = 4;
+  o.method = Method::partial_cholesky;
+  const Matrix x = solve(s);
+  check(info.dropped_pivots == 1 && !info.largest_rejected && info.fallback_reason.empty(),
+        "pivot removals are independent of spectral truncation");
+  check(info.selected == Method::partial_cholesky && x.cols() == 2 && x.row(2).isZero(),
+        "stable Cholesky pivot in original AO order");
+  check(std::abs(info.minimum) < 1e-12 &&
+        std::abs(info.maximum - 2) < 1e-12, "forced Cholesky subset spectrum");
+  o.method = Method::canonical;
+  check(solve(s).cols() == 2 && info.selected == Method::canonical, "forced canonical");
+  s(0, 2) = s(2, 0) = 5;
+  rejects([&] { solve(s); }, "Indefinite");
+  o.method = Method::partial_cholesky;
+  // Stop after the first pivot, hiding a negative eigenvalue in the
+  // unselected subspace. The original spectrum must still be checked.
+  Matrix bad = Matrix::Identity(3, 3);
+  bad(0, 1) = bad(1, 0) = bad(0, 2) = bad(2, 0) = 0.5;
+  bad(1, 2) = bad(2, 1) = -0.9;
+  o.cholesky_threshold = 0.8;
+  rejects([&] { solve(bad); }, "Indefinite");
+  s(0, 0) = 0;
+  rejects([&] { solve(s); }, "diagonal");
+  s(0, 0) = std::numeric_limits<double>::infinity();
+  rejects([&] { solve(s); }, "Invalid AO");
+  o.max_condition = 1;
+  rejects([&] { solve(s); }, "options");
+
+  o = {};
+  o.diff_s_thresh = 0;
+  rejects([&] { solve(bad); }, "options");
+
+  // A deliberately unattainable tolerance for a dense frame leaves an
+  // exactly representable one-pivot frame on the single Auto retry.
+  o = {};
+  o.orthogonality_tol = 1e-30;
+  o.cholesky_threshold = 0.99;
+  Matrix dense = Matrix::Identity(3, 3);
+  dense(0, 1) = dense(1, 0) = 0.25;
+  dense(0, 2) = dense(2, 0) = 0.3;
+  dense(1, 2) = dense(2, 1) = 0.4;
+  check(solve(dense).cols() == 1 && info.selected == Method::partial_cholesky &&
+        !info.fallback_reason.empty(), "verified Auto fallback");
+  std::ostringstream log;
+  detail::stream_progress(&log, false)(info);
+  check(log.str().find("Warning: Auto switched") != std::string::npos &&
+        log.str().find(info.fallback_reason) != std::string::npos, "normal fallback warning");
+  o.method = Method::symmetric;
+  rejects([&] { solve(dense); }, "Symmetric AO overlap");
+
+  Matrix q = Matrix::Identity(2, 2);
+  q(1, 0) = 1e-4;
+  const Matrix metric = Matrix::Identity(2, 2);
+  double error = 1;
+  check(detail::orthonormalize(q, &metric, nullptr, 1e-10, "AO", &error) &&
+        error <= 1e-10 && (q.transpose() * q).isIdentity(1e-10), "symmetric correction");
+}
+
+// Compare the factored residual with explicit AO projection away from
+// self-consistency, where sign, scale and orbital ordering are observable.
+void projected_residual(const AoIntegrals& ao) {
+  OrthogonalizationOptions o;
+  o.s_threshold = 0.1;
+  const Matrix& s = ao.overlap();
+  const Matrix& f = ao.core_hamiltonian();
+  const auto x = detail::conditioning_orthogonalizer(s, o).x;
+  const Eigen::Index occupied = ao.electron_count() / 2;
+  Matrix u = Matrix::Identity(x.cols(), x.cols());
+  u(0, 0) = u(occupied, occupied) = 0.8;
+  u(occupied, 0) = 0.6;
+  u(0, occupied) = -0.6;
+  const Matrix c = x * u.leftCols(occupied);
+  const Matrix d = c * c.transpose();
+  const Matrix fds = f * d * s;
+  const Matrix expected = x.transpose() * (fds - fds.transpose()) * x;
+  Matrix projected;
+  const Matrix actual = detail::occupied_residual(f, x, c, u, projected);
+  check(expected.norm() > 1e-4 && actual.isApprox(expected, 1e-11), "occupied residual");
+  check(projected.isApprox((x.transpose() * f * x) * u.leftCols(occupied), 1e-11),
+        "occupied gradient projection");
+}
+
+// Exercise direct requests after removing the eigenvalues that trigger the cap.
+void screening(const AoIntegrals& ao, RhfOptions o) {
+  const bool direct = o.integrals.mode != Mode::ri_jk;
+  o.orthogonalization.s_threshold = 0.1;
+  for (double threshold : {-1., 1e-6, 0.05}) {
+    o.orthogonalization.diff_s_thresh = threshold;
+    const bool capped = direct && threshold == 0.05;
+    bool reported = false;
+    std::vector<double> requests;
+    const auto hf = run_rhf(ao, o, [&](const ProgressEvent& event) {
+      if (const auto* info = std::get_if<OverlapConditioning>(&event)) {
+        reported = true;
+        check(info->minimum < 0.05 && info->smallest_retained >= 0.1 &&
+              info->fock_precision_cap.has_value() == capped, "pre-truncation trigger");
+      }
+      if (const auto* p = std::get_if<FockPrecision>(&event)) requests.push_back(p->requested);
+    });
+    check(reported && hf.converged && requests.empty() == !direct, "direct Fock events");
+    if (!direct) continue;
+    if (capped) {
+      check(*std::max_element(requests.begin(), requests.end()) == 1e-12, "direct Fock cap");
+      check(*std::min_element(requests.begin(), requests.end()) < 1e-12, "adaptive tightening");
+    } else {
+      check(requests.front() == 1e-7, "uncapped Fock tolerance");
+    }
+  }
+}
+
+// Compare parallel H2 molecules 100 angstrom apart with twice the isolated
+// energy. PySCF references use the bundled basis in the same subspace.
+void separated_hydrogen(const AoIntegrals& monomer) {
+  constexpr double d = 100 / 0.529177210903;
+  const Molecule pair{{{1, 0, 0, 0}, {1, 0, 0, 1.4}, {1, d, 0, 0}, {1, d, 0, 1.4}}};
+  const AoIntegrals dimer(pair, {"cc-pvdz"});
+  for (bool reduced : {false, true}) {
+    auto o = strict_scf();
+    if (reduced) o.orthogonalization.s_threshold = 0.1;
+    const auto a = run_rhf(monomer, o);
+    const auto ab = run_rhf(dimer, o);
+    check(a.converged && ab.converged && a.coefficients.cols() == (reduced ? 8 : 10) &&
+          ab.coefficients.cols() == 2 * a.coefficients.cols(), "separated H2 rank");
+    near(a.energy, -1.128709448980, "PySCF H2 RHF");
+    near(ab.energy, 2 * a.energy, "separated RHF");
+    const double mp2 = a.energy + run_mp2(monomer, a).energy;
+    const double combined = ab.energy + run_mp2(dimer, ab).energy;
+    check(std::abs(mp2 - (reduced ? -1.150916715597 : -1.155088688268)) < 1e-8,
+          "PySCF H2 MP2");
+    check(std::abs(combined - 2 * mp2) < 1e-8, "separated MP2");
+  }
+}
+
+// Both convergence interfaces must preserve the electron count after pruning.
+void reduced_reference(const AoIntegrals& ao) {
+  auto o = strict_scf();
+  o.orthogonalization.s_threshold = 0.1;
+  for (int i = 0; i < 2; ++i) {
+    const auto hf = run_rhf(ao, o);
+    check(hf.converged && hf.coefficients.cols() < ao.overlap().rows(), "reduced reference");
+    near(2 * hf.density.cwiseProduct(ao.overlap()).sum(), ao.electron_count(), "electron count");
+    o.criteria.reset();
+  }
 }
 
 // Selects a fitting method and auxiliary basis for a strict RHF reference.
@@ -294,6 +480,21 @@ int main() {
     storage(h2, o, suite.path());
   }
   const AoIntegrals ao(water, {"cc-pvdz"}, 2);
+  overlap_methods();
+  separated_hydrogen(hydrogen);
+  for (const auto& options : {strict_scf(), j, jk}) screening(hydrogen, options);
+  projected_residual(ao);
+  reduced_reference(ao);
+  for (auto options : {j, jk}) {
+    options.orthogonalization.s_threshold = 0.1;
+    // Oxygen def2/J exceeds the f-shell build profile.
+    const auto& system = options.integrals.mode == Mode::ri_j ? hydrogen : ao;
+    const auto reduced = run_rhf(system, options);
+    check(reduced.converged && reduced.coefficients.cols() < system.overlap().rows(),
+          "reduced fitted RHF");
+    near(2 * reduced.density.cwiseProduct(system.overlap()).sum(), system.electron_count(),
+         "reduced fitted electron count");
+  }
   const auto hf = run_rhf(ao, jk);
   check(hf.converged && hf.integral_mode == Mode::ri_jk, "RI-JK reference");
   near(hf.energy, -76.026787275615, "water RI-JK");

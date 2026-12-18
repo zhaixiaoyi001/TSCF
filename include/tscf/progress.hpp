@@ -6,6 +6,7 @@
 #include <optional>
 #include <variant>
 #include <string>
+#include <string_view>
 
 namespace tscf {
 
@@ -48,10 +49,35 @@ struct ShellPairsCompleted {
 struct SchwarzBoundsStarted { int kernel; };
 struct SchwarzBoundsCompleted { double elapsed_seconds; };
 
+// Molecular AO overlap policy and diagnostics for the normalized spectrum.
+enum class OrthogonalizationMethod { automatic, symmetric, canonical, partial_cholesky };
+
+// Returns the input spelling for progress reports and errors.
+inline const char* orthogonalization_name(OrthogonalizationMethod method) {
+  switch (method) {
+    case OrthogonalizationMethod::automatic: return "Auto";
+    case OrthogonalizationMethod::symmetric: return "Symmetric";
+    case OrthogonalizationMethod::canonical: return "Canonical";
+    case OrthogonalizationMethod::partial_cholesky: return "PartialCholesky";
+  }
+  return "Unknown";
+}
+
 struct OverlapConditioning {
   double condition_number;
   double conditioned_number;
   std::size_t dropped;
+  OrthogonalizationMethod requested{}, selected{};
+  std::size_t dimension{};
+  double minimum{}, maximum{}, cutoff{}, residual{};
+  bool reorthogonalized{};
+  // Spectral boundaries refer to the pivot submatrix for PartialCholesky.
+  std::size_t dropped_pivots{};
+  double smallest_retained{};
+  std::optional<double> largest_rejected;
+  std::string_view fallback_reason{};
+  double diff_s_thresh{};
+  std::optional<double> fock_precision_cap;
 };
 
 // SCF fitting is independent of the subsequent correlation integral choice.

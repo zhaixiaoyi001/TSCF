@@ -1,6 +1,7 @@
 // Local triples driver. Retained CC edges determine the occupied graph.
 // Each pass rebuilds its PAO, fitting and natural-orbital spaces independently.
 #include "common/step.hpp"
+#include "stability.hpp"
 #include "common/workspace.hpp"
 #include "pass_progress.hpp"
 #include "triples.hpp"
@@ -100,17 +101,21 @@ void select_tnos(Triple& p, const PaoDomain& domain, const PairGraph& graph,
     p.energies = domain.energies;
   } else {
     Matrix density = Matrix::Zero(rank, rank);
+    double source_scale = 0;
     for (int u = 0; u < 3; ++u) {
       const auto& q = graph.get(p.key[u], p.key[(u + 1) % 3]);
       Matrix local;
       if (densities.empty()) local = pair_density(cc.doubles[q.id], q.i == q.j);
       const Matrix& d = densities.empty() ? local : densities[q.id];
+      source_scale = std::max(source_scale, d.cwiseAbs().maxCoeff());
       const Matrix s = domain.virtuals.transpose() * q.coefficients;
       density.noalias() += (1.0 / 3) * s * d * s.transpose();
     }
+    if (!density.allFinite()) throw std::runtime_error("Nonfinite TNO density");
     Eigen::SelfAdjointEigenSolver<Matrix> solver(density);
     if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
       throw std::runtime_error("Triples density eigensolve failed");
+    check_occupations(solver.eigenvalues(), "TNO", source_scale);
     rank = std::max<Index>(minimum, (solver.eigenvalues().array() >= cutoff).count());
     const Matrix u = solver.eigenvectors().rightCols(rank);
     solver.compute(u.transpose() * domain.energies.asDiagonal() * u);

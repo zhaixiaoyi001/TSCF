@@ -1,5 +1,6 @@
 // Coupled local MP2 Jacobi iterations with optional packed-vector DIIS.
 #include "common/step.hpp"
+#include "stability.hpp"
 #include "pairs.hpp"
 #include "overlaps.hpp"
 #include "runtime/dynamic.hpp"
@@ -169,9 +170,9 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
       } catch (const std::domain_error&) {
         trial.setConstant(std::numeric_limits<double>::quiet_NaN());
       }
-      if (!trial.allFinite()) {
+      if (!safe_diis_step(trial, x, relaxation * result.residual)) {
         diis.emplace(1, history);
-        trial = x + step / scale;
+        trial = x + (relaxation / scale) * step;
       }
     }
     // Preserve fixed weak amplitudes exactly under DIIS roundoff.

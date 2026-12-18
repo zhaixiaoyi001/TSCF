@@ -311,6 +311,78 @@ ctest --test-dir build-ri --output-on-failure
 
 ## Convergence
 
+### Molecular AO orthogonalization
+
+All RHF references, including those for correlation calculations, use these
+defaults. Method names and option keys are case insensitive.
+
+```text
+%SCF
+    Orthogonalization Auto
+    SThreshold 1e-7
+    DiffSThresh 1e-6
+    MaxCondition 1e10
+    CholeskyThreshold 1e-8
+    OrthogonalityTol 1e-10
+%end
+```
+
+TSCF scales the overlap to unit diagonal. For dimension N and largest
+eigenvalue λmax, the effective cutoff is
+τ = max(SThreshold, λmax / MaxCondition, ε N λmax), where ε is double
+precision machine epsilon. All thresholds must be finite. Only `SThreshold`
+can be zero, and `MaxCondition` must exceed one.
+
+- `Symmetric` keeps all functions using the Löwdin inverse square root. It
+  requires every eigenvalue to reach τ.
+- `Canonical` keeps eigenvectors with eigenvalues ≥ τ. Use it to control
+  the retained space directly through the spectral cutoff.
+- `PartialCholesky` selects AO functions by pivoting until the largest
+  remaining diagonal is at most `CholeskyThreshold`, then applies the
+  canonical cutoff to that submatrix.
+- `Auto` uses Symmetric for a safe full spectrum and Canonical for small
+  eigenvalues below τ, including exact zeros and negative values within
+  ε N λmax of zero. It retries once with PartialCholesky only if the full
+  eigensolve or orthogonality check fails. Explicit methods never switch.
+  Clearly indefinite overlaps and insufficient occupied ranks are errors.
+
+When the smallest normalized overlap eigenvalue **before truncation** is
+below `DiffSThresh` (default 1e-6), or the full eigensolve fails, RHF limits
+the density-weighted direct Fock screening tolerance to 1e-12. Stricter
+adaptive tolerances still apply. This affects direct J and K, or only K for
+RI-J. RI-JK, atomic SAD, auxiliary fitting and correlation integrals retain
+their own settings. Use a finite positive threshold. Set `DiffSThresh -1`
+to disable the extra cap.
+
+For reaction energies, use the same thresholds for every species and repeat
+with a smaller `SThreshold`. Compare retained ranks and energy differences,
+especially if Auto warns of a fallback. Pivot selection can change the
+retained space even at equal rank. In debug output, the cutoff and retained
+and rejected eigenvalue boundaries for PartialCholesky describe the pivot
+submatrix.
+See the [overlap validation results](test/overlap-validation.md) for a water
+dimer comparison and a reduced-rank H₂ separation test.
+
+TSCF checks max|XᵀSX − I| in the original AO metric against
+`OrthogonalityTol`. If necessary it recomputes the residual with compensated
+products, applies one symmetric correction and verifies the result. Use
+`debug` to inspect the spectrum, retained rank, cutoff, condition numbers,
+residual and correction status.
+
+Removing directions can reduce the virtual space and change correlation
+energies. The retained space must accommodate all occupied orbitals.
+Atomic SAD, PAO and RI cutoffs are independent. To reproduce the previous
+relative cutoff for normalized AOs, use the following settings.
+
+```text
+%SCF
+    Orthogonalization Canonical
+    SThreshold 0
+    MaxCondition 1e10
+    OrthogonalityTol 1e-10
+%end
+```
+
 ### SCF convergence
 
 The CLI uses `NormalSCF` for HF and RHF, `VeryTightSCF` for post-HF methods
@@ -356,7 +428,7 @@ of atomic densities (SAD) has no molecular orbital frame.
 
 - `TolE` limits the absolute change in total energy (Eh).
 - `TolRMSP` and `TolMaxP` limit the RMS and maximum absolute changes in the spin-summed atomic orbital (AO) density P.
-- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF.
+- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF at full rank. After pruning, DIIS and the convergence test use Xᵀ(FPS − SPF)X in the retained orthonormal basis. After the initial SAD step, TSCF constructs this residual from the occupied orbitals and reuses XᵀFCocc for the orbital gradient.
 - `TolG` limits the largest absolute orbital gradient component (Eh). TSCF uses gₐᵢ = 4Fₐᵢ in the molecular orbital basis before DIIS extrapolation.
 - `TolX` limits the largest principal angle (radians) between the current and proposed occupied subspaces. It ignores sign changes and rotations within either subspace.
 
@@ -413,6 +485,7 @@ For standalone MP2, place individual overrides after the preset.
 - `LocOptimizer Auto` starts with up to 12 Jacobi sweeps and switches to matrix-free trust-region steps for slow cases. `LocOptimizer Jacobi` keeps cyclic sweeps with periodic extrapolation. `LocOptimizer TrustRegion` starts with the second-order solver. All modes count outer steps, including verification sweeps, against `LocMaxIter`.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
+- Before projecting the Fock matrix, TSCF checks the largest absolute entry of QᵀQ − I for each retained PAO domain. If it exceeds 1e-12, TSCF applies one symmetric reorthogonalization and checks again. If the retained metric is numerically singular or the check still fails, the CLI stops and reports the first zero-based PAO index, domain size, retained rank, residual and tolerance on standard error.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
 - `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
 
@@ -608,11 +681,13 @@ the job's scratch directory on normal exit and on handled calculation errors.
 <summary>Integral algorithms and memory requirements by method</summary>
 
 - **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number in `debug` mode.
+- **Metric conditioning** uses [adaptive AO orthogonalization](#molecular-ao-orthogonalization) for RHF. RI factors independently use a maximum absolute residual of 1e-8 for WVWᵀ − I, with compensated products, symmetric correction and verification when needed.
 - **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
 - **RI-JK** caches whitened factors Bₚ. For the first exchange build, TSCF factors the fractional SAD density by atom as D = W Wᵀ and sums (Bₚ W)(Bₚ W)ᵀ. If an atomic block cannot be factored to roundoff, it evaluates Bₚ D Bₚᵀ directly. Subsequent builds use the occupied orbitals in place of W.
 - **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes or spill the cache. It releases the cache before measuring the correlation budget.
 - **Four-center correlation** can reuse a packed AO integral cache when it fits in the remaining workspace and occupies at most 64 MiB. With P = N(N + 1)/2 unique AO pairs, the cache costs 8 × P(P + 1)/2 bytes. Larger jobs generate screened shell quartets on demand.
 - **MP2** batches the AO-to-MO transformation. When it reduces the number of four-center integral passes, each worker contracts the bra occupied index immediately and accumulates (iμ|jb). RI-MP2 budgets the metric solve, factor construction and output batches separately. If the full factors do not fit, each batch reuses its diagonal factor and passes the next factor to the following batch. Workspace estimates exclude library buffers and process overhead.
+- **Local orbital checks** verify the Boys rotation to 1e-10 and reject negative PNO or TNO occupations beyond a scale-dependent roundoff tolerance. Local MP2 and CCSD discard unstable DIIS history and fall back to the Jacobi trial when extrapolation is nonfinite or exceeds 100 times the current Jacobi step plus a roundoff allowance. Iterative triples check the preconditioned Fock spectrum before starting Chebyshev acceleration.
 - **Local MP2 and iterative triples** cache overlaps between coupled orbital spaces within the available workspace, up to 64 MiB per solver. Missing overlaps are computed on demand. Local MP2 can reuse the Boys position integrals during dipole screening.
 - **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
 - **RI-DLPNO** keeps the full Coulomb metric (8 × Q² bytes for Q auxiliary functions) in memory. Packed three-center rows cost 8 × Q × N(N + 1)/2 bytes for N AOs. The disk path builds rows directly in atom order, targets 32 MiB transfers and uses a bounded least-recently-used cache. Local MP2 and CCSD share the rows and reuse the metric factor within each fitting domain. Local MP2 can use the released metric solver workspace to retain RI factor tiles. Auto can migrate rows to disk if later stages need more workspace.

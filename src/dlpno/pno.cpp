@@ -1,5 +1,6 @@
 // Builds natural orbitals and semicanonical starting data for one MP2 pair.
 #include "pairs.hpp"
+#include "stability.hpp"
 
 #include <Eigen/Eigenvalues>
 #include <cmath>
@@ -51,6 +52,7 @@ PnoPair truncate_pair(const Matrix& t, Eigen::Index i, Eigen::Index j, const Mat
   p.j = j;
   Eigen::SelfAdjointEigenSolver<Matrix> solver;
   diagonalize(solver, pair_density(t, options.prepare_cc && i == j));
+  check_occupations(solver.eigenvalues(), "PNO");
   p.occupations = solver.eigenvalues().reverse();
   Eigen::Index rank = energies.size();
   if (!options.retain_all_pnos) {
