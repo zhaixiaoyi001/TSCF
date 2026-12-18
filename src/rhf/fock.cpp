@@ -12,7 +12,8 @@ namespace {
 // Reserves the metric, solver, contraction workspaces and disk metadata.
 // Generation and iteration reuse the remaining budget at different times.
 ScfFitPlan plan_cache(size_t budget, size_t fixed, size_t n, size_t aux, size_t rows,
-                      size_t pairs, int threads, bool jk, size_t& peak) {
+                      size_t pairs, int threads, bool jk, size_t response_bytes,
+                      bool& cache_response, size_t& peak) {
   // Each worker reduces J in packed order and holds its own exchange
   // accumulator. JK also needs an expanded factor and a half transform.
   const auto row = array_bytes<double>(pairs);
@@ -37,8 +38,12 @@ ScfFitPlan plan_cache(size_t budget, size_t fixed, size_t n, size_t aux, size_t 
                                std::max<size_t>(1, scratch_io_block_bytes / column)});
   const auto count = disk ? std::min({rows, remaining / row,
       std::max<size_t>(1, scratch_io_block_bytes / row)}) : rows;
-  peak = std::max(peak, checked_sum(reserved, std::max(checked_product(width, column),
-                                                      disk ? checked_product(count, row) : 0)));
+  // Generation panels are gone when Davidson starts. A disk-backed
+  // build still needs its read buffer alongside any occupied transforms.
+  const auto read_buffer = disk ? checked_product(count, row) : 0;
+  cache_response = response_bytes && response_bytes <= remaining - read_buffer;
+  const auto iteration = read_buffer + (cache_response ? response_bytes : 0);
+  peak = std::max(peak, checked_sum(reserved, std::max(checked_product(width, column), iteration)));
   return {disk, workers, cache, width, count, 0};
 }
 
@@ -72,7 +77,10 @@ RhfFock::RhfFock(const AoIntegrals& ao, const RhfOptions& options, size_t base,
   const auto contractions = checked_sum(array_bytes<double>(checked_product(3, aux)),
                                    checked_product(4, matrix_bytes(n, n)));
   const auto fixed = checked_sum(common, checked_sum(matrix_bytes(info.rank, aux), contractions));
-  plan_ = plan_cache(options.memory_bytes, fixed, n, aux, rows_, pairs_, ao.threads(), jk, peak);
+  const auto response_bytes = jk && options.optimizer != ScfOptimizer::diis
+      ? matrix_bytes(checked_product(checked_sum(rows_, 1), n), ao.electron_count() / 2) : 0;
+  plan_ = plan_cache(options.memory_bytes, fixed, n, aux, rows_, pairs_, ao.threads(), jk,
+                     response_bytes, cache_response_, peak);
   if (progress) progress(MemoryEstimate{MemoryStage::rhf, ao.retained_memory_bytes(), peak,
                                         plan_.disk ? plan_.cache_bytes : 0});
 
@@ -128,11 +136,20 @@ void RhfFock::visit(Work work) {
 }
 
 std::pair<Matrix, Matrix> RhfFock::fitted_terms(const Matrix& d, const Matrix& occ, double precision,
-                                                const ProgressCallback& progress) {
+                                                const ProgressCallback& progress,
+                                                const Matrix* tangent) {
   const auto n = ao_.overlap().rows();
-  if (mode_ == ScfIntegralMode::four_center || d.rows() != n || d.cols() != n || !d.allFinite() ||
+  if ((tangent && (tangent->rows() != n || tangent->cols() != occ.cols())) ||
+      mode_ == ScfIntegralMode::four_center || d.rows() != n || d.cols() != n || !d.allFinite() ||
       (occ.size() && (occ.rows() != n || occ.cols() > n || !occ.allFinite())))
     throw std::invalid_argument("Invalid fitted RHF density or orbitals");
+  const bool cache = tangent && cache_response_ && occ.cols() == ao_.electron_count() / 2;
+  const bool reuse = cache && response_frame_.cols() == occ.cols() && response_frame_ == occ;
+  if (cache && !reuse) {
+    // Commit the key only after all parallel work and scratch reads succeed.
+    response_frame_.resize(0, 0);
+    half_transforms_.resize(rows_ * n, occ.cols());
+  }
   const ScopedThreads scope(plan_.workers);
   const bool jk = mode_ == ScfIntegralMode::ri_jk;
   Eigen::VectorXd packed(pairs_);
@@ -172,8 +189,20 @@ std::pair<Matrix, Matrix> RhfFock::fitted_terms(const Matrix& d, const Matrix& o
       for (auto r = begin; r < end; ++r) {
         unpack(block.row(r).data(), w.factor);
         if (occ.size()) {
-          w.transformed.noalias() = w.factor * occ;
-          w.exchange.noalias() += w.transformed * w.transformed.transpose();
+          if (!reuse) w.transformed.noalias() = w.factor * occ;
+          if (tangent) {
+            // Accumulate one cross term. Symmetrization supplies its transpose.
+            w.derivative.noalias() = w.factor * *tangent;
+            if (cache) {
+              auto half = half_transforms_.middleRows((first + r) * n, n);
+              if (!reuse) half = w.transformed;
+              w.exchange.noalias() += half * w.derivative.transpose();
+            } else {
+              w.exchange.noalias() += w.transformed * w.derivative.transpose();
+            }
+          } else {
+            w.exchange.noalias() += w.transformed * w.transformed.transpose();
+          }
         } else {
           // The atomic SAD sum can have fractional occupations.
           w.transformed.noalias() = w.factor * d;
@@ -182,6 +211,7 @@ std::pair<Matrix, Matrix> RhfFock::fitted_terms(const Matrix& d, const Matrix& o
       }
     });
   });
+  if (cache && !reuse) response_frame_ = occ;
   auto& sum = work_.front();
   for (size_t i = 1; i < work_.size(); ++i) {
     sum.coulomb += work_[i].coulomb;
@@ -190,7 +220,7 @@ std::pair<Matrix, Matrix> RhfFock::fitted_terms(const Matrix& d, const Matrix& o
   Matrix j(n, n), k;
   unpack(sum.coulomb.data(), j);
   if (jk) {
-    k = 0.5 * (sum.exchange + sum.exchange.transpose());
+    k = (tangent ? 1. : .5) * (sum.exchange + sum.exchange.transpose());
   } else {
     k = ao_.rhf_exchange_contribution(d, precision, plan_.workers, progress);
     k *= -1;
@@ -199,13 +229,13 @@ std::pair<Matrix, Matrix> RhfFock::fitted_terms(const Matrix& d, const Matrix& o
 }
 
 Matrix RhfFock::contribution(const Matrix& d, const Matrix& occ, double precision,
-                             const ProgressCallback& progress) {
+                             const ProgressCallback& progress, const Matrix* tangent) {
   const auto start = omp_get_wtime();
   Matrix result;
   if (mode_ == ScfIntegralMode::four_center) {
     result = ao_.rhf_fock_contribution(d, precision, progress);
   } else {
-    const auto [j, k] = fitted_terms(d, occ, precision, progress);
+    const auto [j, k] = fitted_terms(d, occ, precision, progress, tangent);
     result = 2 * j - k;
   }
   seconds_ += omp_get_wtime() - start;

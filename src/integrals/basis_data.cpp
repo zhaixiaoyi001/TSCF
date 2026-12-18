@@ -21,14 +21,13 @@ namespace {
 
 constexpr std::string_view angular_labels = "spdfghijklmno";
 
-// Resolves the environment override, then the installed and
-// configured basis paths.
+// Checks the environment override and installation before using the source tree.
 std::filesystem::path basis_directory() {
   if (const char* directory = std::getenv("TSCF_BASIS_DIR"); directory && *directory)
     return directory;
   if (std::filesystem::is_directory(TSCF_INSTALL_BASIS_DIR))
     return TSCF_INSTALL_BASIS_DIR;
-  return MP2_BASIS_DIR;
+  return TSCF_SOURCE_BASIS_DIR;
 }
 
 // Normalizes case for basis names and Gaussian94 labels.

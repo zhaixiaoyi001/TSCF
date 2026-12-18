@@ -188,6 +188,17 @@ void read_scf(Input& input, Job& job) {
         o.orthogonality_tol = scf_tolerance(input, key, value);
       } else if (key == "convergence") {
         set_scf_preset(input, job, value);
+      } else if (key == "optimizer") {
+        if (value == "auto") job.rhf.optimizer = ScfOptimizer::automatic;
+        else if (value == "diis") job.rhf.optimizer = ScfOptimizer::diis;
+        else if (value == "trah") job.rhf.optimizer = ScfOptimizer::trah;
+        else input.fail("SCF Optimizer must be Auto, DIIS or TRAH");
+      } else if (key == "autotrahiter" || key == "autotrahninter") {
+        const int n = parse_integer<int>(input, value, "Expected integer AutoTRAH setting");
+        if (n < (key == "autotrahiter" ? 1 : 2)) input.fail("Invalid " + key);
+        (key == "autotrahiter" ? job.rhf.auto_trah_iter : job.rhf.auto_trah_ninter) = n;
+      } else if (key == "autotrahtol") {
+        job.rhf.auto_trah_tol = scf_tolerance(input, key, value);
       } else if (key == "maxiter") {
         constexpr auto message = "SCF MaxIter must be a positive integer";
         job.rhf.max_iterations = parse_integer<int>(input, value, message);

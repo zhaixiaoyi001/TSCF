@@ -228,6 +228,13 @@ struct FormatProgress {
     }
     output << std::fixed << std::setprecision(5) << std::setw(11) << event.elapsed_seconds
            << '\n' << std::flush;
+    output << "  Fock builds=" << event.fock_builds << std::scientific;
+    if (event.iteration > 1) output << " |g|=" << event.gradient_norm;
+    if (event.slope) output << " b=" << *event.slope << " R=" << *event.improvement;
+    if (!event.trah_reason.empty()) output << " TRAH entry=" << event.trah_reason;
+    if (event.trust_radius) output << " radius=" << event.trust_radius;
+    if (event.rejected) output << " rejected";
+    output << '\n';
     output.flags(flags);
     output.precision(digits);
   }

@@ -20,7 +20,7 @@ string(CONCAT resource_summary "Process address-space limit = [0-9]+([.][0-9]+)?
     "${ao_memory}"
     "Number of basis functions = [1-9][0-9]*\nComputing non-negligible shell pairs")
 string(CONCAT rhf_heading "\n=== RHF SCF ===\n"
-    "SCF base preset = VeryTight\nMaxIter = 125\nConvCheckMode = 0\n"
+    "SCF base preset = VeryTight\nMaxIter = 125\nConvCheckMode = 0\nOptimizer = Auto\n"
     "TolE convergence threshold = 1[.]000000e-09 hartree\n"
     "TolRMSP convergence threshold = 1[.]000000e-09\n"
     "TolMaxP convergence threshold = 1[.]000000e-08\n"

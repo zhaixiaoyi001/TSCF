@@ -12,24 +12,21 @@ optional triples, effective core potentials (ECPs) and Molden orbital export.
 
 ## Quick start
 
-On Linux, install a C++17 compiler with OpenMP support and CMake 3.18 or newer.
-CMake can build missing [dependencies](#installation) during
-configuration. For this automatic build, use CMake 3.19 or newer and install
-a C compiler, Boost headers, GMP with C++ support and Python. The first
-Libint2 build can take considerable time and disk space. On machines with
-limited memory, set `CMAKE_BUILD_PARALLEL_LEVEL` **before configuring** to
-[limit Libint2 generation and compilation](#installation).
+TSCF requires Linux, CMake ≥ 3.18 and a C++17 compiler with OpenMP.
+CMake builds missing [dependencies](#installation) during configuration.
+For a full source build, install CMake ≥ 3.19, a C compiler, Boost headers,
+GMP with C++ support and Python.
 
-Run the standard build and the [water example](test/h2o.inp) from the repository root.
+From the repository root, build TSCF and run the [water example](test/h2o.inp).
 
 ```sh
 cmake -S . -B build
-cmake --build build --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+cmake --build build --parallel
 ./build/TSCF test/h2o.inp
 ```
 
-This job runs frozen-core MP2/aug-cc-pVDZ on one CPU thread. Look for the following
-lines in the output. Energies are in hartree (Eh) and the last digits may vary.
+The frozen-core MP2/aug-cc-pVDZ job should give these energies in hartree (Eh).
+The last digits may vary.
 
 ```text
 ** Hartree-Fock energy = -76.003354058439
@@ -97,11 +94,8 @@ H  -0.86681   0.60144  0.00000
    Give one element symbol and three coordinates in **ångströms** per atom.
    The closing `%xyz` ends the input.
 
-Add `debug` anywhere on the `!` line to print each atom’s auxiliary basis,
-each RI metric factorization, incremental Fock updates, SCF cache block sizes
-and detailed grid and workspace statistics. For example, use
-`! RI-MP2 RI-JK cc-pVDZ cc-pVDZ/JK cc-pVDZ/C debug`. The default report
-keeps convergence tables, stage timings, memory estimates and warnings.
+Add `debug` to the `!` line for detailed basis assignments, convergence
+diagnostics, grid statistics, memory estimates, timings and scratch I/O.
 
 ### Core correlation and orbital export
 
@@ -113,14 +107,10 @@ pairs for Nh–Og. Sc–Zn, Y–Cd and Lu–Hg contribute 5, 14 and 23 frozen
 spatial orbitals per atom. Each atom's count is reduced by its own ECP
 electron pairs, with a minimum of zero.
 
-Before frozen-core correlation, TSCF checks for occupied orbitals crossing
-the core boundary. It projects each occupied MO onto the lowest states of
-each atom’s one-electron Hamiltonian block in the AO overlap metric and
-sums the squared projections. TSCF exchanges a nominally frozen MO scoring
-below 0.2 with an active occupied MO scoring above 0.8, pairing the clearest
-cases first. These thresholds are TSCF choices. Ambiguous orbitals retain
-their assignments. The CLI reports each swap using one-based RHF indices.
-The original RHF orbitals, virtual space and `full` calculations are unchanged.
+TSCF checks for occupied orbitals crossing the frozen-core boundary using
+atomic core projections. It swaps frozen orbitals scoring below 0.2 with
+active orbitals scoring above 0.8 and reports their one-based RHF indices.
+This affects only the frozen-core correlation calculation.
 
 For MP2 or RI-MP2, this block also requests natural orbitals in `mp2-no.molden`.
 Local MP2 accepts the core setting only.
@@ -259,7 +249,9 @@ H -0.756689922073 0.585891936993 0
 
 ### Fitting sets and kernel limits
 
-`TSCF_LIBINT2_RI_MAX_AM` defaults to the orbital profile (3 for f, 4 for g).
+`TSCF_LIBINT2_RI_MAX_AM` defaults to 6 (i shells) for both the f and g
+orbital profiles. This limit applies to undifferentiated two- and three-center
+RI integrals. Derivative kernels retain the orbital profile's limit.
 Only the selected atoms determine the required angular momentum. If a shell
 exceeds the build limit, TSCF reports the atom, fitting set and required value.
 
@@ -295,16 +287,13 @@ anywhere in each fitting set.
 | def2-TZVPP, def2-TZVPPD, def2-QZVPP, def2-QZVPPD | 1–57, 72–86 | 6 |
 | def2-QZVP | 1–20, 31–38, 49–56, 81–86 | 6 |
 
-To increase the limit for zero-order two- and three-center integrals while
-keeping the f-shell orbital and first-derivative profile, configure a separate
-build. Limits 4, 5 and 6 enable g, h and i auxiliary shells. Higher values
-require corresponding Libint2 support.
+To change the auxiliary limit, set `TSCF_LIBINT2_RI_MAX_AM` to an integer
+at least as large as the orbital limit (3 for f, 4 for g). The selected
+Libint2 build must support that value. For example, to enable ℓ = 7:
 
 ```sh
-cmake -S . -B build-ri \
-    -DTSCF_LIBINT2_F_SHELLS=ON -DTSCF_LIBINT2_RI_MAX_AM=6
-cmake --build build-ri --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
-ctest --test-dir build-ri --output-on-failure
+cmake -S . -B build-ri -DTSCF_LIBINT2_RI_MAX_AM=7
+cmake --build build-ri --parallel
 ```
 
 </details>
@@ -354,34 +343,11 @@ RI-J. RI-JK, atomic SAD, auxiliary fitting and correlation integrals retain
 their own settings. Use a finite positive threshold. Set `DiffSThresh -1`
 to disable the extra cap.
 
-For reaction energies, use the same thresholds for every species and repeat
-with a smaller `SThreshold`. Compare retained ranks and energy differences,
-especially if Auto warns of a fallback. Pivot selection can change the
-retained space even at equal rank. In debug output, the cutoff and retained
-and rejected eigenvalue boundaries for PartialCholesky describe the pivot
-submatrix.
-See the [overlap validation results](test/overlap-validation.md) for a water
-dimer comparison and a reduced-rank H₂ separation test.
-
-TSCF checks max|XᵀSX − I| in the original AO metric against
-`OrthogonalityTol`. If necessary it recomputes the residual with compensated
-products, applies one symmetric correction and verifies the result. Use
-`debug` to inspect the spectrum, retained rank, cutoff, condition numbers,
-residual and correction status.
-
-Removing directions can reduce the virtual space and change correlation
-energies. The retained space must accommodate all occupied orbitals.
-Atomic SAD, PAO and RI cutoffs are independent. To reproduce the previous
-relative cutoff for normalized AOs, use the following settings.
-
-```text
-%SCF
-    Orthogonalization Canonical
-    SThreshold 0
-    MaxCondition 1e10
-    OrthogonalityTol 1e-10
-%end
-```
+Removing overlap directions can reduce the virtual space and affect
+correlation energies. For reaction energies, use the same thresholds for
+all species and check sensitivity to a smaller `SThreshold`. Use `debug` to
+inspect retained ranks and the orthogonality residual max|XᵀSX − I|.
+See the [overlap validation results](test/overlap-validation.md).
 
 ### SCF convergence
 
@@ -389,6 +355,27 @@ The CLI uses `NormalSCF` for HF and RHF, `VeryTightSCF` for post-HF methods
 and a limit of 125 iterations. All six convergence tests must pass in the
 same iteration. To change the preset, use a header such as
 `! MP2 cc-pVDZ TightSCF` or add a `%SCF` block.
+
+`Optimizer Auto` starts with DIIS and switches to trust-region augmented
+Hessian (TRAH) steps if convergence stalls. Select `Optimizer DIIS` or
+`Optimizer TRAH` to use one optimizer throughout.
+
+```text
+%SCF
+    Optimizer Auto
+    AutoTRAHIter 20
+    AutoTRAHNInter 10
+    AutoTRAHTol 1.125
+    MaxIter 125
+%end
+```
+
+Starting at `AutoTRAHIter`, Auto estimates the gradient reduction factor
+over the last `AutoTRAHNInter` determinants (at least two). Three consecutive
+estimates below `AutoTRAHTol` trigger TRAH, with up to three extra DIIS steps
+if only the density checks remain. Oscillation, divergence or numerical DIIS
+failure can trigger an earlier switch. TRAH stays active once selected.
+Rejected steps count toward `MaxIter` and leave the determinant unchanged.
 
 <details>
 <summary>SCF presets, thresholds and diagnostic definitions</summary>
@@ -428,14 +415,13 @@ of atomic densities (SAD) has no molecular orbital frame.
 
 - `TolE` limits the absolute change in total energy (Eh).
 - `TolRMSP` and `TolMaxP` limit the RMS and maximum absolute changes in the spin-summed atomic orbital (AO) density P.
-- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF at full rank. After pruning, DIIS and the convergence test use Xᵀ(FPS − SPF)X in the retained orthonormal basis. After the initial SAD step, TSCF constructs this residual from the occupied orbitals and reuses XᵀFCocc for the orbital gradient.
+- `TolErr` limits the largest absolute entry of the DIIS residual FPS − SPF at full rank. After pruning, DIIS and the convergence test use Xᵀ(FPS − SPF)X in the retained orthonormal basis.
 - `TolG` limits the largest absolute orbital gradient component (Eh). TSCF uses gₐᵢ = 4Fₐᵢ in the molecular orbital basis before DIIS extrapolation.
 - `TolX` limits the largest principal angle (radians) between the current and proposed occupied subspaces. It ignores sign changes and rotations within either subspace.
 
 Both orbital diagnostics vanish when there are no virtual orbitals. Roundoff
 can prevent convergence with `ExtremeSCF`. Integral screening, the DLPNO grid
-and correlation iterations have independent controls. C++ callers that omit
-`RhfOptions::criteria` use a relative energy and normalized commutator test.
+and correlation iterations have independent controls.
 
 </details>
 
@@ -461,12 +447,6 @@ CCSD(T), including RI variants. It leaves the SCF RI-J and RI-JK policy unchange
 | `Memory` | Keep all data in memory. Fail the stage if its smallest workspace exceeds the remaining budget. |
 | `Disk` | Back packed RI rows, local CC factors and coupled triples state with scratch files. Four-center standalone local MP2 needs no scratch. |
 
-The C++ setting is `DlpnoMp2Options::storage` (also accessible through
-`ccsd.mp2.storage` for triples). Use `DlpnoStorageMode::automatic`,
-`memory` or `disk`. Standalone MP2 uses its own `scratch_directory` and
-`volume_bytes`. CC jobs use the enclosing CC settings throughout.
-The legacy CC `force_disk` flag selects `disk` and conflicts with `memory`.
-
 <details>
 <summary>DLPNO presets, localization and pair selection</summary>
 
@@ -485,7 +465,6 @@ For standalone MP2, place individual overrides after the preset.
 - `LocOptimizer Auto` starts with up to 12 Jacobi sweeps and switches to matrix-free trust-region steps for slow cases. `LocOptimizer Jacobi` keeps cyclic sweeps with periodic extrapolation. `LocOptimizer TrustRegion` starts with the second-order solver. All modes count outer steps, including verification sweeps, against `LocMaxIter`.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
-- Before projecting the Fock matrix, TSCF checks the largest absolute entry of QᵀQ − I for each retained PAO domain. If it exceeds 1e-12, TSCF applies one symmetric reorthogonalization and checks again. If the retained metric is numerically singular or the check still fails, the CLI stops and reports the first zero-based PAO index, domain size, retained rank, residual and tolerance on standard error.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
 - `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
 
@@ -496,7 +475,7 @@ to zero. Also zero `TCutMKN` for fitted correlation and both `TCutPairs` and
 </details>
 
 <details>
-<summary>DLPNO-CCSD pair classes, stopping criteria and C++ interfaces</summary>
+<summary>DLPNO-CCSD pair classes and stopping criteria</summary>
 
 This example overrides the occupation cutoff and shows the default iteration
 limits and CC tolerances.
@@ -517,13 +496,9 @@ limits and CC tolerances.
 energies. `TCutPairs` classifies the retained pairs by the magnitude of their
 fine-domain energies, counting both orientations. Diagonal pairs remain strong.
 
-CCSD uses the diagonal pair ii for the singles of occupied orbital i.
-For B = 2T − Tᵀ the CC pair density is (BTᵀ + BᵀT)/(1 + δᵢⱼ).
-Following the [Psi4 CC construction](https://github.com/psi4/psi4/blob/v1.11/psi4/src/psi4/dlpno/ccsd.cc#L1028-L1042),
-both the initial MP2 spaces and the rebuilt CC spaces use 0.03 times
-the stage occupation cutoff for diagonal pairs. The initial cutoff is
-min(TCutPNO, 1e−10), and the rebuilt cutoff is TCutPNO. Standalone MP2
-counts both orientations for all pairs and uses a uniform cutoff.
+The initial MP2 space uses min(TCutPNO, 1e−10) and the rebuilt CC space
+uses TCutPNO. Both stages multiply the cutoff by 0.03 for diagonal pairs.
+Standalone MP2 uses a uniform cutoff.
 
 Weak doubles stay at their projected MP2 values and contribute to singles,
 strong doubles and the energy. The final correlation energy includes strong
@@ -533,12 +508,6 @@ correction computed when rebuilding the CC space.
 `CCMaxIter` limits CCSD iterations. The absolute energy change (Eh) and both
 unpreconditioned residual norms must pass together. The doubles norm counts
 both orientations. Failure to converge in either MP2 or CCSD stops the job.
-
-In the [C++ interface](include/tscf/dlpno.hpp), `DlpnoMp2Options::prepare_cc`
-enables two-pass pair preparation. `run_dlpno_ccsd` defaults to full domains
-and all strong pairs. Shared options live in `DlpnoCcsdOptions::mp2`. The result
-retains projected MP2 doubles and final CC amplitudes. Only a converged job
-has a final `corrected_energy`.
 
 </details>
 
@@ -588,13 +557,10 @@ The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
 | `TriplesMaxIter` | 100 | Maximum residual evaluations |
 | `TriplesEnergyTol`, `TriplesResidualTol` | 1e-9 Eh, 1e-7 | Absolute energy change and maximum triple residual RMS |
 
-For N > 16 eligible triples, `AutoTriplesPre true` samples
-k = min(32, floor(N / 4)) positions in lexicographic order.
-The zero-based sample indices are floor(i × N / k) for i from 0 to k − 1. If fewer than 25% of the
-sample fall below `TCutTriplesWeak`, all N triples enter the refined pass.
-Otherwise screening continues on the unsampled triples and retains the
-sample results. This deterministic heuristic can change the energy relative
-to fixed screening. Set `AutoTriplesPre false` to reproduce fixed screening. A zero energy threshold skips even the sample.
+For more than 16 eligible triples, automatic screening sends all triples
+to the refined pass if fewer than 25% of the sample fall below
+`TCutTriplesWeak`. This can affect the energy. Set `AutoTriplesPre false`
+for fixed screening.
 
 Only `(T)` accepts the last five rows. Strong triples are the leading
 contributors through the first cumulative absolute contribution exceeding
@@ -607,205 +573,93 @@ For a full-domain calculation, use the full pair settings above and zero
 for RI and `FCutT` and `TCutIter` for (T). Use `Localize false` to compare (T0)
 against conventional triples in canonical occupied orbitals.
 
-The C++ entry point `run_dlpno_ccsd_t` defaults to unscreened iterative
-triples. Set `DlpnoCcsdTOptions::mode` to `DlpnoTriplesMode::t0` for (T0).
-The embedded `ccsd` options control the core, integral provider, memory and
-scratch directory. To enable the CLI screening defaults, configure the mode
-and integral provider first, then call `apply_pno_preset(options, PnoPreset::normal)`.
-For a custom pair cutoff, `options.ccsd.mp2.set_cc_pair_cutoff(value)`
-also updates both dependent screens. Apply individual overrides last.
-The result retains the CCSD solution and diagnostics.
-`triples_energy` and `corrected_energy` are present only on convergence.
-
 </details>
 
 #### Differential overlap grids
 
 The default grid uses Treutler–Ahlrichs radial scaling, Lebedev–Laikov
 directions, Robust pruning and Becke partitioning with the Treutler radius
-correction. IntegratorXX groups nearby points into blocks of at most 512.
-TSCF omits a shell from a block when every AO in it is guaranteed to be smaller than 1e-10
-in absolute value. The log reports point and block counts, the fraction
-of AO values skipped, wall time, accumulated worker time and estimated bytes.
-
-The [C++ grid interface](include/tscf/grid.hpp) also supports Mura–Knowles
-radial grids, Treutler pruning, unpruned grids, equal-radius Becke and
-Stratmann partitioning. Set `DlpnoMp2Options::grid` to override the preset.
-Each traversal shares spatial batches among atoms of the same element.
-Under a tight `%mem` limit, the planner reduces template storage, falls back
-to streamed radial and angular products, then shrinks the tile.
-The chosen quadrature and AO tolerance stay fixed.
+correction. Use `FineGrid true` in `%DLPNO` to check grid sensitivity.
 
 ## Memory and scratch files
 
 `%mem` caps the **whole process's virtual address space** under Linux
 (`RLIMIT_AS`). The units `MB` and `GB` use powers of 1024. The limit includes
 libraries and thread stacks and cannot exceed an inherited system limit.
-Memory pressure never lowers the requested thread count. Small tasks,
-nested calls and stages with fewer independent tasks can use fewer workers.
-If the minimum buffers still exceed the budget after blocking and permitted
-scratch transfers, the planner reports the stage, requested thread count,
-storage mode, limiting data and required and available bytes. Increase
-`%mem` or explicitly lower `%np` to retry.
+If a stage exceeds its memory budget, increase `%mem` or lower `%np`.
+TSCF keeps the requested thread count under memory pressure.
 
-TSCF prints peak memory and disk estimates in GB. Disk estimates count
-simultaneously live scratch data, including cached disk rows. Molden estimates
-cover the new output file during atomic replacement. Cumulative read and
-write counts describe traffic and may exceed the space used.
-
-For DLPNO-CCSD(T0), DLPNO-CCSD(T) and their RI variants, the default report
-groups local orbital preparation, PNO-MP2, CCSD and triples by stage.
-Convergence tables show the energies evaluated during iteration. Use the
-energy summary for the corrected correlation energy and final total.
-Add `debug` to the method line (for example, `! DLPNO-CCSD(T) cc-pVDZ debug`)
-for all effective thresholds, individual pair and triples energy terms,
-per-task memory and timing estimates, and detailed I/O and worker statistics.
-
-Detailed local reports show each domain, batch and iteration before dispatch
-and print its elapsed time on completion. An initial estimate can use the full PAO
-rank. Later plans use the retained ranks, selected tile widths and storage
-mode. Parallel domains share a batch footprint. Nested times include child
-tasks and can overlap. Use the final wall-time summary for disjoint totals.
-Initialization, input and remaining reporting costs appear under Other overhead.
-Local triples report the number of triples and fitting groups before each
-dispatch. In detailed reports, TNO construction and metric times are wall seconds. Integral
-transforms and contractions sum elapsed seconds across workers, including
-their block I/O. Do not add worker seconds to wall times. The initial
-LMO/PAO projection is shared across passes and timed separately. When
-fitted SCF or coupled cluster data exceed the available memory, the solver
-can use private scratch files under `tmp/` **beside the input file**.
-Ensure that location is writable and has enough free space. TSCF removes
-the job's scratch directory on normal exit and on handled calculation errors.
+Fitted SCF and correlation calculations can create scratch files under
+`tmp/` **beside the input file**. Ensure the directory is writable and has
+enough free space. TSCF removes job scratch files on normal exit and
+handled errors. Use the peak disk estimate to size scratch storage.
+Cumulative I/O can exceed the peak space used.
 
 <details>
-<summary>Integral algorithms and memory requirements by method</summary>
+<summary>Memory requirements by method</summary>
 
-- **RHF** uses the per-spin density D = Cocc Coccᵀ and F = H + 2J − K. Atomic SAD calculations always use four-center integrals. RI uses a relative Coulomb metric eigenvalue cutoff of 1e-12 and reports dimension, rank, discarded directions and condition number in `debug` mode.
-- **Metric conditioning** uses [adaptive AO orthogonalization](#molecular-ao-orthogonalization) for RHF. RI factors independently use a maximum absolute residual of 1e-8 for WVWᵀ − I, with compensated products, symmetric correction and verification when needed.
-- **RI-J** caches raw three-center integrals and applies the inverse metric between contractions. Incremental builds retain screened four-center exchange.
-- **RI-JK** caches whitened factors Bₚ. For the first exchange build, TSCF factors the fractional SAD density by atom as D = W Wᵀ and sums (Bₚ W)(Bₚ W)ᵀ. If an atomic block cannot be factored to roundoff, it evaluates Bₚ D Bₚᵀ directly. Subsequent builds use the occupied orbitals in place of W.
-- **SCF storage** packs the lower AO triangle. With N basis functions, each auxiliary function (RI-J) or retained metric direction (RI-JK) costs 8 × N(N + 1)/2 bytes. TSCF can reduce panel sizes or spill the cache. It releases the cache before measuring the correlation budget.
-- **Four-center correlation** can reuse a packed AO integral cache when it fits in the remaining workspace and occupies at most 64 MiB. With P = N(N + 1)/2 unique AO pairs, the cache costs 8 × P(P + 1)/2 bytes. Larger jobs generate screened shell quartets on demand.
-- **MP2** batches the AO-to-MO transformation. When it reduces the number of four-center integral passes, each worker contracts the bra occupied index immediately and accumulates (iμ|jb). RI-MP2 budgets the metric solve, factor construction and output batches separately. If the full factors do not fit, each batch reuses its diagonal factor and passes the next factor to the following batch. Workspace estimates exclude library buffers and process overhead.
-- **Local orbital checks** verify the Boys rotation to 1e-10 and reject negative PNO or TNO occupations beyond a scale-dependent roundoff tolerance. Local MP2 and CCSD discard unstable DIIS history and fall back to the Jacobi trial when extrapolation is nonfinite or exceeds 100 times the current Jacobi step plus a roundoff allowance. Iterative triples check the preconditioned Fock spectrum before starting Chebyshev acceleration.
-- **Local MP2 and iterative triples** cache overlaps between coupled orbital spaces within the available workspace, up to 64 MiB per solver. Missing overlaps are computed on demand. Local MP2 can reuse the Boys position integrals during dipole screening.
-- **CCSD and CCSD(T)** use four-center correlation integrals. With a fitted reference they use the diagonal canonical Fock matrix in the active space. With a conventional reference they rebuild the four-center Fock matrix. Half-transformed and four-virtual integrals can use disk volumes of up to 4 GiB with a target I/O block size of 32 MiB. Amplitudes, DIIS history and blocks with occupied indices must fit in memory. The triples step uses converged CCSD amplitudes and in-memory integral blocks.
-- **RI-DLPNO** keeps the full Coulomb metric (8 × Q² bytes for Q auxiliary functions) in memory. Packed three-center rows cost 8 × Q × N(N + 1)/2 bytes for N AOs. The disk path builds rows directly in atom order, targets 32 MiB transfers and uses a bounded least-recently-used cache. Local MP2 and CCSD share the rows and reuse the metric factor within each fitting domain. Local MP2 can use the released metric solver workspace to retain RI factor tiles. Auto can migrate rows to disk if later stages need more workspace.
-- **Local CCSD** stores the upper triangle of each half-transformed four-center factor or a full square for each whitened RI factor. Each iteration scans each pair once. Workers read consecutive rows into private buffers on disk. A single pair’s complete factors and transformation workspace must fit during construction. MP2 pair data, CC amplitudes, DIIS history, overlaps and mixed-domain terms stay in memory.
-- **Local triples** share normalized CC pair densities across passes when space permits. Each pass solves distinct PAO domains in parallel and reuses the rotations for all matching triples. Consecutive passes with one identical PAO domain share its solution. When the refined and coupled passes also have one fitting domain, they can share its whitening matrix if the intervening TNO construction leaves enough space. TSCF projects RI rows onto active LMOs and the union of required PAOs at each fitting atom. Each atom with q auxiliary functions and frame width M needs 8 × q × M² bytes plus its index map. This orbital cache must fit in memory. Blocked AO storage can be released atom by atom. Each four-center tile or complete RI triple integral block is contracted immediately across the six permutations. Independent (T0) passes write no triples scratch.
-- **Coupled (T)** retains W, V and two generations of T₃. Auto moves W/V to disk first. If both generations must also move, the solver caches frequently used current-generation amplitudes and replaces that cache between synchronous sweeps. No storage setting changes precision or truncation thresholds.
+- **RI-J and RI-JK** need 8 × N(N + 1)/2 bytes per auxiliary function or retained metric direction, respectively, for N atomic orbitals. The cache can spill to disk and is released before correlation.
+- **MP2 and RI-MP2** batch the integral transformation to fit the available memory.
+- **CCSD and CCSD(T)** can store half-transformed and four-virtual integrals on disk. Amplitudes, DIIS history and integral blocks with occupied indices must fit in memory.
+- **RI-DLPNO** keeps the Coulomb metric in memory (8 × Q² bytes for Q auxiliary functions). Packed three-center rows can use scratch storage.
+- **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace.
+- **Local triples** require the RI orbital cache in memory for fitted jobs. Iterative (T) can store intermediates and amplitudes on disk.
 
-AO transfer counters are cumulative through the named stage. Use the last
-reported AO counters when totaling traffic. CC factors, W/V and T₃ have
-separate counters. Resident payload excludes temporary transformation and
-worker buffers, which enter the workspace estimate. A disk-backed store can
-have resident cache hits. I/O times sum individual transfers across workers.
+See [local correlation](#local-correlation) for `Storage` options.
+Storage choices preserve precision and truncation thresholds.
 
 </details>
 
 ## Installation
 
-To install the standard build under `$HOME/.local`, use a fresh build directory.
-The default profile checks Libint2 through g shells and second derivatives.
-For a smaller build, pass `-DTSCF_LIBINT2_F_SHELLS=ON` to check through f
-shells and first derivatives. These checks exercise integral kernels only.
-
-When CMake builds Libint2 from source, both integral generation and compilation
-run during `cmake -S ... -B ...`. Set the **environment variable**
-`CMAKE_BUILD_PARALLEL_LEVEL` to a positive integer on that command to limit
-both stages and other dependency builds. For example, use two jobs for
-dependencies and one for TSCF on a machine with limited memory.
+After the [quick start](#quick-start), test and install the build.
 
 ```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build
-cmake --build build --parallel 1
+ctest --test-dir build --output-on-failure
+cmake --install build
 ```
 
-TSCF passes the value to Libint2 as `LIBINT2_GENERATOR_JOBS` and to dependency
-builds as `--parallel`. If the variable is unset or empty, Libint2 2.14.1
-generates sources with up to eight processes and dependency compilation uses
-the detected processor count (two jobs if detection fails). Each generator
-process needs its own memory. The later `cmake --build` command controls
-TSCF compilation only. To use the same limit for both commands, run
-`export CMAKE_BUILD_PARALLEL_LEVEL=2` before configuring.
-
-For the standard installation, run the following commands.
-
-```sh
-cmake -S . -B build-standard \
-    -DCMAKE_INSTALL_PREFIX="$HOME/.local"
-cmake --build build-standard --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
-ctest --test-dir build-standard --output-on-failure
-cmake --install build-standard
-"$HOME/.local/bin/TSCF" test/h2o.inp
-```
+To choose an installation prefix, add `-DCMAKE_INSTALL_PREFIX=/path/to/prefix`
+when configuring. The default Libint2 profile checks through g orbital shells
+and second derivatives. Use `-DTSCF_LIBINT2_F_SHELLS=ON` for f orbital shells
+and first derivatives. Both profiles default to [RI auxiliary shells through
+ℓ = 6](#fitting-sets-and-kernel-limits).
 
 The installation includes the CLI, basis and ECP data, and licenses. To select
 a different basis library at runtime, set `TSCF_BASIS_DIR` to the directory
 containing the orbital `.g94` files and the `aux/` subdirectory. Otherwise
-TSCF checks the configured installation directory first, then the build's
-`MP2_BASIS_DIR` (defaulting to the repository's `basis/`).
+TSCF checks the configured installation directory (normally
+`<prefix>/share/tscf/basis/`) first, then the source tree's `basis/` directory.
 
 <details>
 <summary>Dependency versions, custom installations and offline builds</summary>
 
-TSCF requires CMake 3.18 or newer, a C++17 compiler and the OpenMP runtime.
-Building Libint2 from source raises the CMake minimum to 3.19 and requires a C
-compiler, Boost headers and GMP with its C++ interface. Building Libecpint
-requires a Python interpreter with its standard library.
+By default, CMake searches explicit paths (including `CMAKE_PREFIX_PATH`),
+then `deps/install/`, then system installations. It builds missing dependencies
+from the [pinned sources](cmake/Dependencies.cmake).
 
-| Dependency | Version built on a cache miss | Installation prefix | CMake package directory |
+| Dependency | Pinned version | Installation prefix | CMake package directory |
 | --- | --- | --- | --- |
 | Eigen | 5.0.1 | `Eigen_ROOT` | `Eigen_DIR` |
 | Libecpint ≥ 1.1 | 1.1.0 | `ecpint_ROOT` | `ecpint_DIR` |
 | IntegratorXX | [2620fbf3](https://github.com/wavefunction91/IntegratorXX/commit/2620fbf3ec6c1556e28f90113e82017c63e6eafb) | `IntegratorXX_ROOT` | `IntegratorXX_DIR` |
 | Libint2 with C++ API | 2.14.1 | `Libint2_ROOT` | `Libint2_DIR` |
 
-The IntegratorXX recipe builds the compiled C++17 runtime with upstream
-tests disabled. Configuration checks the factory and batching interfaces
-against `IntegratorXX::IntegratorXX`.
+For nonstandard installations, pass a prefix or package directory from
+the table to CMake, for example `-DLibint2_ROOT=/path/to/libint2`. For a
+Libint2 source build, set `GMPDIR` and `BOOST_ROOT` if needed.
 
-To build all four dependencies from the pinned archives in `deps/archives/`,
-enable `TSCF_USE_BUNDLED_DEPS` during configuration.
-
-```sh
-CMAKE_BUILD_PARALLEL_LEVEL=2 cmake -S . -B build -DTSCF_USE_BUNDLED_DEPS=ON
-cmake --build build --parallel 1
-```
-
-This mode skips explicit and system package searches for the four dependencies.
-It reuses matching builds in `deps/install/` and extracted sources in `deps/src/`.
-If extraction is needed and the bundled archive is missing or fails its SHA-256
-check, configuration stops without downloading a replacement. System prerequisites
-and optional BLAS/LAPACK backends still follow their usual discovery rules.
-For a Libint2 source build, set `GMPDIR` and `BOOST_ROOT` to the respective
-installation prefixes if they are outside the standard search paths. The build
-also checks `CPATH`, `CPLUS_INCLUDE_PATH`, `C_INCLUDE_PATH`, `LIBRARY_PATH`
-and `LD_LIBRARY_PATH`. Eigen sources are extracted to `deps/src/eigen-<sha256>/`.
-The CMake package and target remain `Eigen3` and `Eigen3::Eigen`.
-
-With `TSCF_USE_BUNDLED_DEPS=OFF` (the default), CMake checks explicit paths
-(including `CMAKE_PREFIX_PATH`), then
-`deps/install/`, then system installations. An explicit `Eigen_DIR` must
-contain a usable Eigen package. For example, set these variables before
-configuring to try existing installations.
+Use the [bundled archives](deps/archives/) for an offline build.
 
 ```sh
-export Libint2_ROOT="$HOME/opt/libint2"
-export ecpint_ROOT="$HOME/opt/libecpint"
+cmake -S . -B build-offline -DTSCF_USE_BUNDLED_DEPS=ON
+cmake --build build-offline --parallel
 ```
 
-The [dependency recipes](cmake/Dependencies.cmake) check Libint2 support
-for overlap, kinetic, nuclear attraction and two-, three- and four-center
-Coulomb integrals. If no suitable installation is available, CMake builds
-the dependency during configuration. Compatible builds share installations
-in `deps/install/`. The four source archives in [deps/archives/](deps/archives/)
-allow a first build offline once the system prerequisites above are installed.
-CMake reuses extracted sources in `deps/src/` and verifies each archive against
-the recipe's SHA-256 before extraction. A corrupt bundled archive stops
-configuration. If an archive is absent, CMake checks the download cache in
-`deps/src/` before fetching it from upstream. To clear the build cache, remove
-only `deps/src/`, `deps/build/` and `deps/install/`.
+This mode reuses matching cached builds and skips external searches for
+the four dependencies. Configuration fails if a required archive is missing
+or fails SHA-256 verification. Install the system prerequisites and any
+selected math backend separately.
 
 </details>
 
@@ -828,14 +682,12 @@ containing its `OpenBLASConfig.cmake` if CMake cannot find it.
 
 **oneMKL** requires CMake 3.20 or newer, `icpx`, oneMKL LP64 shared libraries
 and Intel OpenMP (`libiomp5`). Use a fresh build directory. Load the oneAPI
-environment in each shell used to configure, build, test or run TSCF. The
-script sets `MKLROOT` and updates `PATH` and `LD_LIBRARY_PATH`.
+environment in each shell used to configure, build, test or run TSCF.
 
 ```bash
-source "$HOME/intel/oneapi/setvars.sh"
+source /path/to/oneapi/setvars.sh
 cmake -S . -B build-mkl -DTSCF_USE_MKL=ON
-cmake --build build-mkl --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
-./build-mkl/TSCF test/h2o.inp
+cmake --build build-mkl --parallel
 ```
 
 **AOCL** requires OpenMP `libblis-mt` and `libflame` with LAPACKE, or a unified
@@ -846,7 +698,7 @@ Load AOCC and configure a fresh build with the multithreaded AOCL prefix.
 source /path/to/setenv_AOCC.sh
 cmake -S . -B build-aocl \
     -DTSCF_USE_AOCL=ON -DAOCL_ROOT=/path/to/aocl/aocc/MT
-cmake --build build-aocl --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-$(nproc)}"
+cmake --build build-aocl --parallel
 ```
 
 CMake also reads `AOCL_ROOT` from the environment. Load the AOCL environment
@@ -861,12 +713,6 @@ thread per worker. The CLI applies `%mem` after backend initialization.
 </details>
 
 ## Validation and benchmarks
-
-Run the regression suite from the repository root after building.
-
-```sh
-ctest --test-dir build --output-on-failure
-```
 
 To reproduce these **total energies**, change only the method in the first
 line of [test/h2o.inp](test/h2o.inp). Keep the geometry, aug-cc-pVDZ basis,
@@ -890,7 +736,7 @@ before interpreting an energy difference.
 - [CLI regressions](test/ccsd_cli.cmake) check RHF, MP2, CCSD and CCSD(T) energies, ECPs, input diagnostics and Molden files.
 - [Fitted SCF tests](test/scf_ri.cpp) check H₂ and water reference energies to 1e-9 Eh, subject to the compiled auxiliary limit. They also exercise scratch storage and post-HF calculations.
 - [RI-MP2 tests](test/ri.cpp) compare frozen-core and full correlation energies with PySCF to 1e-9 Eh for cc-pVDZ, aug-cc-pVDZ and def2-SVP. They also cover mixed fitting bases and local metric solves.
-- [Grid tests](test/grid.cpp) check Gaussian moments, partition normalization, rotation, AO screening, low-memory traversal and DOI convergence. See the [grid benchmark](GRID-BENCHMARK.md) for system-by-system comparisons.
+- [Grid tests](test/grid.cpp) check Gaussian moments, partition normalization, rotation, AO screening, low-memory traversal and DOI convergence.
 - [Local orbital tests](test/dlpno.cpp) and [DLPNO-CCSD tests](test/dlpno_ccsd.cpp) check the domain construction and full-domain limits.
 - [Local triples tests](test/dlpno_triples.cpp) compare four-center and fitted corrections to PySCF within 1e-8 Eh for canonical, Boys and rotated occupied orbitals. They exercise repeated indices, cross-domain projections, screening and scratch I/O.
 
@@ -903,117 +749,11 @@ python3 test/reference_scf_ri.py
 python3 test/reference_dlpno_ccsd.py
 ```
 
-The [SCF script](test/reference_scf_ri.py) verifies the def2 orbital and ECP
-records, all twelve SCF fitting files and def2-SV(P)/C. It also evaluates
-post-HF energies at fixed fitted Fock. The
-[local CCSD script](test/reference_dlpno_ccsd.py) keeps the conventional
-RHF reference fixed while changing the correlation integrals.
-
 </details>
 
-<details>
-<summary>SCF and MP2 timings, correlation energies and peak memory</summary>
-
-The benchmarks require Python 3 and GNU time at `/usr/bin/time`. For the SCF
-benchmark use a build with auxiliary limit ≥ 4, such as the standard build.
-
-```sh
-python3 test/benchmark_scf_ri.py build-standard/TSCF
-python3 test/benchmark_mp2.py build/TSCF
-python3 test/benchmark_dlpno_ccsd.py build/TSCF
-python3 test/benchmark_dlpno_triples.py build/TSCF
-```
-
-The tables show one-thread medians of seven CLI runs after one warm-up per
-case on a Core i7-14650HX with GCC 13.3 and Eigen 5.0.1. Both use cc-pVDZ and
-`VeryTightSCF`. Peak RSS covers the entire process. These measurements depend
-on hardware and build settings.
-
-**SCF** used a 1 GB process limit and Libint2 auxiliary kernels through ℓ = 5.
-RI-J used def2/J and RI-JK used cc-pVDZ/JK.
-
-| Molecule | SCF | Cache setup (ms) | Fock builds (ms) | SCF iterations (ms) | Peak RSS (KiB) |
-| --- | --- | ---: | ---: | ---: | ---: |
-| H₂O | Four-center | — | 97.66 | 98.37 | 17,324 |
-| H₂O | RI-J | 3.92 | 93.95 | 94.61 | 19,932 |
-| H₂O | RI-JK | 3.38 | 2.07 | 2.62 | 20,276 |
-| C₂H₄ | Four-center | — | 964.69 | 967.65 | 23,148 |
-| C₂H₄ | RI-J | 12.39 | 928.47 | 931.48 | 22,764 |
-| C₂H₄ | RI-JK | 22.57 | 20.07 | 22.49 | 24,080 |
-
-Cache setup includes auxiliary loading, metric decomposition and generation
-of the packed rows. Iterations include molecular Fock builds, DIIS and
-diagonalization. AO preparation and SAD are timed separately. Direct exchange
-accounts for most of the RI-J iteration time on both molecules.
-
-**MP2** used the [cc-pVDZ water geometry](test/h2o-dlpno-mp2.inp), frozen core,
-`NormalPNO` for local methods and cc-pVDZ/C for RI. Timings are in milliseconds
-under WSL. Fitting includes metric construction and factorization. Transformation
-includes the RI three-center contraction. Total time includes RHF and export.
-
-| Method | Correlation (Eh) | Transform | Fit | Grid | PNO | Iteration | Total | Peak RSS (KiB) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| MP2 | −0.201608962609 | 15.00 | — | — | — | — | 139.14 | 17088 |
-| RI-MP2 | −0.201593839820 | 1.88 | 0.45 | — | — | — | 128.01 | 17248 |
-| DLPNO-MP2 | −0.201607659788 | 16.70 | — | 58.95 | 0.39 | 3.22 | 203.06 | 23012 |
-| RI-DLPNO-MP2 | −0.201592514596 | 1.86 | 0.45 | 59.49 | 0.38 | 3.20 | 193.57 | 17952 |
-
-On this common RHF reference, fitting shifts the full-space correlation energy
-by +15.123 µEh. Local truncation shifts the four-center and fitted energies by
-+1.303 and +1.325 µEh, respectively. Grid evaluation dominates the local
-correlation time for this molecule.
-
-See the [DLPNO-CCSD implementation notes and benchmarks](docs/dlpno-ccsd-t.md#4-dlpno-ccsd)
-(in Chinese) for one- to four-thread water monomer and dimer results.
-
-</details>
-
-<details>
-<summary>Local triples screening errors and resource use</summary>
-
-To compare two builds, save a baseline executable and run the following
-command from the repository root. Keep the compiler, backend and CPU
-affinity fixed and run without competing jobs.
-
-```sh
-python3 test/benchmark_dlpno_triples.py build/TSCF --compare build/storage-base \
-    --systems water methane dimer --threads 4 --repeat 3
-```
-
-The benchmark alternates the binaries and reports median wall time and
-peak RSS. It rejects total energy differences above 1e−10 Eh. Full CLI
-logs in `build/storage-comparison` include stage timings, transfer counters
-and scratch size sampled every 20 ms. Sampling can miss short-lived files.
-Use `--ri 1 --full 0 --systems trimer` for a larger screened RI case.
-Use `--storage Disk` to compare forced scratch against the baseline.
-Choose a separate `--logs` directory to keep results from different runs.
-
-The [triples benchmark](test/benchmark_dlpno_triples.py) compares NormalPNO
-with full domains at fixed integral type and Boys orbitals. Each setting ran
-once using GCC 13.3, Eigen 5.0.1, four threads, 4 GB, frozen core, cc-pVDZ,
-conventional VeryTightSCF and cc-pVDZ/C for RI. The water dimer uses two
-parallel copies of the example geometry separated by 3.0 Å along z.
-
-Signed errors are screened minus full-domain energies in µEh. ΔT0 and ΔT
-measure the corrections. ΔE includes both CCSD and iterative triples.
-Times and memory describe the screened job. Workspace and scratch bytes
-cover the triples passes. RSS covers the entire process.
-
-| System | Integrals | ΔT0 | ΔT | ΔE | Job s | Triples s | Workspace B | RSS KiB | Read/write B |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| water | 4-center | +1.2906 | +1.1703 | +8.7873 | 0.63349 | 0.27044 | 5912872 | 50292 | 0/0 |
-| water | RI | -5.4321 | -5.8029 | +3.4767 | 0.44529 | 0.1507 | 8190136 | 50588 | 0/0 |
-| methane | 4-center | +5.7612 | +5.4093 | +39.6388 | 1.5621 | 0.66044 | 18679912 | 83604 | 0/0 |
-| methane | RI | +0.3520 | -0.1315 | +22.7298 | 0.90779 | 0.46903 | 23121752 | 50176 | 0/0 |
-| dimer | 4-center | +84.9660 | +89.6489 | +250.1464 | 8.16949 | 4.52895 | 17792760 | 205428 | 0/0 |
-| dimer | RI | +70.6896 | +74.8703 | +245.2684 | 1.63404 | 0.66122 | 17608312 | 50644 | 0/0 |
-
-The four-center dimer job took 27.27 s with full domains and 8.17 s with
-screening. Screening added overhead for the isolated water and methane
-jobs. These timings are machine-specific. The CLI examples with explicit
-TightPNO overrides use different settings from this table.
-
-</details>
+Benchmark scripts cover [SCF](test/benchmark_scf_ri.py), [MP2](test/benchmark_mp2.py),
+[DLPNO-CCSD](test/benchmark_dlpno_ccsd.py) and
+[local triples](test/benchmark_dlpno_triples.py).
 
 ## Contributing
 

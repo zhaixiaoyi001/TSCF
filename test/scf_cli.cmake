@@ -99,3 +99,12 @@ foreach(method IN ITEMS MP2 RI-MP2 DLPNO-MP2 RI-DLPNO-MP2 CCSD "CCSD(T)" DLPNO-C
 endforeach()
 job(override "! NormalSCF MP2 STO-3G\n%np 1\n%mem ${cli_memory}\n%SCF MaxIter 1 end\n${water}" 1
     "SCF base preset = Normal" "TolE convergence threshold = 1[.]000000e-06")
+
+job(trah "${header}%scf Optimizer TRAH end\n${water}" 0
+    "TRAH entry=requested" "Hartree-Fock energy = -74[.]942080")
+job(auto-trah "${header}%scf Optimizer Auto AutoTRAHIter 2 AutoTRAHNInter 2 AutoTRAHTol 1e6 end\n${water}" 0
+    "TRAH entry=slow convergence" "Hartree-Fock energy = -74[.]942080")
+reject_scf(optimizer "Optimizer Unknown end" "SCF Optimizer")
+reject_scf(window "AutoTRAHNInter 1 end" "Invalid")
+reject_scf(start "AutoTRAHIter 0 end" "Invalid")
+reject_scf(factor "AutoTRAHTol 0 end" "positive finite")

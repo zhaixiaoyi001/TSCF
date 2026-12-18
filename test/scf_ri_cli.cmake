@@ -69,9 +69,11 @@ string(REPLACE "0 NewAuxJGTO" "0 NewAuxJGTO def2/J end NewAuxJGTO" dup "${assign
 job(duplicate_atom "! HF RI-J cc-pvdz\n${dup}" 1 "duplicate auxiliary assignment")
 job(no_shells "! HF RI-JK cc-pvdz cc-pVDZ/JK\n%np 1\n%mem ${cli_memory}\n0 1\n%xyz\nHe 0 0 0\n%xyz"
     1 "Missing auxiliary shells for atom 1 He cc-pVDZ/JK")
+string(REPLACE "cc-pVDZ/JK" "cc-pV5Z/JK" high "${verbose}")
 if(RI_LIMIT LESS 6)
-    string(REPLACE "cc-pVDZ/JK" "cc-pV5Z/JK" high "${water}")
     job(high "${high}" 1 "atom 1 O cc-pV5Z/JK requires l=6" "TSCF_LIBINT2_RI_MAX_AM=6")
+else()
+    job(high "${high}" 0 "atom 1 O cc-pV5Z/JK" "-76[.]02680755")
 endif()
 if(RI_LIMIT LESS 4)
     job(j_limit "${coulomb}" 1 "atom 1 O def2/J requires l=4" "TSCF_LIBINT2_RI_MAX_AM=4")

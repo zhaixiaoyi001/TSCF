@@ -132,6 +132,12 @@ struct ScfIteration {
   double normalized_commutator;  // Frobenius norm divided by AO matrix size.
   double elapsed_seconds;
   std::optional<ScfChanges> changes;  // Present for separate SCF criteria.
+  double gradient_norm = 0;  // Frobenius norm of 4 F_vo.
+  std::optional<double> slope{}, improvement{};
+  std::string_view trah_reason{};  // Static description on entry.
+  double trust_radius = 0;  // Zero during DIIS.
+  int fock_builds = 0;  // Cumulative, including Hessian actions.
+  bool rejected = false;
 };
 
 struct Mp2BatchPlan {

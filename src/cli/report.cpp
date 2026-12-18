@@ -69,6 +69,7 @@ void Report::usage(std::string_view program) const {
           << "are NewAuxJGTO, NewAuxJKGTO and NewAuxCGTO. In %basis, write one\n"
           << "KEYWORD ELEMENT NAME per line without 'end'. On a coordinate line,\n"
           << "append KEYWORD NAME end for each atom-specific override.\n"
+          << "%SCF accepts Optimizer Auto, DIIS or TRAH and AutoTRAHIter, AutoTRAHNInter, AutoTRAHTol.\n"
           << "HF defaults to NormalSCF, post-HF to VeryTightSCF (MaxIter 125).\n"
           << "SCF requires TolE, TolRMSP, TolMaxP, TolErr, TolG and TolX (ConvCheckMode 0).\n"
           << "%SCF Orthogonalization Auto|Symmetric|Canonical|PartialCholesky end\n"
@@ -123,7 +124,9 @@ void Report::rhf_started(const RhfOptions& options, std::string_view preset) con
   const auto& c = options.criteria.value();
   output_ << "=== RHF SCF ===\n"
           << "SCF base preset = " << preset << "\nMaxIter = " << options.max_iterations
-          << "\nConvCheckMode = 0\n";
+          << "\nConvCheckMode = 0\nOptimizer = " << (options.optimizer == ScfOptimizer::automatic ? "Auto" :
+                                   options.optimizer == ScfOptimizer::diis ? "DIIS" : "TRAH")
+          << "\n";
   write_threshold(output_, "TolE", c.tol_e, " hartree");
   write_threshold(output_, "TolRMSP", c.tol_rms_p);
   write_threshold(output_, "TolMaxP", c.tol_max_p);

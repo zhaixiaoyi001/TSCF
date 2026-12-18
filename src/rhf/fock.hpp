@@ -17,13 +17,15 @@ class RhfFock {
   ~RhfFock();
   // Returns 2J - K. RI-JK requires the full density and matching occupied
   // columns or square-root weighted SAD factors. Empty columns use the full
-  // density contraction. Other modes also accept density increments.
+  // density contraction. For a response, pass the orbital derivative as
+  // tangent and D = tangent occupiedᵀ + occupied tangentᵀ. Other modes also accept density increments.
   Matrix contribution(const Matrix& density, const Matrix& occupied, double precision,
-                      const ProgressCallback& progress);
+                      const ProgressCallback& progress, const Matrix* tangent = nullptr);
   // Returns positive J and K separately for fitted builds. Same density and
   // orbital conventions as contribution(). Precision controls direct exchange.
   std::pair<Matrix, Matrix> fitted_terms(const Matrix& density, const Matrix& occupied,
-                                         double precision, const ProgressCallback& progress);
+                                         double precision, const ProgressCallback& progress,
+                                         const Matrix* tangent = nullptr);
   // Returns cumulative build and I/O counters.
   ScfFockTiming timing() const;
 
@@ -34,7 +36,7 @@ class RhfFock {
 
   struct Workspace {
     Eigen::VectorXd coulomb;
-    Matrix factor, transformed, exchange;
+    Matrix factor, transformed, exchange, derivative;
   };
   const AoIntegrals& ao_;
   ScfIntegralMode mode_;
@@ -45,6 +47,10 @@ class RhfFock {
   std::unique_ptr<ScratchVolumes> files_;
   std::vector<ScratchBlock> blocks_;
   Matrix cache_;
+  // Stacked L_P Cocc blocks, keyed by the exact occupied frame. Allocated
+  // only for RI-JK responses when the full cache fits the solver budget.
+  bool cache_response_ = false;
+  Matrix response_frame_, half_transforms_;
   std::vector<Workspace> work_;
   double seconds_ = 0;
 };

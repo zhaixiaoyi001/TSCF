@@ -29,10 +29,12 @@ struct OrthogonalizationOptions {
   double diff_s_thresh = 1e-6;  // -1 disables tighter direct Fock screening.
 };
 
+enum class ScfOptimizer { automatic, diis, trah };
+
 // Existing C++ callers can keep the shared relative energy and normalized
 // commutator threshold. Supplying criteria replaces that convergence test.
 struct RhfOptions {
-  int max_iterations = 100;
+  int max_iterations = 125;
   double convergence = 1e-9;
   std::optional<ScfCriteria> criteria;
   ScfIntegralOptions integrals;
@@ -41,13 +43,17 @@ struct RhfOptions {
   std::size_t memory_bytes = std::numeric_limits<std::size_t>::max();
   std::filesystem::path scratch_directory = "tmp";
   OrthogonalizationOptions orthogonalization;
+  ScfOptimizer optimizer = ScfOptimizer::automatic;
+  int auto_trah_iter = 20;  // First slow-progress check.
+  int auto_trah_ninter = 10;  // Log-gradient regression window (>= 2).
+  double auto_trah_tol = 1.125;  // Minimum expected improvement factor.
 };
 
 // Owns the last SCF energy, orbitals, and density.
 // Correlation requires convergence.
 struct RhfResult {
   double energy = 0.0;  // Includes nuclear repulsion, in hartree.
-  Matrix coefficients;  // AO rows and MO columns, ordered by orbital energy.
+  Matrix coefficients;  // AO rows and MO columns, occupied first, sorted within blocks.
   Eigen::VectorXd orbital_energies;  // Hartree, in coefficient column order.
   Matrix density;  // Per-spin AO density.
   Eigen::Index occupied = 0;

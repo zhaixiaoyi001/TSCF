@@ -139,8 +139,7 @@ else()
 endif()
 
 include(GNUInstallDirs)
-set(MP2_BASIS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/basis"
-    CACHE PATH "Directory containing Gaussian94 orbital basis and ECP data")
+set(tscf_source_basis_dir "${CMAKE_CURRENT_SOURCE_DIR}/basis")
 set(tscf_basis_install_dir "${CMAKE_INSTALL_DATADIR}/tscf/basis")
 
 add_library(tscf_objects OBJECT
@@ -181,6 +180,8 @@ add_library(tscf_objects OBJECT
     src/orbitals/orbitals.cpp
     src/rhf/fock.cpp
     src/rhf/rhf.cpp
+    src/rhf/trah.cpp
+    src/rhf/trah_scf.cpp
     src/rhf/orthogonalization.cpp
     src/runtime/execution.cpp
 )
@@ -190,7 +191,7 @@ target_include_directories(tscf_objects
 target_compile_features(tscf_objects PUBLIC cxx_std_17)
 target_compile_definitions(tscf_objects PRIVATE
     TSCF_RI_MAX_AM=${tscf_ri_am}
-    MP2_BASIS_DIR="${MP2_BASIS_DIR}"
+    TSCF_SOURCE_BASIS_DIR="${tscf_source_basis_dir}"
     TSCF_INSTALL_BASIS_DIR="${CMAKE_INSTALL_FULL_DATADIR}/tscf/basis")
 target_link_libraries(tscf_objects
     PUBLIC ${LIBINT2_CXX_TARGET} ${Eigen3_TARGET} OpenMP::OpenMP_CXX
@@ -233,7 +234,7 @@ if(tscf_backend_count)
 endif()
 
 install(TARGETS TSCF RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
-install(DIRECTORY "${MP2_BASIS_DIR}/" DESTINATION "${tscf_basis_install_dir}"
+install(DIRECTORY "${tscf_source_basis_dir}/" DESTINATION "${tscf_basis_install_dir}"
     FILES_MATCHING PATTERN "*.g94" PATTERN "LICENSE" PATTERN "PYSCF-*")
 install(FILES LICENSE IntegratorXX-LICENSE.txt THIRD_PARTY_NOTICES.md DESTINATION "${CMAKE_INSTALL_DOCDIR}")
 install(DIRECTORY deps/licenses DESTINATION "${CMAKE_INSTALL_DOCDIR}/deps")
@@ -288,6 +289,11 @@ if(BUILD_TESTING)
     target_link_libraries(tscf_dlpno_triples_test PRIVATE tscf_objects)
     add_test(NAME dlpno_triples COMMAND tscf_dlpno_triples_test)
 
+    add_executable(tscf_trah_test test/trah.cpp)
+    target_include_directories(tscf_trah_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_trah_test PRIVATE tscf_objects)
+    add_test(NAME trah COMMAND tscf_trah_test)
+
     add_executable(tscf_ccsd_test test/ccsd.cpp)
     target_include_directories(tscf_ccsd_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_ccsd_test PRIVATE tscf_objects)
@@ -309,7 +315,7 @@ if(BUILD_TESTING)
         "-DTSCF=$<TARGET_FILE:TSCF>" "-DSOURCE=${CMAKE_CURRENT_SOURCE_DIR}"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/test/dlpno_triples_cli.cmake")
     set_tests_properties(orthogonalization_cli grid dlpno_triples dlpno_triples_cli scf_ri scf_ri_cli dlpno_ccsd dlpno_ccsd_cli scf_cli ri_cli ri_local_mp2 dlpno_orbitals ccsd_core ccsd_cli PROPERTIES
-        ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${MP2_BASIS_DIR}"
+        ENVIRONMENT "LIBINT_NUM_THREADS=1;TSCF_BASIS_DIR=${tscf_source_basis_dir}"
         TIMEOUT 120)
     if(TSCF_USE_LAPACK)
         set_property(TEST ccsd_cli APPEND PROPERTY ENVIRONMENT

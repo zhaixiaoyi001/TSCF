@@ -321,6 +321,17 @@ void matrices(const AoIntegrals& ao, const RhfOptions& o) {
     check((delta + builder.contribution(sad, {}, 1e-15, {})).isApprox(
           builder.contribution(density, {}, 1e-15, {}), 1e-11), "incremental RI-J");
   } else {
+    // Compare repeated actions and a changed frame against direct contraction
+    // of the indefinite density. A trial build must not invalidate the frame.
+    Matrix frame = occupied;
+    for (int i = 0; i < 3; ++i) {
+      if (i == 2) frame = identity.leftCols(1);
+      const Matrix tangent = identity.middleCols(i + 1, 1);
+      const Matrix delta = frame * tangent.transpose() + tangent * frame.transpose();
+      const Matrix expected = builder.contribution(delta, {}, 1e-15, {});
+      check(builder.contribution(delta, frame, 1e-15, {}, &tangent).isApprox(expected, 1e-10),
+            "RI-JK response frame");
+    }
     auto truncated = o;
     truncated.integrals.metric_cutoff = 1e-3;
     FitMetric info{};
@@ -431,6 +442,13 @@ void storage(const Molecule& hydrogen, RhfOptions o, const fs::path& root) {
     near(disk.energy, ram.energy, "disk energy");
     check(fs::is_empty(o.scratch_directory), "normal cleanup");
   }
+  if (jk) {
+    auto constrained = o;
+    constrained.optimizer = ScfOptimizer::trah;
+    const auto result = run_rhf(ao, constrained, report);
+    check(result.converged && plan.disk && peak <= constrained.memory_bytes, "disk TRAH");
+    near(result.energy, ram.energy, "disk TRAH energy");
+  }
   o.memory_bytes = fixed;
   rejects([&] { run_rhf(ao, o, report); }, "requested threads 4");
   const auto serial = run_rhf(AoIntegrals(hydrogen, {"cc-pvtz"}), o);
@@ -480,6 +498,29 @@ int main() {
     storage(h2, o, suite.path());
   }
   const AoIntegrals ao(water, {"cc-pvdz"}, 2);
+  for (auto o : {strict_scf(), j, jk}) {
+    const auto& system = o.integrals.mode == Mode::ri_j ? hydrogen : ao;
+    o.optimizer = ScfOptimizer::diis;
+    const auto reference = run_rhf(system, o);
+    for (auto mode : {ScfOptimizer::trah, ScfOptimizer::automatic}) {
+      o.optimizer = mode;
+      o.auto_trah_iter = 2;
+      o.auto_trah_ninter = 2;
+      o.auto_trah_tol = 1e6;
+      bool switched = false;
+      const auto optimized = run_rhf(system, o, [&](const ProgressEvent& e) {
+        if (const auto* step = std::get_if<ScfIteration>(&e)) {
+          if (!step->trah_reason.empty() && o.integrals.mode == Mode::ri_jk)
+            check(step->fock_builds == step->iteration, "duplicate RI-JK entry build");
+          switched |= !step->trah_reason.empty();
+        }
+      });
+      check(optimized.converged && switched, "TRAH convergence");
+      near(optimized.energy, reference.energy, "TRAH energy");
+      check((optimized.orbital_energies - reference.orbital_energies).norm() < 1e-7,
+            "TRAH canonical energies");
+    }
+  }
   overlap_methods();
   separated_hydrogen(hydrogen);
   for (const auto& options : {strict_scf(), j, jk}) screening(hydrogen, options);
