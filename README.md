@@ -12,16 +12,10 @@ optional triples, effective core potentials (ECPs) and Molden orbital export.
 
 ## Quick start
 
-TSCF requires Linux, CMake ≥ 3.18 and a C++17 compiler with OpenMP.
-CMake builds missing [dependencies](#installation) during configuration.
-For a full source build, install CMake ≥ 3.19, a C compiler, Boost headers,
-GMP with C++ support and Python.
-
-From the repository root, build TSCF and run the [water example](test/h2o.inp).
+After [building TSCF](#installation), run the [water example](test/h2o.inp)
+from the repository root.
 
 ```sh
-cmake -S . -B build
-cmake --build build --parallel
 ./build/TSCF test/h2o.inp
 ```
 
@@ -612,7 +606,32 @@ Storage choices preserve precision and truncation thresholds.
 
 ## Installation
 
-After the [quick start](#quick-start), test and install the build.
+TSCF requires Linux, CMake ≥ 3.18 and a C++17 compiler with OpenMP.
+CMake builds missing dependencies during configuration.
+For a full source build, install CMake ≥ 3.19, a C compiler, Boost headers,
+GMP with C++ support and Python.
+
+From the repository root, configure and build TSCF.
+
+```sh
+cmake -S . -B build
+cmake --build build --parallel
+```
+
+Set the `CMAKE_BUILD_PARALLEL_LEVEL` environment variable during configuration
+to control parallelism for dependency builds and Libint2 integral source
+generation. Use a positive integer to specify the maximum number of jobs.
+The following example allows up to four jobs.
+
+```sh
+CMAKE_BUILD_PARALLEL_LEVEL=4 cmake -S . -B build
+```
+
+If the variable is unset or empty, dependency builds use the detected
+processor count (falling back to two), and Libint2 chooses its own
+parallelism for source generation.
+
+Run the regression tests and install TSCF.
 
 ```sh
 ctest --test-dir build --output-on-failure
