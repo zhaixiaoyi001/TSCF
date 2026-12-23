@@ -51,7 +51,9 @@ PnoPair truncate_pair(const Matrix& t, Eigen::Index i, Eigen::Index j, const Mat
   p.i = i;
   p.j = j;
   Eigen::SelfAdjointEigenSolver<Matrix> solver;
-  diagonalize(solver, pair_density(t, options.prepare_cc && i == j));
+  Matrix density = pair_density(t, options.prepare_cc && i == j);
+  if (options.spin_summed_pno_density) density *= 2;
+  diagonalize(solver, density);
   check_occupations(solver.eigenvalues(), "PNO");
   p.occupations = solver.eigenvalues().reverse();
   Eigen::Index rank = energies.size();
@@ -84,6 +86,12 @@ double semicanonical_energy(const Matrix& k, const Eigen::VectorXd& energies,
   return energy;
 }
 
+CcPairSpace cc_pair_space(PnoPair p, const Matrix& virtuals, double sum) {
+  return {p.i, p.j, p.weak, virtuals * p.coefficients,
+          std::move(p.initial), std::move(p.integrals),
+          (sum - p.denominators.diagonal().array()) * 0.5};
+}
+
 PnoPair build_pno_pair(Eigen::Index i, Eigen::Index j, const Matrix& k,
                        const Eigen::VectorXd& energies, double occupied_sum,
                        const DlpnoMp2Options& options) {
@@ -92,12 +100,13 @@ PnoPair build_pno_pair(Eigen::Index i, Eigen::Index j, const Matrix& k,
   return truncate_pair(t, i, j, k, energies, occupied_sum, options);
 }
 
-CcPairSpace rebuild_cc(const PnoPair& p, double sum, const DlpnoMp2Options& options) {
+CcPairSpace rebuild_cc(const PnoPair& p, double sum, const DlpnoMp2Options& options,
+                       Eigen::VectorXd* occupations) {
   const Eigen::VectorXd energies = (sum - p.denominators.diagonal().array()) * 0.5;
   auto q = truncate_pair(p.initial, p.i, p.j, p.integrals, energies, sum, options);
-  return {p.i, p.j, p.weak, p.coefficients * q.coefficients,
-          std::move(q.initial), std::move(q.integrals),
-          (sum - q.denominators.diagonal().array()) * 0.5};
+  if (occupations) *occupations = std::move(q.occupations);
+  q.weak = p.weak;
+  return cc_pair_space(std::move(q), p.coefficients, sum);
 }
 
 }  // namespace tscf::detail

@@ -197,6 +197,8 @@ target_link_libraries(tscf_objects
     PUBLIC ${LIBINT2_CXX_TARGET} ${Eigen3_TARGET} OpenMP::OpenMP_CXX
     PRIVATE ${IntegratorXX_TARGET} ${ecpint_TARGET} Threads::Threads)
 if(TSCF_USE_MKL)
+    # Preserve the rounding steps in the compensated Coulomb metric product.
+    set_property(SOURCE src/common/linalg.cpp APPEND PROPERTY COMPILE_OPTIONS -fp-model=precise)
     add_custom_target(tscf_check_oneapi_environment
         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/OneApiEnvironment.cmake"
         VERBATIM)
@@ -254,6 +256,11 @@ if(BUILD_TESTING)
         test/boys_benchmark.cpp src/cli/input.cpp src/cli/memory_limit.cpp)
     target_include_directories(tscf_boys_benchmark PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_link_libraries(tscf_boys_benchmark PRIVATE tscf_objects)
+
+    add_executable(tscf_dlpno_alignment EXCLUDE_FROM_ALL
+        test/dlpno_alignment.cpp src/cli/input.cpp src/cli/memory_limit.cpp)
+    target_include_directories(tscf_dlpno_alignment PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(tscf_dlpno_alignment PRIVATE tscf_objects)
 
     add_executable(tscf_scf_ri_test test/scf_ri.cpp)
     target_include_directories(tscf_scf_ri_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")

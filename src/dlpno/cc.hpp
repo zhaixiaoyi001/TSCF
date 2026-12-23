@@ -20,12 +20,33 @@ struct PairGraph {
   const std::vector<Pair>& pairs;
   std::vector<size_t> slots;
   std::vector<std::map<size_t, Matrix>> overlaps;
+  std::vector<Pair> singles_frames;
+  std::vector<std::map<Index, Matrix>> single_overlaps;
+  DlpnoWeakPairMode weak_mode;
+  bool pair_singles_fock = false;
+  bool diagonal_pair_dressing = false;
 
   // Builds the reverse index. Overlaps are populated after memory preflight.
-  explicit PairGraph(const DlpnoMp2Result& mp2);
+  explicit PairGraph(const DlpnoMp2Result& mp2, DlpnoWeakPairMode weak = DlpnoWeakPairMode::coupled);
+  // Resolves a doubles or singles frame ID.
+  const Pair& frame(size_t id) const {
+    return id < pairs.size() ? pairs[id] : singles_frames[id - pairs.size()];
+  }
+  // Returns the total number of frames, including inactive weak pairs.
+  size_t frame_count() const { return pairs.size() + singles_frames.size(); }
+  // Returns true if the frame belongs to the CCSD equations.
+  bool active(const Pair& p) const { return weak_mode != DlpnoWeakPairMode::energy_only || !p.weak; }
+  // Weak double amplitudes participate only in the coupled mode.
+  bool use_doubles(const Pair& p) const { return weak_mode == DlpnoWeakPairMode::coupled || !p.weak; }
+  // Provides the residual and denominators' T1 frame.
+  const Pair& singles(Index i) const { return singles_frames.empty() ? get(i, i) : singles_frames[i]; }
+  // Returns the map from the singles basis of orbital i to p.
+  const Matrix& single_overlap(const Pair& p, Index i) const {
+    return singles_frames.empty() ? overlap(p, get(i, i)) : single_overlaps[p.id].at(i);
+  }
   // Returns a retained pair or null for a screened edge.
   const Pair* find(Index i, Index j) const;
-  // Requires an edge already known to exist from the common-neighbor list.
+  // Requires a known edge. An occupied neighbor alone need not have a frame.
   const Pair& get(Index i, Index j) const { return *find(i, j); }
   // Returns the map from q coordinates to p, without assuming invertibility.
   const Matrix& overlap(const Pair& p, const Pair& q) const {
@@ -41,7 +62,7 @@ inline Eigen::Index upper_start(Eigen::Index i, Eigen::Index m) {
 // Four-center rows pack the upper triangle in row order. RI rows are dense.
 // Cross contains adjacent J,K column blocks for both occupied orientations.
 struct LocalBlock {
-  Matrix factors, cross;
+  Matrix factors, cross, singles_linear;
   std::vector<ScratchBlock> locations;
   Index rows = 0, cols = 0;
 };
@@ -72,12 +93,16 @@ class LocalStore {
   }
   // Borrows exact mixed-domain J,K terms for a strong target.
   const Matrix& cross(const Pair& p) const { return blocks_[p.id].cross; }
+  // Borrows the linear two-electron R1 operator in neighbor order, if built.
+  const Matrix& singles_linear(const Pair& p) const { return blocks_[p.id].singles_linear; }
   // Writes a symmetric AO product for the untransformed four-center leg.
   void bra(const Pair& p, Index row, Matrix& left) const;
   // True for a symmetric (whitened) factorization.
   bool ri() const { return !source_; }
   // Maps a residual task to its pair, starting with expensive contractions.
   size_t scheduled_pair(size_t task) const { return schedule_[task]; }
+  // Returns the number of scheduled, active frames.
+  size_t tasks() const { return schedule_.size(); }
   // Returns the amplitude phase footprint before releasing any AO cache.
   size_t iteration_bytes() const { return iteration_bytes_; }
   // Copies final cumulative scratch counters after all workers join.

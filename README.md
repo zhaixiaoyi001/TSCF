@@ -460,7 +460,7 @@ For standalone MP2, place individual overrides after the preset.
 - `TCutDO` selects projected atomic orbitals (PAOs) by differential overlap. All PAOs on a selected atom enter the domain. Defaults are `PAONormThresh 1e-10` and `PAOOverlapThresh 1e-8`. `FineGrid false` uses 60 radial shells with up to 302 angular points (12,084 points per atom). `FineGrid true` uses 80 shells with up to 590 angular points (32,236 points per atom).
 - `TCutMKN` selects fitting atoms by modified Mulliken population. The pair uses the union of the two occupied orbital domains.
 - `TCutDOij` (1e-5) and `TCutPre` (1e-6 Eh for NormalPNO) jointly screen distant off-diagonal pairs. `TCutDOPre` (3e-2) selects the transition-dipole domain. `TCutPNO` sets the pair density occupation cutoff.
-- `MaxIter` (100) limits local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
+- `MaxIter` (100) limits standalone local MP2 iterations. The corrected MP2 energy includes the iterated retained pairs, the distant-pair estimate and the PNO truncation correction.
 
 For a full-domain comparison, set `TCutDO`, `TCutDOij`, `TCutPre` and `TCutPNO`
 to zero. Also zero `TCutMKN` for fitted correlation and both `TCutPairs` and
@@ -471,14 +471,13 @@ to zero. Also zero `TCutMKN` for fitted correlation and both `TCutPairs` and
 <details>
 <summary>DLPNO-CCSD pair classes and stopping criteria</summary>
 
-This example overrides the occupation cutoff and shows the default iteration
-limits and CC tolerances.
+This example overrides the occupation cutoff and shows the default CCSD
+iteration limit and convergence tolerances.
 
 ```text
 %DLPNO
     TightPNO
     TCutPNO 1e-8
-    MaxIter 100
     CCMaxIter 100
     CCEnergyTol 1e-9
     CCR1Tol 1e-7
@@ -486,22 +485,42 @@ limits and CC tolerances.
 %end
 ```
 
-`TCutPairsMP2` (1e-5 Eh for NormalPNO) eliminates off-diagonal pairs with small coarse-domain
-energies. `TCutPairs` classifies the retained pairs by the magnitude of their
-fine-domain energies, counting both orientations. Diagonal pairs remain strong.
+All four presets use the same CCSD equations for four-center and RI
+calculations, including the CCSD stage of (T0) and (T). They differ in the
+domains, pairs and PNOs retained.
 
-The initial MP2 space uses min(TCutPNO, 1e−10) and the rebuilt CC space
-uses TCutPNO. Both stages multiply the cutoff by 0.03 for diagonal pairs.
-Standalone MP2 uses a uniform cutoff.
+- The coarse semicanonical MP2 pass uses 2 × `TCutDO` and, for RI,
+  10 × `TCutMKN`. It compares the absolute pair energy, counting both
+  orientations, with `TCutPairsMP2` for elimination and `TCutPairs` for
+  strong-pair selection. Diagonal pairs remain strong. Setting
+  `TCutPairsMP2 0` keeps all pairs that pass the distant-pair screen.
+- The fine pass builds spin-summed pair densities from semicanonical MP2
+  amplitudes. All doubles use `TCutPNO`. Each occupied orbital has an
+  independent singles space with cutoff 0.03 × `TCutPNO`. The CCSD
+  preparation skips MP2 iterations, so `MaxIter` has no effect here.
+- For Sc through Zn, TSCF selects whole occupied columns by their projected
+  3s and 3p semicore character and localizes the two blocks separately.
+  `TScalePNOCore` (0.01) multiplies both cutoffs for semicore orbitals and
+  pairs involving them. Set it to 1 to disable the separation and scaling.
+  With `Localize false`, the occupied columns retain their input form.
+- Only strong pairs supply CCSD integral and amplitude updates. Occupied
+  sums cover all active orbitals. The linear singles interaction uses
+  strong-pair PNOs. The T₁-dependent virtual and occupied-virtual Fock
+  terms for singles use diagonal pair PNOs.
 
-Weak doubles stay at their projected MP2 values and contribute to singles,
-strong doubles and the energy. The final correlation energy includes strong
-and weak pair energies, eliminated-pair and dipole estimates, and one PNO
-correction computed when rebuilding the CC space.
+The final correlation energy sums the strong-pair CCSD energy, the
+untruncated fine-domain MP2 energy of weak pairs, eliminated-pair and
+dipole estimates, and the strong-pair PNO truncation correction.
+`CCMaxIter` limits CCSD iterations. The absolute energy change (Eh) and
+both unpreconditioned residual norms must pass together. The doubles
+norm counts both orientations.
 
-`CCMaxIter` limits CCSD iterations. The absolute energy change (Eh) and both
-unpreconditioned residual norms must pass together. The doubles norm counts
-both orientations. Failure to converge in either MP2 or CCSD stops the job.
+The C++ options start with full domains, all PNOs and all pairs strong.
+Set the integral type and, for triples, the mode. Then call
+`apply_pno_preset(options, PnoPreset::normal)` on the complete
+`DlpnoCcsdOptions` or `DlpnoCcsdTOptions` before applying individual
+overrides. The [RI-JK comparison cases](test/orca_normal_pno/README.md)
+include separate CCSD and semicanonical triples results for NormalPNO.
 
 </details>
 
@@ -521,18 +540,22 @@ extension. Setting a custom `TCutPairs` retains the previous rules
 `TCutPairsMP2 = min(1e-6, 0.1 × TCutPairs)` in Eh. An explicit screen
 value, including zero, overrides that screen alone.
 
-| Preset | TCutPre (Eh) | TCutPairsMP2 (Eh) |
-| --- | ---: | ---: |
-| LoosePNO | 1e-6 | 1e-4 |
-| NormalPNO | 1e-6 | 1e-5 |
-| TightPNO | 1e-7 | 1e-6 |
-| VeryTightPNO | 1e-8 | 1e-7 |
+| Preset | TCutPre (Eh) | TCutPairsMP2 (Eh) | TCutDOTriplesPre | TCutDOTriples |
+| --- | ---: | ---: | ---: | ---: |
+| LoosePNO | 1e-6 | 1e-4 | 8e-2 | 4e-2 |
+| NormalPNO | 1e-6 | 1e-5 | 4e-2 | 2e-2 |
+| TightPNO | 1e-7 | 1e-6 | 2e-2 | 1e-2 |
+| VeryTightPNO | 1e-8 | 1e-7 | 2e-2 | 1e-2 |
+
+The preliminary and refined triples cutoffs are 4 and 2 times the preset
+`TCutDO`, respectively. Overriding `TCutDO` changes pair domains only.
+Set `TCutDOTriplesPre` and `TCutDOTriples` to change the triples domains.
 
 Each candidate requires all three pairs. By default only one of those
 pairs may be weak. Changing the preset can therefore change which triples
 enter (T0) and (T), as well as the CC amplitudes used to construct triple
 natural orbitals (TNOs). All four levels share the
-[Psi4 triples cutoffs](https://github.com/psi4/psi4/blob/v1.11/psi4/src/read_options.cc#L2721-L2748).
+[Psi4 TNO occupation cutoffs](https://github.com/psi4/psi4/blob/v1.11/psi4/src/read_options.cc#L2721-L2748).
 The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
 1e-8 and 1e-7. The CLI prints both after applying any `%DLPNO` overrides.
 
@@ -541,7 +564,7 @@ The refined (T0) cutoff is 1e-9. The iterative strong and weak cutoffs are
 | `TCutTNOPre`, `TCutTNO` | 1e-7, 1e-9 | Preliminary and refined TNO occupation cutoffs |
 | `MinTNOs` | 9 | Minimum positive rank, capped by the PAO rank |
 | `TriplesMaxWeakPairs` | 1 | Maximum weak edges among ij, ik, jk (0–3), counting repetitions |
-| `TCutDOTriplesPre`, `TCutDOTriples` | 2e-2, 1e-2 | PAO differential overlap cutoffs |
+| `TCutDOTriplesPre`, `TCutDOTriples` | 4e-2, 2e-2 (NormalPNO) | PAO differential overlap cutoffs |
 | `TCutMKNTriplesPre`, `TCutMKNTriples` | 1e-1, 1e-2 | RI-only fitting population cutoffs |
 | `AutoTriplesPre` | true | With nonzero `TCutTriplesWeak`, sample the preliminary pass to decide whether to finish screening. |
 | `TCutTriplesWeak` | 1e-8 Eh | Keep only the preliminary contribution below this magnitude. Zero skips the preliminary pass. |

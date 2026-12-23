@@ -12,6 +12,7 @@
 #include <Eigen/Eigenvalues>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace tscf {
@@ -27,6 +28,69 @@ void check_reference(const AoIntegrals& ao, const RhfResult& ref) {
       rank > n || ref.coefficients.rows() != n || ref.orbital_energies.size() != rank ||
       !ref.coefficients.allFinite() || !ref.orbital_energies.allFinite())
     throw std::invalid_argument("DLPNO requires a matching converged RHF reference");
+}
+
+// Selects the occupied subspace with the strongest total semicore character.
+// Localized jobs put it last; unlocalized jobs label the supplied columns.
+Index select_semicore(const AoIntegrals& ao, const Matrix& active, const DlpnoOptions& options,
+                      DlpnoOrbitals& result) {
+  const Index n = active.cols();
+  if (!n) return 0;
+  const auto character = detail::semicore_character(ao, active * result.rotation);
+  if (!character.radial_dimensions) return 0;
+  const Eigen::SelfAdjointEigenSolver<Matrix> solver(character.weights);
+  if (solver.info() != Eigen::Success || !solver.eigenvalues().allFinite())
+    throw std::runtime_error("Semicore occupied projection failed");
+  // Missing or frozen directions can leave only small projected tails.
+  constexpr double minimum_character = 0.1;
+  const Index count = std::min(character.radial_dimensions,
+      (solver.eigenvalues().array() >= minimum_character).count());
+  result.semicore.resize(n);
+  if (!count) return 0;
+  if (options.localize && !options.select_semicore_columns) {
+    if (count < n) result.rotation = (result.rotation * solver.eigenvectors()).eval();
+    std::fill(result.semicore.end() - count, result.semicore.end(), true);
+  } else {
+    std::vector<Index> order(n);
+    std::iota(order.begin(), order.end(), Index{0});
+    std::stable_sort(order.begin(), order.end(), [&](Index i, Index j) {
+      return character.weights(i, i) > character.weights(j, j);
+    });
+    for (Index i = 0; i < count; ++i) result.semicore[order[i]] = true;
+    if (options.localize) {
+      // Keep the starting order within each block. Rotating the entire
+      // occupied space here would mix valence tails into the semicore.
+      std::iota(order.begin(), order.end(), Index{0});
+      std::stable_partition(order.begin(), order.end(), [&](Index i) { return !result.semicore[i]; });
+      result.rotation = result.rotation(Eigen::placeholders::all, order).eval();
+      std::fill(result.semicore.begin(), result.semicore.end(), false);
+      std::fill(result.semicore.end() - count, result.semicore.end(), true);
+    }
+  }
+  return count;
+}
+
+// Applies independent right rotations to the valence and semicore columns.
+void localize_subspaces(detail::Moments moments, Index semicore, const DlpnoOptions& options,
+                        DlpnoOrbitals& result, const ProgressCallback& progress, size_t memory) {
+  const Index n = result.rotation.cols(), valence = n - semicore;
+  if (!semicore || !valence) {
+    detail::optimize_boys(std::move(moments), options, result, progress, memory);
+    return;
+  }
+  for (const auto& [first, count] :
+       {std::pair<Index, Index>{0, valence}, {valence, semicore}}) {
+    if (count < 2) continue;
+    detail::Moments block;
+    for (size_t k = 0; k < block.size(); ++k)
+      block[k] = moments[k].block(first, first, count, count);
+    DlpnoOrbitals local;
+    local.rotation = Matrix::Identity(count, count);
+    detail::optimize_boys(std::move(block), options, local, progress, memory);
+    auto columns = result.rotation.middleCols(first, count);
+    columns = (columns * local.rotation).eval();
+    result.sweeps.insert(result.sweeps.end(), local.sweeps.begin(), local.sweeps.end());
+  }
 }
 
 }  // namespace
@@ -63,7 +127,7 @@ DlpnoOrbitals prepare_dlpno_orbitals(const AoIntegrals& ao, const RhfResult& ref
 
 DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& ref,
                                        const DlpnoOptions& options, const ProgressCallback& progress,
-                                       std::array<Matrix, 3>* position) {
+                                       std::array<Matrix, 3>* position, bool semicore) {
   const detail::ScopedThreads threads(ao.threads());
   DlpnoOrbitals result;
   result.pao_overlap_thresh = options.pao_overlap_thresh;
@@ -80,6 +144,7 @@ DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& r
   const auto saved = position ? checked_product(3, matrix_bytes(active.rows(), active.rows())) : 0;
   const auto memory = detail::checked_sum(checked_sum(retained, saved),
       detail::orbital_bytes(active.rows(), n, options.optimizer));
+  const Index core = semicore ? select_semicore(ao, active, options, result) : 0;
   if (options.localize && n > 1) {
     detail::Step localization(progress, "Foster-Boys localization", memory);
     const Matrix initial = active * result.rotation;
@@ -89,7 +154,7 @@ DlpnoOrbitals detail::prepare_orbitals(const AoIntegrals& ao, const RhfResult& r
       if (position) (*position)[k] = std::move(moments[k]);
       moments[k] = std::move(projected);
     }
-    detail::optimize_boys(std::move(moments), options, result, progress, memory);
+    localize_subspaces(std::move(moments), core, options, result, progress, memory);
     if (!(result.rotation.transpose() * result.rotation).isIdentity(1e-10))
       throw std::runtime_error("Boys occupied rotation orthogonality check failed");
     localization.finish(DlpnoStep::Boundary::localization);

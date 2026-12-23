@@ -1,0 +1,15 @@
+! RI-DLPNO-CCSD RI-JK def2-SVP def2/JK def2-SVP/C VeryTightSCF
+%np 1
+%mem 5GB
+%ccsd
+    frozen-core
+%end
+%DLPNO
+    NormalPNO
+    Storage Memory
+%end
+0 1
+%xyz
+O    -4.3418626    2.0106287   -0.2494386
+C    -3.4561368    1.3063810   -0.1673834
+%xyz

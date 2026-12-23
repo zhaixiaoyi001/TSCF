@@ -14,6 +14,9 @@
 
 namespace tscf::detail {
 
+// Number of virtual slices combined in one numerator matrix multiplication.
+inline constexpr Eigen::Index triples_contraction_batch = 4;
+
 using TripleKey = std::array<Index, 3>;
 
 struct Triple {

@@ -71,18 +71,32 @@ void ri_projection() {
   }
 }
 
-// Checks the pair-dependent screens and common triples defaults against
-// the CC presets for both integral paths and both triples algorithms.
+// Checks that direct CCSD and both triples modes use the same pair model.
+void check_cc_preset(const DlpnoCcsdOptions& cc, PnoPreset level, double pno) {
+  const auto& m = cc.mp2;
+  check(m.prepare_cc && m.preset == level && !m.retain_all_pnos &&
+            m.t_cut_pno == pno && m.diagonal_pno_cutoff() == pno &&
+            !m.t_cut_pno_singles && m.singles_pno_cutoff() == 0.03 * pno &&
+            m.orbitals.select_semicore_columns && m.t_scale_pno_core == 0.01 &&
+            m.coarse_fit_scale == 10 && !m.screen_ordered_pairs && m.classify_coarse_pairs &&
+            m.semicanonical_singles && m.semicanonical_doubles && m.semicanonical_mp2 &&
+            m.spin_summed_pno_density && m.weak_pairs == DlpnoWeakPairMode::energy_only &&
+            m.full_occupied_interactions && cc.pair_singles_fock && cc.diagonal_pair_dressing &&
+            !cc.mixed_singles_integrals, "semicanonical CCSD preset");
+}
+
+// Checks the pair and triples screens for both integral paths and verifies
+// that standalone MP2 retains its own cutoffs and amplitude iterations.
 void presets() {
   struct Expected {
     PnoPreset level;
-    double pno, pairs, doi, mkn, pre, coarse;
+    double mp2_pno, pno, pairs, doi, mkn, pre, coarse;
   };
   const Expected profiles[] = {
-      {PnoPreset::loose, 1e-6, 1e-3, 2e-2, 1e-3, 1e-6, 1e-4},
-      {PnoPreset::normal, 3.33e-7, 1e-4, 1e-2, 1e-3, 1e-6, 1e-5},
-      {PnoPreset::tight, 1e-7, 1e-5, 5e-3, 1e-3, 1e-7, 1e-6},
-      {PnoPreset::very_tight, 1e-8, 1e-6, 5e-3, 1e-4, 1e-8, 1e-7}};
+      {PnoPreset::loose, 1e-7, 1e-6, 1e-3, 2e-2, 1e-3, 1e-6, 1e-4},
+      {PnoPreset::normal, 1e-8, 3.33e-7, 1e-4, 1e-2, 1e-3, 1e-6, 1e-5},
+      {PnoPreset::tight, 1e-9, 1e-7, 1e-5, 5e-3, 1e-3, 1e-7, 1e-6},
+      {PnoPreset::very_tight, 1e-10, 1e-8, 1e-6, 5e-3, 1e-4, 1e-8, 1e-7}};
   DlpnoCcsdTOptions t;
   auto& m = t.ccsd.mp2;
   check(t.t_cut_tno == 0 && t.max_weak_pairs == 3 && m.retain_all_pnos && !m.t_cut_pairs,
@@ -90,19 +104,29 @@ void presets() {
   t.max_iterations = 42;
   for (const auto& p : profiles) {
     for (bool ri : {true, false}) {
+      DlpnoMp2Options mp2;
+      mp2.integrals.ri = ri;
+      apply_pno_preset(mp2, p.level);
+      check(!mp2.prepare_cc && !mp2.semicanonical_mp2 && !mp2.spin_summed_pno_density &&
+                mp2.t_cut_pno == p.mp2_pno && mp2.t_scale_pno_core == 1, "standalone MP2 preset");
+      DlpnoCcsdOptions cc;
+      cc.mp2.integrals.ri = ri;
+      cc.mp2.t_cut_pno_singles = 0;
+      apply_pno_preset(cc, p.level);
+      check_cc_preset(cc, p.level, p.pno);
       m.integrals.ri = ri;
       for (bool iterative : {true, false}) {
         t.mode = iterative ? DlpnoTriplesMode::iterative : DlpnoTriplesMode::t0;
         apply_pno_preset(t, p.level);
-        check(m.preset == p.level && !m.retain_all_pnos && m.t_cut_pno == p.pno &&
-                  m.t_cut_pairs == p.pairs && m.t_cut_do == p.doi && m.t_cut_do_ij == 1e-5 &&
+        check_cc_preset(t.ccsd, p.level, p.pno);
+        check(m.t_cut_pairs == p.pairs && m.t_cut_do == p.doi && m.t_cut_do_ij == 1e-5 &&
                   m.t_cut_mkn == (ri ? p.mkn : 0), "CC preset");
         near(m.t_cut_pre, p.pre, 1e-20, "distant pair screen");
         near(m.t_cut_pairs_mp2, p.coarse, 1e-20, "coarse pair screen");
         check(t.auto_triples_pre && t.max_iterations == 42 &&
                   t.t_cut_tno_pre == 1e-7 && t.t_cut_tno == 1e-9 &&
                   t.min_tnos == 9 && t.max_weak_pairs == 1 && t.t_cut_triples_weak == 1e-8 &&
-                  t.t_cut_do_pre == 0.02 && t.t_cut_do == 0.01 &&
+                  t.t_cut_do_pre == 4 * p.doi && t.t_cut_do == 2 * p.doi &&
                   t.t_cut_mkn_pre == (ri ? 0.1 : 0) && t.t_cut_mkn == (ri ? 0.01 : 0),
               "shared triples screens");
         check(t.f_cut_t == (iterative ? 1e-3 : 0) && t.t_cut_iter == (iterative ? 1e-5 : 0),

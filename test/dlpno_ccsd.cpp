@@ -1,6 +1,7 @@
 // Full-domain, screened and storage regressions for the local CC equations.
 // The small determinant-space oracle uses no CC intermediates.
 #include "dlpno/cc.hpp"
+#include "dlpno/orbitals.hpp"
 #include "cc/ccsd_integrals.hpp"
 #include "tscf/correlation_integrals.hpp"
 #include "tscf/mp2.hpp"
@@ -96,16 +97,216 @@ Vector oracle(const Vector& ref, const Matrix& f, const Matrix& eri,
   return exponential(h, t1, t2, -1);
 }
 
+// Checks the linear R1 term with different, nonorthogonal singles subspaces.
+// A centered difference with extrapolation cancels the higher T1 powers.
+void mixed_singles_check(DlpnoCcsdResult& state, const PairGraph& graph, const LocalStore& store,
+                         const Matrix& f, const Matrix& eri) {
+  const Vector ref = Vector::Unit(256, 15);
+  const Matrix doubles = Matrix::Zero(4, 4);
+  for (const auto& p : graph.pairs)
+    state.doubles.push_back(Matrix::Zero(p.energies.size(), p.energies.size()));
+  state.singles.resize(2);
+  const auto difference = [&](double scale) {
+    Matrix t1(2, 2);
+    for (Index i = 0; i < 2; ++i) {
+      state.singles[i] = Vector::Constant(1, scale * (i == 0 ? 0.04 : -0.03));
+      t1.row(i) = (graph.singles(i).coefficients * state.singles[i]).transpose();
+    }
+    const auto local = cc_residual(graph, store, state, 1);
+    const Vector exact = oracle(ref, f, eri, t1, doubles);
+    Vector error(2);
+    for (Index i = 0; i < 2; ++i) {
+      Vector singles(2);
+      for (Index a = 0; a < 2; ++a) singles[a] = excite(ref, 2 + a, i, 0).dot(exact);
+      error[i] = local.singles[i][0] - graph.singles(i).coefficients.col(0).dot(singles);
+    }
+    return error;
+  };
+  const Vector linear = (8 * (difference(1) - difference(-1)) -
+                         (difference(2) - difference(-2))) / 12;
+  near(linear.norm(), 0, 1e-11, "mixed-space linear R1");
+}
+
+// With T1 fixed at zero, the CCD residual is quadratic in T2. Its odd part
+// tests linear couplings between different truncated pair spaces independently
+// of the projection approximations in the quadratic intermediates.
+void projected_ccd(const AoIntegrals& ao, const RhfResult& hf, const DlpnoCcsdOptions& o,
+                   const DlpnoMp2Result& mp2, const Matrix& f, const Matrix& eri,
+                   bool diagonal_only = false) {
+  DlpnoCcsdResult state;
+  state.mp2 = mp2;
+  for (auto& p : state.mp2.cc_pairs) {
+    const double angle = 0.2 + 0.6 * p.id;
+    Vector c(2);
+    c << std::cos(angle), std::sin(angle);
+    p.coefficients = c;
+    p.energies = Vector::Constant(1, c.array().square().matrix().dot(f.diagonal().tail(2)));
+    Matrix k(2, 2);
+    for (int a = 0; a < 2; ++a)
+      for (int b = 0; b < 2; ++b)
+        k(a, b) = eri(4*p.i + 2+a, 4*p.j + 2+b);
+    p.integrals = c.transpose() * k * c;
+    p.amplitudes = Matrix::Zero(1, 1);
+  }
+  // Retain both occupied labels even when the off-diagonal doubles
+  // frame is absent. The (ii|jj) ladder must still connect the diagonals.
+  if (diagonal_only)
+    for (auto& p : state.mp2.cc_pairs) p.weak = p.i != p.j;
+  PairGraph graph(state.mp2, DlpnoWeakPairMode::energy_only);
+  LocalStore store(ao, hf, o, graph, state, {});
+  state.singles.assign(2, Vector::Zero(1));
+  state.doubles.assign(graph.pairs.size(), Matrix::Zero(1, 1));
+  const Vector ref = Vector::Unit(256, 15);
+  const auto error = [&](double sign) {
+    Matrix t2 = Matrix::Zero(4, 4);
+    for (const auto& p : graph.pairs) {
+      if (p.weak) continue;
+      const double t = sign * (0.07 - 0.02 * p.id);
+      state.doubles[p.id](0, 0) = t;
+      const Matrix block = t * p.coefficients * p.coefficients.transpose();
+      t2.block(2 * p.i, 2 * p.j, 2, 2) = block;
+      t2.block(2 * p.j, 2 * p.i, 2, 2) = block.transpose();
+    }
+    const Vector h = oracle(ref, f, eri, Matrix::Zero(2, 2), t2);
+    const auto local = cc_residual(graph, store, state, 1);
+    Vector delta = Vector::Zero(graph.pairs.size());
+    for (const auto& p : graph.pairs) {
+      if (p.weak) continue;
+      Matrix exact(2, 2);
+      for (int a = 0; a < 2; ++a) {
+        const Vector single = excite(ref, a+2, p.i, 0);
+        for (int b = 0; b < 2; ++b) exact(a, b) = excite(single, b+2, p.j, 1).dot(h);
+      }
+      const auto c = p.coefficients.col(0);
+      delta[p.id] = local.doubles[p.id](0, 0) - c.dot(exact * c);
+    }
+    return delta;
+  };
+  near((error(1) - error(-1)).norm(), 0, 1e-11, "mixed-space linear CCD residual");
+}
+
+// Contracts the T1-dependent Fvv and Fov in dense virtual coordinates.
+// A projector restricts every virtual index, including the internal T1.
+std::pair<Vector, Vector> fock_action(const Matrix& eri, const Matrix& t, Index i,
+                                     const Matrix& projector) {
+  const Matrix s = t * projector;
+  Vector action = Vector::Zero(4);
+  for (Index p = 0; p < 4; ++p)
+    for (Index b = 0; b < 2; ++b)
+      for (Index l = 0; l < 2; ++l)
+        for (Index c = 0; c < 2; ++c)
+          action[p] += s(i, b) * s(l, c) *
+              (2 * eri(4*p+2+b, 4*l+2+c) - eri(4*p+2+c, 4*l+2+b));
+  return {projector * action.tail(2), action.head(2)};
+}
+
+// Compares changes in both residuals with explicit MO contractions. Each
+// doubles space has rank one, so the projected T2 uses a squared overlap.
+void diagonal_dressing_check(const AoIntegrals& ao, const RhfResult& hf,
+                             const DlpnoCcsdOptions& o, DlpnoCcsdResult& state,
+                             const PairGraph& graph, const LocalStore& store,
+                             const Matrix& eri, const Matrix& t) {
+  PairGraph dressed(state.mp2, DlpnoWeakPairMode::energy_only);
+  dressed.pair_singles_fock = dressed.diagonal_pair_dressing = true;
+  LocalStore reduced(ao, hf, o, dressed, state, {});
+  check(reduced.tasks() + 2 == store.tasks(), "no independent singles integral blocks");
+  for (Index i = 0; i < 2; ++i) state.singles[i] = t.row(i).transpose();
+  for (const auto& p : graph.pairs) state.doubles[p.id](0, 0) = 0.033 - 0.011 * p.id;
+  const auto before = cc_residual(graph, store, state, 1);
+  const auto after = cc_residual(dressed, reduced, state, 1);
+  Matrix delta = Matrix::Zero(2, 2);
+  for (Index i = 0; i < 2; ++i) {
+    const auto c = graph.get(i, i).coefficients.col(0);
+    const auto full = fock_action(eri, t, i, Matrix::Identity(2, 2));
+    const auto pair = fock_action(eri, t, i, c * c.transpose());
+    for (Index k = 0; k < 2; ++k)
+      if (graph.find(k, i)) delta(k, i) = pair.second[k] - full.second[k];
+    const Vector expected = pair.first - full.first - t.transpose() * delta.col(i);
+    near((after.singles[i] - before.singles[i] - expected).norm(), 0, 1e-11, "diagonal Fock R1");
+  }
+  for (const auto& p : graph.pairs) {
+    if (p.weak) continue;
+    double expected = 0;
+    for (Index i : {p.i, p.j})
+      for (Index k = 0; k < 2; ++k)
+        if (const auto* ik = graph.find(i, k)) {
+          const double s = p.coefficients.col(0).dot(ik->coefficients.col(0));
+          expected -= delta(k, p.i + p.j - i) * s * s * state.doubles[ik->id](0, 0);
+        }
+    near(after.doubles[p.id](0, 0) - before.doubles[p.id](0, 0), expected, 1e-11, "diagonal Fock R2");
+  }
+}
+
+// Tests the R1 Jacobian with rank-one doubles, full singles and an
+// off-diagonal occupied Fock element. Form both virtual projections from
+// the dense MO integrals, independently of the pair factorization.
+void pair_fock_check(const AoIntegrals& ao, const RhfResult& hf, const DlpnoCcsdOptions& o,
+                     const DlpnoMp2Result& mp2, const Matrix& f, const Matrix& eri) {
+  for (bool skip : {false, true}) {
+    DlpnoCcsdResult state;
+    state.mp2 = mp2;
+    state.mp2.cc_singles.resize(2);
+    for (auto& s : state.mp2.cc_singles)
+      s = {Matrix::Identity(2, 2), hf.orbital_energies.tail(2)};
+    for (auto& p : state.mp2.cc_pairs) {
+      p.weak = skip && p.i != p.j;
+      const double angle = 0.4 + 0.7 * p.id;
+      p.coefficients = (Vector(2) << std::cos(angle), std::sin(angle)).finished();
+      p.energies = Vector::Ones(1);
+      p.integrals = p.amplitudes = Matrix::Zero(1, 1);
+      state.doubles.push_back(Matrix::Zero(1, 1));
+    }
+    PairGraph graph(state.mp2, DlpnoWeakPairMode::energy_only);
+    graph.pair_singles_fock = true;
+    LocalStore store(ao, hf, o, graph, state, {});
+    Matrix t(2, 2);
+    t << 0.011, -0.032, 0.027, -0.013;
+    const auto sample = [&](double scale) {
+      state.singles = {scale * t.row(0).transpose(), scale * t.row(1).transpose()};
+      const auto r = cc_residual(graph, store, state, 1);
+      Matrix out(2, 2);
+      for (Index i = 0; i < 2; ++i) out.row(i) = r.singles[i].transpose();
+      return out;
+    };
+    const Matrix linear = (8 * (sample(1) - sample(-1)) - (sample(2) - sample(-2))) / 12;
+    Matrix expected = t * f.bottomRightCorner(2, 2) - f.topLeftCorner(2, 2).transpose() * t;
+    for (Index i = 0; i < 2; ++i)
+      for (Index k = 0; k < 2; ++k) {
+        if (skip && i != k) continue;
+        const Vector c = graph.get(i, k).coefficients.col(0);
+        double integral = 0;
+        for (Index a = 0; a < 2; ++a)
+          for (Index b = 0; b < 2; ++b)
+            integral += c[a] * c[b] * (2 * eri(4*i+2+a, 4*k+2+b) - eri(4*i+k, 4*(2+a)+2+b));
+        expected.row(i) += integral * t.row(k).dot(c) * c.transpose();
+      }
+    near((linear - expected).norm(), 0, 1e-11, "pair-projected linear R1");
+    diagonal_dressing_check(ao, hf, o, state, graph, store, eri, t);
+  }
+}
+
 // Compares a fixed nonzero step with both the determinant oracle and TSCF's
 // dense CCSD update. Only this tiny test constructs a global doubles matrix.
-void one_step(bool ri) {
+void one_step(bool ri, bool separate_singles = false, bool mixed = false) {
   AoIntegrals ao({{{1, 0, 0, 0}, {1, 0, 0, 1.4}, {1, 0, 0, 4.1}, {1, 0, 0, 5.6}}}, {"sto-3g"});
   const auto hf = run_rhf(ao, {100, 1e-11});
   DlpnoCcsdOptions o;
+  o.mixed_singles_integrals = mixed;
   if (ri) o.mp2.integrals = {true, {"cc-pvdz/C"}};
   DlpnoCcsdResult state;
   state.mp2 = run_dlpno_mp2(ao, hf, o.mp2);
   check(state.mp2.converged, "H4 preparation");
+  if (separate_singles) {
+    const Vector one = Vector::Constant(2, std::sqrt(0.5));
+    state.mp2.cc_singles.resize(2);
+    for (auto& s : state.mp2.cc_singles)
+      s = {one, Vector::Constant(1, hf.orbital_energies.tail(2).mean())};
+    if (mixed) {
+      auto& s = state.mp2.cc_singles[1];
+      s.coefficients << 0.6, -0.8;
+      s.energies[0] = s.coefficients.col(0).array().square().matrix().dot(hf.orbital_energies.tail(2));
+    }
+  }
   PairGraph graph(state.mp2);
   LocalStore store(ao, hf, o, graph, state, {});
   Matrix x = hf.coefficients, f = Matrix::Zero(4, 4);
@@ -116,6 +317,10 @@ void one_step(bool ri) {
   provider.factor(1);
   const auto values = provider.ovov(x, x, 0, 4, 1);
   const Matrix eri = Eigen::Map<const Matrix>(values.data(), 16, 16);
+  if (mixed && separate_singles) {
+    mixed_singles_check(state, graph, store, f, eri);
+    return;
+  }
   CcsdIntegrals dense(2, 2);
   const int pairs[] = {0, 4, 5, 2, 3, 6, 7, 10, 14, 15};
   for (int i = 0; i < 10; ++i) {
@@ -125,25 +330,37 @@ void one_step(bool ri) {
   }
   Matrix t1(2, 2), t2(4, 4), n1, n2;
   t1 << 0.011, -0.032, 0.027, -0.013;
+  if (separate_singles)
+    for (int i = 0; i < 2; ++i) t1.row(i).setConstant(t1.row(i).mean());
   for (int i = 0; i < 4; ++i)
     for (int j = 0; j <= i; ++j)
       t2(i, j) = t2(j, i) = 0.004 * (3*i - 7*j + 2);
   for (const auto& p : graph.pairs) {
     const auto& c = p.coefficients;
-    if (p.i == p.j) state.singles.push_back(c.transpose() * t1.row(p.i).transpose());
+    if (p.i == p.j)
+      state.singles.push_back(graph.singles(p.i).coefficients.transpose() * t1.row(p.i).transpose());
     state.doubles.push_back(c.transpose() * t2.block(2*p.i, 2*p.j, 2, 2) * c);
   }
   const auto r = cc_residual(graph, store, state, 1);
   ccsd_update_amplitudes(f, t1, t2, dense, n1, n2);
   const Vector ref = Vector::Unit(256, 15);
   const Vector h = oracle(ref, f, eri, t1, t2);
+  if (separate_singles)
+    for (int i = 0; i < 2; ++i) {
+      Vector dense_residual(2);
+      for (int a = 0; a < 2; ++a) dense_residual[a] = excite(ref, 2 + a, i, 0).dot(h);
+      near(r.singles[i][0], graph.singles(i).coefficients.col(0).dot(dense_residual),
+           1e-11, "independent projected R1");
+    }
   for (int ia = 0; ia < 4; ++ia) {
     const int i = ia / 2, a = ia % 2;
     const Vector single = excite(ref, a+2, i, 0);
     const double d = f(i,i) - f(2+a,2+a);
-    const double r1 = graph.get(i,i).coefficients.row(a).dot(r.singles[i]);
-    near(r1, single.dot(h), 1e-11, "direct R1");
-    near(t1(i,a) + r1/d, n1(i,a), 1e-11, "dense singles");
+    if (!separate_singles) {
+      const double r1 = graph.singles(i).coefficients.row(a).dot(r.singles[i]);
+      near(r1, single.dot(h), 1e-11, "direct R1");
+      near(t1(i,a) + r1/d, n1(i,a), 1e-11, "dense singles");
+    }
     for (int jb = 0; jb < 4; ++jb) {
       const int j = jb / 2, b = jb % 2;
       const auto& p = graph.get(i,j);
@@ -152,6 +369,11 @@ void one_step(bool ri) {
       near(r2, excite(single, b+2, j, 1).dot(h), 1e-11, "direct R2");
       near(t2(ia,jb) + r2/(d + f(j,j) - f(2+b,2+b)), n2(ia,jb), 1e-11, "dense doubles");
     }
+  }
+  if (!separate_singles && !mixed) {
+    projected_ccd(ao, hf, o, state.mp2, f, eri);
+    projected_ccd(ao, hf, o, state.mp2, f, eri, true);
+    pair_fock_check(ao, hf, o, state.mp2, f, eri);
   }
 }
 
@@ -214,7 +436,53 @@ void full_limit(const Molecule& mol) {
       near(r.strong_energy, *r.corrected_energy, 1e-12, "no full-domain corrections");
       check(!r.mp2.domains.distant && !r.mp2.domains.eliminated && !r.mp2.domains.weak,
             "all pairs strong");
+      if (rotation == 2) {
+        o.mp2.semicanonical_singles = o.mp2.semicanonical_doubles = o.mp2.semicanonical_mp2 = true;
+        const auto independent = run_dlpno_ccsd(ao, ref, o);
+        check(independent.converged && independent.mp2.cc_singles.size() == 4 &&
+              !independent.mp2.iterations, "independent full-rank PNOs");
+        near(*independent.corrected_energy, *r.corrected_energy, 1e-8, "full-rank PNO and guess invariance");
+        o.mp2.full_occupied_interactions = true;
+        o.mp2.weak_pairs = DlpnoWeakPairMode::energy_only;
+        o.pair_singles_fock = true;
+        const auto projected = run_dlpno_ccsd(ao, ref, o);
+        check(projected.converged, "pair singles Fock full limit");
+        near(*projected.corrected_energy, *r.corrected_energy, 1e-8, "pair Fock full-rank invariance");
+        apply_pno_preset(o, PnoPreset::normal);
+        o.mp2.retain_all_pnos = true;
+        o.mp2.t_cut_do = o.mp2.t_cut_mkn = o.mp2.t_cut_do_ij = 0;
+        o.mp2.set_cc_pair_cutoff(0);
+        const auto dressed = run_dlpno_ccsd(ao, ref, o);
+        check(dressed.converged, "diagonal dressing full limit");
+        near(*dressed.corrected_energy, *r.corrected_energy, 1e-8, "diagonal dressing invariance");
+      }
     }
+  }
+}
+
+// Whole-column selection must preserve the semicore projector of the
+// unlocalized input, even if the semicore columns are interleaved.
+void semicore_columns() {
+  AoIntegrals ao({{{30, 0, 0, 0}}}, {"def2-SVP"});
+  const auto hf = run_rhf(ao, {125, 1e-11});
+  check(hf.converged, "zinc reference");
+  DlpnoOptions o;
+  o.localize = false;
+  o.select_semicore_columns = true;
+  const Index n = hf.occupied - validate_orbitals(ao, hf, o);
+  Matrix permutation = Matrix::Identity(n, n);
+  permutation.col(1).swap(permutation.col(n - 1));
+  o.initial_rotation = permutation;
+  const auto input = prepare_orbitals(ao, hf, o, {}, nullptr, true);
+  o.localize = true;
+  const auto localized = prepare_orbitals(ao, hf, o, {}, nullptr, true);
+  check(std::count(input.semicore.begin(), input.semicore.end(), true) == 4,
+        "zinc semicore count");
+  const Matrix overlap = input.rotation.transpose() * localized.rotation;
+  for (Index i = 0; i < n; ++i) {
+    check(localized.semicore[i] == (i >= n - 4), "semicore column order");
+    near(overlap.row(i).tail(4).squaredNorm(), input.semicore[i] ? 1 : 0, 1e-11,
+         "separate valence and semicore rotations");
   }
 }
 
@@ -245,12 +513,21 @@ void weak_checks(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOpt
   near(weak, r.weak_energy, 1e-12, "weak energy");
   near(*r.corrected_energy, strong + weak + domains.eliminated_energy +
        domains.dipole_energy + domains.pno_correction, 1e-12, "five energy terms");
+  PairGraph zero_mode(r.mp2, DlpnoWeakPairMode::zero_doubles);
+  zero_mode.overlaps = graph.overlaps;
+  const auto zero = cc_residual(zero_mode, store, r, 1);
   for (const auto& p : graph.pairs)
     if (p.weak) r.doubles[p.id].setZero();
   const auto perturbed = cc_residual(graph, store, r, 1);
   double r1 = 0, r2 = 0;
-  for (const auto& v : perturbed.singles) r1 += v.squaredNorm();
-  for (const auto& v : perturbed.doubles) r2 += v.squaredNorm();
+  for (size_t i = 0; i < perturbed.singles.size(); ++i) {
+    r1 += perturbed.singles[i].squaredNorm();
+    near((zero.singles[i] - perturbed.singles[i]).norm(), 0, 1e-13, "zero weak doubles R1");
+  }
+  for (size_t i = 0; i < perturbed.doubles.size(); ++i) {
+    r2 += perturbed.doubles[i].squaredNorm();
+    near((zero.doubles[i] - perturbed.doubles[i]).norm(), 0, 1e-13, "zero weak doubles R2");
+  }
   check(r1 > 1e-12 && r2 > 1e-12, "weak to strong and singles coupling");
 }
 
@@ -263,9 +540,7 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
   for (bool ri : {false, true}) {
     DlpnoCcsdOptions o;
     if (ri) o.mp2.integrals = {true, {"cc-pvdz/C"}};
-    apply_pno_preset(o.mp2, PnoPreset::normal);
-    o.mp2.t_cut_pre = 1e-6;
-    o.mp2.t_cut_do_ij = 1e-5;
+    apply_pno_preset(o, PnoPreset::normal);
     o.mp2.t_cut_pairs_mp2 = 1e-6;
     if (!distant) o.mp2.t_cut_pairs = 1;
     o.scratch_directory = root;
@@ -274,18 +549,31 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
     double energy = 0;
     for (int team : {1, 2, 4}) {
       AoIntegrals parallel(mol, {basis}, team);
-      auto r = run_dlpno_ccsd(parallel, ref, o, [&](const ProgressEvent&) {
+      size_t cached_pairs = 0;
+      auto r = run_dlpno_ccsd(parallel, ref, o, [&](const ProgressEvent& event) {
         check(caller == std::this_thread::get_id(), "worker callback");
+        if (const auto* timing = std::get_if<DlpnoTiming>(&event))
+          cached_pairs = timing->cached_pair_blocks;
       });
-      check(r.converged && !r.timing.volumes, "RAM convergence");
+      check(r.converged && !r.timing.volumes && !r.mp2.iterations, "RAM convergence");
+      check(ri == (cached_pairs > 0), "shared RI projections in the coarse and fine passes");
       if (team == 1) energy = *r.corrected_energy;
       near(*r.corrected_energy, energy, 1e-10, "thread invariance");
       if (distant) {
         check(r.mp2.domains.distant == 16 && r.mp2.domains.dipole_energy < 0, "dimer screen");
         for (const auto& p : r.mp2.cc_pairs)
-          check(p.neighbors.size() == 4 && p.paos.size() == 7 &&
+          check(p.neighbors.size() == 8 && p.paos.size() == 7 &&
                 (!ri || p.fitting_atoms.size() == 3), "dimer locality");
-      } else if (team == 4) weak_checks(ao, ref, o, r);
+      } else {
+        double weak = 0;
+        for (const auto& p : r.mp2.cc_pairs) {
+          if (!p.weak) continue;
+          check(r.doubles[p.id] == p.amplitudes, "fixed semicanonical weak doubles");
+          weak += 2 * (pair_energy(p.integrals, p.amplitudes) + p.weak_projection);
+        }
+        check(r.mp2.domains.weak == 6 && weak < 0, "six weak off-diagonal pairs");
+        near(r.weak_energy, weak, 1e-12, "energy-only weak pairs");
+      }
     }
     o.force_disk = true;
     const auto disk = run_dlpno_ccsd(ao, ref, o);
@@ -293,12 +581,21 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
           disk.timing.bytes_read == disk.iterations * disk.timing.bytes_written &&
           fs::is_empty(root), "volume lifecycle");
     near(*disk.corrected_energy, energy, 1e-10, "disk equivalence");
-    if (distant) {
+    if (!distant) {
+      // Exercise the separately configurable coupled equations with shared
+      // diagonal spaces, which are outside the four production presets.
+      DlpnoCcsdOptions coupled;
+      coupled.mp2.integrals = o.mp2.integrals;
+      coupled.mp2.retain_all_pnos = false;
+      coupled.mp2.t_cut_pno = o.mp2.t_cut_pno;
+      coupled.mp2.t_cut_pairs = 1;
+      weak_checks(ao, ref, coupled, run_dlpno_ccsd(ao, ref, coupled));
+    } else {
       // Force every energy contribution to be nonzero in the same job.
       o.force_disk = false;
       o.mp2.t_cut_pairs = 0.01;
       o.mp2.t_cut_pairs_mp2 = 0.001;
-      // Discard a direction even with the tighter diagonal singles cutoff.
+      // Force a nonzero strong-pair projection loss.
       o.mp2.t_cut_pno = 1e-3;
       const auto r = run_dlpno_ccsd(ao, ref, o);
       const auto& d = r.mp2.domains;
@@ -411,6 +708,44 @@ void boundaries(const Molecule& water) {
   check(r.converged && r.mp2.domains.eliminated == 6, "coarse elimination");
   near(*r.corrected_energy, r.strong_energy + r.mp2.domains.eliminated_energy +
        r.mp2.pno_correction, 1e-12, "eliminated energy counted once");
+  o.mp2.semicanonical_singles = o.mp2.semicanonical_doubles = o.mp2.semicanonical_mp2 = true;
+  o.mp2.weak_pairs = DlpnoWeakPairMode::zero_doubles;
+  o.mp2.full_occupied_interactions = true;
+  o.mp2.strong_pair_mask = std::vector<std::pair<Index, Index>>{{0, 0}, {1, 1}, {2, 2}, {3, 3}};
+  r = run_dlpno_ccsd(ao, ref, o);
+  check(r.converged && r.mp2.cc_pairs.size() == 10 && r.mp2.domains.eliminated == 6 &&
+        r.mp2.domains.weak == 0 && r.mp2.domains.strong == 4, "integral-only screened pairs");
+  near(*r.corrected_energy, r.strong_energy + r.mp2.domains.eliminated_energy +
+       r.mp2.pno_correction, 1e-12, "integral-only frames add no energy");
+
+  o = {};
+  o.freeze_singles = true;
+  o.mp2.retain_all_pnos = false;
+  o.mp2.t_cut_pno = o.mp2.t_cut_pairs = 1;
+  o.mp2.semicanonical_singles = o.mp2.semicanonical_doubles = o.mp2.semicanonical_mp2 = true;
+  o.mp2.weak_pairs = DlpnoWeakPairMode::zero_doubles;
+  const auto narrow = run_dlpno_ccsd(ao, ref, o);
+  o.mp2.weak_integral_pno_scale = 0;
+  const auto wide = run_dlpno_ccsd(ao, ref, o);
+  check(narrow.converged && wide.converged && wide.mp2.domains.weak == 6,
+        "weak integral space convergence");
+  for (const auto& p : wide.mp2.cc_pairs)
+    check(p.energies.size() == narrow.mp2.cc_pairs[p.id].energies.size() + (p.weak ? 1 : 0),
+          "only weak integral ranks grow");
+  for (const auto& s : wide.singles) check(s.isZero(), "T1 remains frozen");
+  near(wide.weak_energy, narrow.weak_energy, 1e-13, "weak MP2 ledger unchanged");
+  near(wide.mp2.pno_correction, narrow.mp2.pno_correction, 1e-13, "strong PNO correction unchanged");
+
+  o.mp2.weak_integral_pno_scale = 1;
+  o.mp2.weak_pairs = DlpnoWeakPairMode::energy_only;
+  o.mp2.full_occupied_interactions = true;
+  o.freeze_singles = false;
+  o.pair_singles_fock = true;
+  const auto sparse = run_dlpno_ccsd(ao, ref, o);
+  check(sparse.converged && sparse.mp2.domains.strong == 4, "diagonal strong frames");
+  near(sparse.weak_energy, narrow.weak_energy, 1e-13, "weak energy with full occupied sums");
+  o.mixed_singles_integrals = true;
+  rejects([&] { run_dlpno_ccsd(ao, ref, o); }, "Pair singles Fock requires");
 
   const double a = 1.19;
   AoIntegrals ch4({{{6, 0, 0, 0}, {1, a, a, a}, {1, a, -a, -a},
@@ -433,6 +768,12 @@ int main() {
   Molecule water{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
   one_step(false);
   one_step(true);
+  one_step(false, true);
+  one_step(true, true);
+  one_step(false, true, true);
+  one_step(true, true, true);
+  one_step(true, false, true);
+  semicore_columns();
   truncated_hydrogen();
   full_limit(water);
   boundaries(water);

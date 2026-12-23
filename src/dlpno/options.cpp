@@ -1,5 +1,5 @@
-// Local correlation presets. Psi4 1.11 varies the pair graph and PNO spaces
-// with PNO_CONVERGENCE and uses common triples cutoffs for all four levels.
+// Local correlation presets for iterative MP2, semicanonical CC preparation,
+// strong-pair CCSD and both triples corrections.
 #include "tscf/dlpno.hpp"
 
 #include <algorithm>
@@ -49,19 +49,35 @@ void apply_pno_preset(DlpnoMp2Options& o, PnoPreset preset) {
   o.t_cut_do = p.doi;
   o.t_cut_mkn = o.integrals.ri ? p.mkn : 0;
   o.t_cut_pno = o.prepare_cc ? p.cc_pno : p.mp2_pno;
-  if (o.prepare_cc) {
-    o.set_cc_pair_cutoff(p.pairs);
-    // ORCA 6.1.1 uses a tenth of TCutPairs for its three CC presets.
-    // Keep the capped rule above for explicit user-defined pair thresholds.
-    o.t_cut_pairs_mp2 = 0.1 * p.pairs;
-  }
+  if (!o.prepare_cc) return;
+
+  o.set_cc_pair_cutoff(p.pairs);
+  // Only explicit user-defined pair thresholds use the capped coarse screen.
+  o.t_cut_pairs_mp2 = 0.1 * p.pairs;
+  o.t_cut_do_ij = 1e-5;
+  o.t_scale_pno_core = 0.01;
+  o.orbitals.select_semicore_columns = true;
+  o.coarse_fit_scale = 10;
+  o.screen_ordered_pairs = false;
+  o.classify_coarse_pairs = true;
+  o.semicanonical_singles = o.semicanonical_doubles = o.semicanonical_mp2 = true;
+  o.t_cut_pno_singles.reset();
+  o.spin_summed_pno_density = true;
+  o.weak_pairs = DlpnoWeakPairMode::energy_only;
+  o.weak_integral_pno_scale = 1;
+  o.full_occupied_interactions = true;
+}
+
+void apply_pno_preset(DlpnoCcsdOptions& cc, PnoPreset preset) {
+  cc.mp2.prepare_cc = true;
+  apply_pno_preset(cc.mp2, preset);
+  cc.mixed_singles_integrals = false;
+  cc.pair_singles_fock = cc.diagonal_pair_dressing = true;
 }
 
 void apply_pno_preset(DlpnoCcsdTOptions& t, PnoPreset preset) {
-  auto& prep = t.ccsd.mp2;
-  prep.prepare_cc = true;
-  apply_pno_preset(prep, preset);
-  prep.t_cut_do_ij = 1e-5;
+  apply_pno_preset(t.ccsd, preset);
+  const auto& prep = t.ccsd.mp2;
 
   // These apply to the surviving occupied triangles. Only the iterative
   // correction rebuilds the TNO spaces with the strong and weak multipliers.
@@ -69,8 +85,10 @@ void apply_pno_preset(DlpnoCcsdTOptions& t, PnoPreset preset) {
   t.t_cut_tno = 1e-9;
   t.min_tnos = 9;
   t.max_weak_pairs = 1;
-  t.t_cut_do_pre = 0.02;
-  t.t_cut_do = 0.01;
+  // Map the weak and strong triples domain scales to the preliminary and
+  // refined passes. A later pair-domain override leaves these independent.
+  t.t_cut_do_pre = 4 * prep.t_cut_do;
+  t.t_cut_do = 2 * prep.t_cut_do;
   t.t_cut_mkn_pre = prep.integrals.ri ? 0.1 : 0;
   t.t_cut_mkn = prep.integrals.ri ? 0.01 : 0;
   t.t_cut_triples_weak = 1e-8;

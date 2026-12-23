@@ -19,6 +19,11 @@ using namespace detail;
 
 // Validates CC-specific settings before the expensive MP2 preparation.
 void validate_cc(const DlpnoCcsdOptions& o) {
+  if (o.diagonal_pair_dressing && !o.pair_singles_fock)
+    throw std::invalid_argument("Diagonal pair dressing requires pair singles Fock");
+  if (o.pair_singles_fock && (o.mixed_singles_integrals || !o.mp2.semicanonical_singles ||
+      o.mp2.weak_pairs != DlpnoWeakPairMode::energy_only))
+    throw std::invalid_argument("Pair singles Fock requires independent singles, energy-only weak pairs and no mixed singles integrals");
   if (o.max_iterations < 1 || o.diis_history < 0 || o.volume_bytes < sizeof(double))
     throw std::invalid_argument("Invalid local CC iteration, DIIS or volume limit");
   for (double x : {o.energy_convergence, o.r1_convergence, o.r2_convergence, o.denominator_threshold})
@@ -34,8 +39,9 @@ Vector initialize(const PairGraph& graph, DlpnoCcsdResult& state, double thresho
   Index size = 0;
   for (const auto& p : graph.pairs) {
     if (p.i == p.j) {
-      state.singles[p.i] = Vector::Zero(p.energies.size());
-      size += p.energies.size();
+      const auto rank = graph.singles(p.i).energies.size();
+      state.singles[p.i] = Vector::Zero(rank);
+      size += rank;
     }
     state.doubles.push_back(p.amplitudes);
     if (!p.weak) size += p.amplitudes.size();
@@ -43,7 +49,7 @@ Vector initialize(const PairGraph& graph, DlpnoCcsdResult& state, double thresho
   Vector gaps(size);
   Index pos = 0;
   for (Index i = 0; i < f.rows(); ++i) {
-    const auto& e = graph.get(i, i).energies;
+    const auto& e = graph.singles(i).energies;
     gaps.segment(pos, e.size()).array() = f(i, i) - e.array();
     pos += e.size();
   }
@@ -58,25 +64,36 @@ Vector initialize(const PairGraph& graph, DlpnoCcsdResult& state, double thresho
   return gaps;
 }
 
-// Collects the raw residuals and the energy before preconditioning. Project
-// each single separately, including for pairs with frozen MP2 doubles.
+// Contracts the unique pair including both occupied orientations.
+double cc_pair_energy(const PairGraph& g, const DlpnoCcsdResult& state, const Pair& p) {
+  if (p.screened) return 0;
+  if (!g.use_doubles(p)) return 2 * (pair_energy(p.integrals, state.doubles[p.id]) + p.weak_projection);
+  const Vector a = g.single_overlap(p, p.i) * state.singles[p.i];
+  const Vector b = g.single_overlap(p, p.j) * state.singles[p.j];
+  return (p.i == p.j ? 1 : 2) *
+      pair_energy(p.integrals, state.doubles[p.id] + a * b.transpose());
+}
+
+// Collects the raw residuals and the energy before preconditioning.
 void evaluate(const PairGraph& g, const LocalResidual& residual, DlpnoCcsdResult& state,
-              Vector& x, Vector& error) {
+              Vector& x, Vector& error, bool freeze_singles) {
   state.r1_norm = state.r2_norm = state.strong_energy = state.weak_energy = 0;
   Index pos = 0;
   for (size_t i = 0; i < state.singles.size(); ++i) {
     const auto& s = state.singles[i];
-    state.r1_norm += residual.singles[i].squaredNorm();
     x.segment(pos, s.size()) = s;
-    error.segment(pos, s.size()) = residual.singles[i];
+    if (freeze_singles) {
+      error.segment(pos, s.size()).setZero();
+    } else {
+      state.r1_norm += residual.singles[i].squaredNorm();
+      error.segment(pos, s.size()) = residual.singles[i];
+    }
     pos += s.size();
   }
   for (const auto& p : g.pairs) {
     const auto& t = state.doubles[p.id];
-    const Vector a = g.overlap(p, g.get(p.i, p.i)) * state.singles[p.i];
-    const Vector b = g.overlap(p, g.get(p.j, p.j)) * state.singles[p.j];
     const double weight = p.i == p.j ? 1 : 2;
-    const double energy = weight * pair_energy(p.integrals, t + a * b.transpose());
+    const double energy = cc_pair_energy(g, state, p);
     if (p.weak) {
       state.weak_energy += energy;
       continue;
@@ -120,7 +137,8 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
   while (state.iterations < o.max_iterations) {
     detail::Step iteration(progress, "DLPNO-CCSD iteration " +
                            std::to_string(state.iterations + 1), memory, disk);
-    evaluate(graph, cc_residual(graph, store, state, state.timing.workers), state, x, error);
+    evaluate(graph, cc_residual(graph, store, state, state.timing.workers), state, x, error,
+             o.freeze_singles);
     const double energy = state.strong_energy + state.weak_energy;
     const double change = energy - previous;
     if (!std::isfinite(change) || !std::isfinite(state.r1_norm) || !std::isfinite(state.r2_norm))
@@ -192,7 +210,9 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
   timing.mp2_seconds = prepared - start;
   if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
     const detail::ScopedThreads threads(ao.threads());
-    detail::PairGraph graph(result.mp2);
+    detail::PairGraph graph(result.mp2, mp2.weak_pairs);
+    graph.pair_singles_fock = options.pair_singles_fock;
+    graph.diagonal_pair_dressing = options.diagonal_pair_dressing;
     detail::LocalStore store(ao, ref, options, graph, result, progress,
                              triples ? triples->bytes() : 0, fit.get());
     const auto released = !triples && fit ? fit->cache_bytes() : 0;
@@ -207,8 +227,27 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     const auto gaps = initialize(graph, result, options.denominator_threshold);
     setup.finish();
     iterate(graph, store, gaps, options, result, progress, memory, disk);
+    if (mp2.report_pairs && progress && result.converged)
+      for (const auto& p : graph.pairs) {
+        using D = DlpnoPairDiagnostic;
+        const double energy = cc_pair_energy(graph, result, p);
+        progress(D{D::Stage::cc_energy, p.screened ? D::Class::eliminated :
+                    p.weak ? D::Class::weak : D::Class::strong,
+            size_t(p.i), size_t(p.j), energy, energy, p.paos.size(), p.fitting_atoms.size(),
+            size_t(p.energies.size())});
+      }
     timing.iteration_seconds = omp_get_wtime() - built;
     store.report(timing);
+    if (triples && mp2.weak_pairs == DlpnoWeakPairMode::energy_only) {
+      auto& mp = result.mp2;
+      std::vector<bool> present(triangular_size(mp.occupied_fock.rows()));
+      for (const auto& p : mp.cc_pairs) present[pair_slot(p.i, p.j)] = true;
+      for (auto& p : mp.cc_pairs) {
+        p.neighbors.clear();
+        for (Index i = 0; i < mp.occupied_fock.rows(); ++i)
+          if (present[pair_slot(p.i, i)] && present[pair_slot(p.j, i)]) p.neighbors.push_back(i);
+      }
+    }
   } else if (result.mp2.converged) {
     result.converged = true;
     result.corrected_energy = 0;

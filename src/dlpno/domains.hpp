@@ -70,8 +70,10 @@ Indices domain_union(const Indices& a, const Indices& b);
 
 // Retains diagonal and nonscreenable pairs. Accounts for discarded pairs
 // once, with both occupied orientations included in the dipole estimate.
+// If supplied, marks screened slots for later integral-only construction.
 std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoOrbitals& o, const Locality& data, const DlpnoMp2Options& options,
-    LocalDomains& stats, const std::array<Matrix, 3>* position = nullptr);
+    LocalDomains& stats, const std::array<Matrix, 3>* position = nullptr,
+    const ProgressCallback& progress = {}, std::vector<bool>* screened = nullptr);
 
 }  // namespace tscf::detail

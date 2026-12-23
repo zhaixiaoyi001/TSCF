@@ -9,6 +9,7 @@
 #include <libint2/basis.h>
 
 #include <algorithm>
+#include <array>
 #include <numeric>
 #include <stdexcept>
 
@@ -59,6 +60,45 @@ Index count_frozen_core_orbitals(const AoIntegrals& ao) {
   Index count = 0;
   for (size_t a = 0; a < ao.molecule().atoms.size(); ++a) count += explicit_core(ao, a);
   return count;
+}
+
+SemicoreCharacter semicore_character(const AoIntegrals& ao, const Matrix& occupied) {
+  const auto& basis = ao.basis();
+  const auto& atoms = ao.molecule().atoms;
+  const auto centers = basis.shell2atom(atoms);
+  std::vector<std::array<std::vector<Index>, 2>> rows(atoms.size());
+  for (size_t s = 0; s < basis.size(); ++s) {
+    const auto a = centers[s];
+    if (atoms[a].atomic_number < 21 || atoms[a].atomic_number > 30) continue;
+    size_t first = basis.shell2bf()[s];
+    for (const auto& c : basis[s].contr) {
+      if (c.l <= 1)
+        for (size_t u = 0; u < c.size(); ++u) rows[a][c.l].push_back(first + u);
+      first += c.size();
+    }
+  }
+  SemicoreCharacter character;
+  for (size_t a = 0; a < rows.size(); ++a) {
+    const auto ecp = ao.ecp_core_electrons()[a];
+    for (Index l = 0; l < 2; ++l) {
+      // The lowest radial s and p blocks model the inner shells. The last
+      // retained radial block represents 3s or 3p. Count only explicit shells.
+      const Index shells = l == 0 ? (3 - (ecp >= 2) - (ecp >= 4) - (ecp >= 12))
+                                  : (2 - (ecp >= 10) - (ecp >= 18));
+      const Index width = 2 * l + 1, count = shells * width;
+      const auto& r = rows[a][l];
+      if (!count || Index(r.size()) < count) continue;
+      const Matrix proxy = core_proxy(ao.overlap()(r, r), ao.core_hamiltonian()(r, r), count);
+      if (!proxy.size()) continue;
+      const Matrix projected =
+          (proxy.rightCols(width).transpose() * ao.overlap()(r, Eigen::placeholders::all)) * occupied;
+      if (!character.weights.size())
+        character.weights = Matrix::Zero(occupied.cols(), occupied.cols());
+      character.weights.noalias() += projected.transpose() * projected;
+      character.radial_dimensions += width;
+    }
+  }
+  return character;
 }
 
 Eigen::VectorX<Index> correlation_order(const AoIntegrals& ao, const RhfResult& ref,

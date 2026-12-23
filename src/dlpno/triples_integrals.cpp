@@ -141,26 +141,37 @@ void add_terms(const Triple& p, const Matrix& g, Index first, Index i, Index j, 
                const Eigen::Map<const Matrix>& tjk, const Matrix& tmk, const Vector& tk, Matrix& w, Matrix& v) {
   const Index r = tk.size(), n = p.neighbors.size(), width = g.rows() / 3;
   const TripleKey stride{r * r, r, 1};
-  Matrix connected(r, r);
-  for (Index a = 0; a < width; ++a) {
-    const double* ptr = g.row(i * width + a).data();
-    const Eigen::Map<const Matrix> row(ptr, 3, n + r);
-    const Eigen::Map<const Matrix> square(ptr + row.size(), r, r);
-    connected.noalias() = square * tjk;
-    Eigen::Map<Eigen::RowVectorXd>(connected.data(), r * r).noalias() -= row.row(j).head(n) * tmk;
-    for (Index b = 0; b < r; ++b)
-      for (Index c = 0; c < r; ++c) {
-        const Index z = (first + a) * stride[i] + b * stride[j] + c * stride[k];
-        w.data()[z] += connected(b, c);
-        v.data()[z] += connected(b, c) + 0.5 * row(j, n + b) * tk[c];
-      }
+  const Index batch = std::min(width, triples_contraction_batch);
+  Matrix virtual_integrals(batch * r, r), occupied_integrals(batch, n), connected(batch, r * r);
+  for (Index begin = 0; begin < width; begin += batch) {
+    const Index count = std::min(batch, width - begin);
+    for (Index a = 0; a < count; ++a) {
+      const auto* ptr = g.row(i * width + begin + a).data();
+      const Eigen::Map<const Matrix> row(ptr, 3, n + r);
+      virtual_integrals.middleRows(a * r, r) = Eigen::Map<const Matrix>(ptr + row.size(), r, r);
+      occupied_integrals.row(a) = row.row(j).head(n);
+    }
+    Eigen::Map<Matrix>(connected.data(), count * r, r).noalias() =
+        virtual_integrals.topRows(count * r) * tjk;
+    connected.topRows(count).noalias() -= occupied_integrals.topRows(count) * tmk;
+    for (Index a = 0; a < count; ++a) {
+      const auto* ptr = g.row(i * width + begin + a).data();
+      const Eigen::Map<const Matrix> row(ptr, 3, n + r);
+      const Eigen::Map<const Matrix> numerator(connected.row(a).data(), r, r);
+      for (Index b = 0; b < r; ++b)
+        for (Index c = 0; c < r; ++c) {
+          const Index z = (first + begin + a) * stride[i] + b * stride[j] + c * stride[k];
+          w.data()[z] += numerator(b, c);
+          v.data()[z] += numerator(b, c) + 0.5 * row(j, n + b) * tk[c];
+        }
+    }
   }
 }
 
-}  // namespace
-
-double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
-  const Index r = t.rows();
+// Contracts spin permutations against stored amplitudes or T0 denominators.
+template<class Amplitude>
+double contract_energy(const TripleKey& key, const Matrix& v, Amplitude amplitude) {
+  const Index r = v.rows();
   double sum = 0;
   // Spin traces for identity, cycles and transpositions are 8, 2 and -4.
   // Grouping the six ordered occupied tuples cancels the 1/6 prefactor,
@@ -170,10 +181,16 @@ double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
       for (Index c = 0; c < r; ++c) {
         const double spin = 8 * v(a, b * r + c) + 2 * (v(b, c * r + a) + v(c, a * r + b)) -
                             4 * (v(a, c * r + b) + v(b, a * r + c) + v(c, b * r + a));
-        sum += t(a, b * r + c) * spin;
+        sum += amplitude(a, b, c) * spin;
       }
   if (!std::isfinite(sum)) throw std::runtime_error("Nonfinite local triples energy");
   return (key[0] == key[1] || key[1] == key[2]) ? 0.5 * sum : sum;
+}
+
+}  // namespace
+
+double triple_energy(const TripleKey& key, const Matrix& t, const Matrix& v) {
+  return contract_energy(key, v, [&](Index a, Index b, Index c) { return t(a, b * t.rows() + c); });
 }
 
 void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
@@ -200,7 +217,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
   std::array<Matrix, 3> panels;
   for (int k = 0; k < 3; ++k) {
     const auto l = p.key[k];
-    singles[k] = p.coefficients.transpose() * graph.get(l, l).coefficients * cc.singles[l];
+    singles[k] = p.coefficients.transpose() * graph.singles(l).coefficients * cc.singles[l];
   }
   for (Index first = 0; first < r; first += tile) {
     const auto width = std::min(tile, r - first);
@@ -231,18 +248,21 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
   }
   profile.transform_worker_seconds += transforms;
   for (auto& panel : panels) panel.resize(0, 0);
-  Matrix t(r, r * r);
   const auto& e = p.energies;
-  for (Index u = 0; u < r; ++u)
-    for (Index b = 0; b < r; ++b)
-      for (Index c = 0; c < r; ++c)
-        t(u, b * r + c) = w(u, b * r + c) / (p.occupied_sum - e[u] - e[b] - e[c]);
-  p.energy = triple_energy(p.key, t, v);
+  const auto amplitude = [&](Index u, Index b, Index c) {
+    return w(u, b * r + c) / (p.occupied_sum - e[u] - e[b] - e[c]);
+  };
   if (state) {
+    Matrix t(r, r * r);
+    for (Index u = 0; u < r; ++u)
+      for (Index b = 0; b < r; ++b)
+        for (Index c = 0; c < r; ++c)
+          t(u, b * r + c) = amplitude(u, b, c);
+    p.energy = triple_energy(p.key, t, v);
     store.put(state->w, std::move(w));
     store.put(state->v, std::move(v));
     store.put(state->amplitudes[0], std::move(t));
-  }
+  } else p.energy = contract_energy(p.key, v, amplitude);
   profile.contraction_worker_seconds += omp_get_wtime() - start - transforms;
 }
 

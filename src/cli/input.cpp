@@ -258,6 +258,15 @@ void read_mp2_options(Input& input, Mp2Options& options) {
   input.fail("expected %end for %mp2 block");
 }
 
+// Applies the preset to the complete method so the CC equations and triples
+// domains agree with the selected pair thresholds.
+void set_local_preset(Job& job, PnoPreset preset) {
+  auto& cc = job.local.ccsd;
+  if (job.local_triples) apply_pno_preset(job.local, preset);
+  else if (cc.mp2.prepare_cc) apply_pno_preset(cc, preset);
+  else apply_pno_preset(cc.mp2, preset);
+}
+
 // Reads one directive per line. Resolve CC overrides after the final preset
 // so both dependent screens use the effective pair cutoff, including zero.
 void read_local(Input& input, Job& job) {
@@ -266,13 +275,31 @@ void read_local(Input& input, Job& job) {
   auto& cc = triples.ccsd;
   auto& o = cc.mp2;
   auto& loc = o.orbitals;
-  std::optional<double> pairs, coarse, pre, pno, doi, mkn;
+  std::optional<double> pairs, coarse, pre, pno, doi, mkn, do_ij, core_scale;
+  std::optional<double> triples_do, triples_do_pre, triples_mkn, triples_mkn_pre;
+  std::optional<double> tno, tno_pre, triples_weak, strong_scale, weak_scale, f_cut_t, cut_iter;
+  std::optional<int> min_tnos, max_weak_pairs;
   while (input.next()) {
     const auto t = words(lowercase(input.line));
     if (t.empty()) continue;
     const auto& key = t[0];
     if (t.size() == 1) {
       if (key == "%end") {
+        if (min_tnos) triples.min_tnos = *min_tnos;
+        if (max_weak_pairs) triples.max_weak_pairs = *max_weak_pairs;
+        if (tno) triples.t_cut_tno = *tno;
+        if (tno_pre) triples.t_cut_tno_pre = *tno_pre;
+        if (strong_scale) triples.t_cut_tno_strong_scale = *strong_scale;
+        if (weak_scale) triples.t_cut_tno_weak_scale = *weak_scale;
+        if (f_cut_t) triples.f_cut_t = *f_cut_t;
+        if (cut_iter) triples.t_cut_iter = *cut_iter;
+        if (triples_weak) triples.t_cut_triples_weak = *triples_weak;
+        if (triples_mkn) triples.t_cut_mkn = *triples_mkn;
+        if (triples_mkn_pre) triples.t_cut_mkn_pre = *triples_mkn_pre;
+        if (triples_do) triples.t_cut_do = *triples_do;
+        if (triples_do_pre) triples.t_cut_do_pre = *triples_do_pre;
+        if (core_scale) o.t_scale_pno_core = *core_scale;
+        if (do_ij) o.t_cut_do_ij = *do_ij;
         if (pairs) o.set_cc_pair_cutoff(*pairs);
         if (coarse) o.t_cut_pairs_mp2 = *coarse;
         if (pre) o.t_cut_pre = *pre;
@@ -284,12 +311,10 @@ void read_local(Input& input, Job& job) {
         if (mkn) o.t_cut_mkn = *mkn;
         return;
       }
-      // The triples defaults are common to all presets. Reapply only the
-      // pair settings here so explicit triples controls survive any order.
-      if (key == "loosepno") apply_pno_preset(o, PnoPreset::loose);
-      else if (key == "normalpno") apply_pno_preset(o, PnoPreset::normal);
-      else if (key == "tightpno") apply_pno_preset(o, PnoPreset::tight);
-      else if (key == "verytightpno") apply_pno_preset(o, PnoPreset::very_tight);
+      if (key == "loosepno") set_local_preset(job, PnoPreset::loose);
+      else if (key == "normalpno") set_local_preset(job, PnoPreset::normal);
+      else if (key == "tightpno") set_local_preset(job, PnoPreset::tight);
+      else if (key == "verytightpno") set_local_preset(job, PnoPreset::very_tight);
       else input.fail("unknown or incomplete DLPNO setting " + key);
       // Standalone MP2 retains its input-order preset semantics.
       if (!o.prepare_cc) pno = doi = mkn = std::nullopt;
@@ -306,10 +331,10 @@ void read_local(Input& input, Job& job) {
       const int n = parse_integer<int>(input, value, "expected an integer triples setting");
       if (key == "mintnos") {
         if (n < 1) input.fail("MinTNOs must be positive");
-        triples.min_tnos = n;
+        min_tnos = n;
       } else {
         if (n < 0 || n > 3) input.fail("TriplesMaxWeakPairs must be between 0 and 3");
-        triples.max_weak_pairs = n;
+        max_weak_pairs = n;
       }
     } else if (job.local_triples && key == "autotriplespre") {
       if (value != "true" && value != "false") input.fail("expected true or false");
@@ -337,28 +362,32 @@ void read_local(Input& input, Job& job) {
       std::istringstream field(value);
       if (!(field >> x) || !field.eof() || !std::isfinite(x) || x < 0)
         input.fail("expected a finite nonnegative value for " + key);
-      if (iterative && key == "tcuttnostrongscale" && x > 0) triples.t_cut_tno_strong_scale = x;
-      else if (iterative && key == "tcuttnoweakscale" && x > 0) triples.t_cut_tno_weak_scale = x;
-      else if (iterative && key == "fcutt") triples.f_cut_t = x;
-      else if (iterative && key == "tcutiter") triples.t_cut_iter = x;
+      if (iterative && key == "tcuttnostrongscale" && x > 0) strong_scale = x;
+      else if (iterative && key == "tcuttnoweakscale" && x > 0) weak_scale = x;
+      else if (iterative && key == "fcutt") f_cut_t = x;
+      else if (iterative && key == "tcutiter") cut_iter = x;
       else if (iterative && key == "triplesenergytol" && x > 0) triples.energy_convergence = x;
       else if (iterative && key == "triplesresidualtol" && x > 0) triples.residual_convergence = x;
-      else if (job.local_triples && key == "tcuttno") triples.t_cut_tno = x;
-      else if (job.local_triples && key == "tcuttnopre") triples.t_cut_tno_pre = x;
-      else if (job.local_triples && key == "tcutdotriples") triples.t_cut_do = x;
-      else if (job.local_triples && key == "tcutdotriplespre") triples.t_cut_do_pre = x;
-      else if (job.local_triples && key == "tcuttriplesweak") triples.t_cut_triples_weak = x;
+      else if (job.local_triples && key == "tcuttno") tno = x;
+      else if (job.local_triples && key == "tcuttnopre") tno_pre = x;
+      else if (job.local_triples && key == "tcutdotriples") triples_do = x;
+      else if (job.local_triples && key == "tcutdotriplespre") triples_do_pre = x;
+      else if (job.local_triples && key == "tcuttriplesweak") triples_weak = x;
       else if (job.local_triples && (key == "tcutmkntriples" || key == "tcutmkntriplespre")) {
         if (!o.integrals.ri) input.fail("TCutMKNTriples requires an RI- method");
-        (key == "tcutmkntriples" ? triples.t_cut_mkn : triples.t_cut_mkn_pre) = x;
+        (key == "tcutmkntriples" ? triples_mkn : triples_mkn_pre) = x;
       } else if (key == "tcutpno") pno = x;
+      else if (o.prepare_cc && key == "tscalepnocore") {
+        if (!(x > 0 && x <= 1)) input.fail("TScalePNOCore must be in (0, 1]");
+        core_scale = x;
+      }
       else if (key == "tcutdo") doi = x;
       else if (o.prepare_cc && key == "tcutpairs") pairs = x;
       else if (o.prepare_cc && key == "tcutpairsmp2") coarse = x;
       else if (o.prepare_cc && key == "ccenergytol" && x > 0) cc.energy_convergence = x;
       else if (o.prepare_cc && key == "ccr1tol" && x > 0) cc.r1_convergence = x;
       else if (o.prepare_cc && key == "ccr2tol" && x > 0) cc.r2_convergence = x;
-      else if (key == "tcutdoij") o.t_cut_do_ij = x;
+      else if (key == "tcutdoij") do_ij = x;
       else if (key == "tcutpre") pre = x;
       else if (key == "tcutdopre") o.t_cut_do_pre = x;
       else if (key == "tcutmkn") {
@@ -569,13 +598,12 @@ Job read_job(const std::filesystem::path& filename) {
   auto& prep = job.local.ccsd.mp2;
   prep.prepare_cc = local_cc;
   prep.integrals.ri = integrals.ri;
-  if (job.local_triples) {
+  if (job.local_triples)
     job.local.mode = iterative ? DlpnoTriplesMode::iterative : DlpnoTriplesMode::t0;
-    apply_pno_preset(job.local, PnoPreset::normal);
-  } else if (local) {
-    apply_pno_preset(prep, PnoPreset::normal);
+  if (local) set_local_preset(job, PnoPreset::normal);
+  if (local && !local_cc) {
     prep.t_cut_do_ij = 1e-5;
-    if (!local_cc) prep.t_cut_pre = 1e-6;
+    prep.t_cut_pre = 1e-6;
   }
   const bool coupled_cluster = local_cc || job.method == Method::ccsd || job.method == Method::ccsd_t;
   job.rhf.scratch_directory = std::filesystem::absolute(filename).parent_path() / "tmp";

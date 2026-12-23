@@ -205,11 +205,28 @@ struct LocalDomains {
   std::size_t domains = 0, max_paos = 0, max_fit_atoms = 0;
   std::size_t distant = 0, eliminated = 0, weak = 0, strong = 0;
   double dipole_energy = 0, eliminated_energy = 0, pno_correction = 0;
+  std::size_t semicore = 0;
+  bool report_semicore = false;
 };
 
 // Unique occupied pairs and retained PNO dimensions.
 struct DlpnoSpace {
   std::size_t pairs, min_rank, max_rank, total_rank;
+};
+
+// Unique zero-based local occupied pair (i <= j). All energies are in Eh
+// and include both orientations for i != j. Occupations are borrowed
+// during the callback and may be absent for a stage.
+struct DlpnoPairDiagnostic {
+  enum class Stage { dipole, coarse, fine, cc_space, cc_energy };
+  enum class Class { candidate, eliminated, weak, strong };
+  Stage stage;
+  Class classification;
+  std::size_t i, j;
+  double energy, projected_energy;
+  std::size_t paos, fitting_atoms, rank;
+  const double* occupations = nullptr;
+  std::size_t occupation_count = 0;
 };
 
 struct DlpnoIteration {
@@ -233,6 +250,8 @@ struct DlpnoTiming {
   std::size_t tile = 0, batch = 0;
   double cache_metric_seconds = 0, cache_three_center_seconds = 0;
   std::size_t cache_bytes = 0;
+  double pair_cache_seconds = 0, screening_seconds = 0, construction_seconds = 0;
+  std::size_t pair_cache_bytes = 0, cached_pair_blocks = 0;
   double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
   double iteration_seconds = 0, grid_seconds = 0, fitting_seconds = 0;
   std::size_t grid_bytes = 0;
@@ -328,7 +347,8 @@ using ProgressEvent = std::variant<ShellPairsStarted, ShellPairsCompleted,
                                    DlpnoStep, BoysProgress, DlpnoSpace, DlpnoIteration, DlpnoTiming, DlpnoProgress,
                                    DlpnoCcsdIteration, DlpnoCcsdTiming,
                                    TriplesDispatch, DlpnoTriplesSpace, DlpnoTriplesIteration, DlpnoTriplesTiming,
-                                   CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains, FrozenCoreSwap>;
+                                   CorrelationMode, AuxiliaryAssignment, FitMetric, LocalDomains, FrozenCoreSwap,
+                                   DlpnoPairDiagnostic>;
 
 // Solvers deliver each event synchronously on the calling thread. The event
 // reference is valid for the call. An empty callback disables reporting.

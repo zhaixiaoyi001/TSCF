@@ -79,7 +79,8 @@ void Report::usage(std::string_view program) const {
           << "%SCF DiffSThresh 1e-6 end caps direct Fock screening at 1e-12 below this\n"
           << "overlap eigenvalue. Set DiffSThresh -1 to disable the cap.\n"
           << "Local methods accept %DLPNO with LoosePNO, NormalPNO, TightPNO or VeryTightPNO.\n"
-          << "Local CC accepts TCutPairs, TCutPairsMP2, MaxIter (MP2), CCMaxIter,\n"
+          << "MaxIter limits standalone local MP2 iterations.\n"
+          << "Local CC accepts TCutPairs, TCutPairsMP2, CCMaxIter,\n"
           << "CCEnergyTol, CCR1Tol and CCR2Tol in %DLPNO. TCutMKN requires RI.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
           << "For orbital bases in %basis, write one comma-separated element list\n"
@@ -158,13 +159,18 @@ void Report::local_cc_started(const Job& job) const {
   output_ << "=== " << (m.integrals.ri ? "RI-" : "") << "DLPNO-CCSD"
           << (triples ? (iterative ? "(T)" : "(T0)") : "") << " ===\n"
           << "Core mode = " << (m.orbitals.frozen_core ? "Frozen core" : "Full")
-          << std::defaultfloat;
+          << std::defaultfloat << ", PNO base preset = " << pno_name(m.preset)
+          << "\nCCSD model = semicanonical MP2, energy-only weak pairs"
+          << "\nStrong-pair Fock with diagonal pair dressing, TCutPNOSingles = "
+          << m.singles_pno_cutoff()
+          << "\nTScalePNOCore = " << m.t_scale_pno_core
+          << ", semicore TCutPNO = " << m.t_scale_pno_core * m.t_cut_pno
+          << ", semicore TCutPNOSingles = " << m.t_scale_pno_core * m.singles_pno_cutoff()
+          << "\nCCMaxIter = " << cc.max_iterations << ", CCEnergyTol = " << cc.energy_convergence
+          << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence << '\n';
   if (triples && !job.debug) {
-    output_ << ", PNO base preset = " << pno_name(m.preset)
-            << "\nTCutPairs = " << m.t_cut_pairs << ", TCutPNO = " << m.t_cut_pno
-            << ", TCutTNO = " << t.t_cut_tno
-            << "\nCCEnergyTol = " << cc.energy_convergence << ", CCR1Tol = " << cc.r1_convergence
-            << ", CCR2Tol = " << cc.r2_convergence << '\n';
+    output_ << "TCutPairs = " << m.t_cut_pairs << ", TCutPNO = " << m.t_cut_pno
+            << ", TCutTNO = " << t.t_cut_tno << '\n';
     if (iterative)
       output_ << "Iterative TNO cutoffs (strong / weak) = " << t.iterative_tno_cutoff(false)
               << " / " << t.iterative_tno_cutoff(true)
@@ -174,7 +180,7 @@ void Report::local_cc_started(const Job& job) const {
     output_.flags(flags);
     return;
   }
-  output_ << ", Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
+  output_ << "Localize = " << m.orbitals.localize << ", FineGrid = " << m.fine_grid << '\n'
           << "LocTol = " << m.orbitals.loc_tol
           << ", LocTolRel = " << m.orbitals.loc_tol_rel << ", LocMaxIter = " << m.orbitals.loc_max_iter
           << "\nStorage = " << (cc.storage_mode() == DlpnoStorageMode::automatic ? "Auto" :
@@ -183,16 +189,13 @@ void Report::local_cc_started(const Job& job) const {
               m.orbitals.optimizer == LocOptimizer::jacobi ? "Jacobi" : "TrustRegion")
           << "\nPAONormThresh = " << m.orbitals.pao_norm_thresh
           << ", PAOOverlapThresh = " << m.orbitals.pao_overlap_thresh
-          << "\nPNO base preset = " << pno_name(m.preset)
           << "\nTCutPairs = " << m.t_cut_pairs
           << ", TCutPairsMP2 = " << m.t_cut_pairs_mp2 << ", TCutPNO = " << m.t_cut_pno
           << ", diagonal TCutPNO = " << m.diagonal_pno_cutoff()
           << ", TCutDO = " << m.t_cut_do;
   if (m.integrals.ri) output_ << ", TCutMKN = " << m.t_cut_mkn;
   output_ << "\nTCutDOij = " << m.t_cut_do_ij << ", TCutPre = " << m.t_cut_pre
-          << ", TCutDOPre = " << m.t_cut_do_pre << "\nMaxIter = " << m.max_iterations
-          << ", CCMaxIter = " << cc.max_iterations << ", CCEnergyTol = " << cc.energy_convergence
-          << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence << '\n';
+          << ", TCutDOPre = " << m.t_cut_do_pre << '\n';
   if (triples) {
     output_ << "TCutTNOPre = " << t.t_cut_tno_pre << ", TCutTNO = " << t.t_cut_tno
             << ", MinTNOs = " << t.min_tnos << ", TriplesMaxWeakPairs = " << t.max_weak_pairs

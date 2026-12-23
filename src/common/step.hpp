@@ -3,6 +3,7 @@
 #pragma once
 
 #include "tscf/progress.hpp"
+#include <chrono>
 #include <omp.h>
 #include <utility>
 
@@ -17,13 +18,13 @@ class Step {
        std::size_t disk = 0)
       : progress_(callback), event_{std::move(name), memory, disk, {}} {
     if (progress_) progress_(event_);
-    start_ = omp_get_wtime();
+    start_ = Clock::now();
   }
 
   // Sends the wall time and returns it for the caller's summary.
   double finish(DlpnoStep::Boundary boundary = DlpnoStep::Boundary::none) {
     event_.boundary = boundary;
-    event_.seconds = omp_get_wtime() - start_;
+    event_.seconds = std::chrono::duration<double>(Clock::now() - start_).count();
     if (progress_) progress_(event_);
     return *event_.seconds;
   }
@@ -31,7 +32,9 @@ class Step {
  private:
   const ProgressCallback& progress_;
   DlpnoStep event_;
-  double start_;
+  // A wall-clock adjustment must not produce negative progress intervals.
+  using Clock = std::chrono::steady_clock;
+  Clock::time_point start_;
 };
 
 // Counts scratch once even when some disk rows are cached in RAM.

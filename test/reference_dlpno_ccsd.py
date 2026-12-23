@@ -1,5 +1,6 @@
 """Regenerate water CC and truncated two-electron FCI references."""
 
+import argparse
 from pathlib import Path
 
 import numpy as np
@@ -70,6 +71,41 @@ def water():
         print("PySCF", pyscf.__version__, "RI", frozen, solve(reference, frozen))
 
 
+def fixed_rijk(molden, frozen, auxfile):
+    """Use the exported TSCF RIJK Fock and independent PySCF RI /C integrals."""
+    from compare_dlpno_orbitals import load
+
+    mol, energies, c, occ, _ = load(molden, False)
+    s = mol.intor("int1e_ovlp")
+    fock = s @ ((c * energies) @ c.T) @ s
+    aux_basis = {mol.atom_pure_symbol(i): parse_gaussian.load(str(auxfile), mol.atom_pure_symbol(i))
+                 for i in range(mol.natm)}
+    aux = df.addons.make_auxmol(mol, aux_basis)
+    b = df.incore.aux_e2(mol, aux, aosym="s2ij")
+    reference = scf.RHF(mol)
+    reference.mo_coeff, reference.mo_energy, reference.mo_occ = c, energies, occ
+    reference.converged = True
+    reference.get_fock = lambda *args, **kwargs: fock
+    reference.get_veff = lambda *args, **kwargs: fock - reference.get_hcore()
+    reference._eri = b @ np.linalg.solve(aux.intor("int2c2e"), b.T)
+    solver = cc.CCSD(reference, frozen=frozen)
+    solver.conv_tol = 1e-12
+    solver.conv_tol_normt = 1e-9
+    solver.kernel()
+    if not solver.converged:
+        raise RuntimeError("Fixed-reference PySCF CCSD failed")
+    print(f"PySCF {pyscf.__version__} RI-CCSD correlation (Eh) {solver.e_corr:.14f}")
+
+
 if __name__ == "__main__":
-    hydrogen()
-    water()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--fixed-rijk", type=Path)
+    parser.add_argument("--frozen", type=int, default=0)
+    parser.add_argument("--aux", type=Path,
+                        default=Path(__file__).resolve().parents[1] / "basis/aux/def2-svp-ri.g94")
+    args = parser.parse_args()
+    if args.fixed_rijk:
+        fixed_rijk(args.fixed_rijk, args.frozen, args.aux)
+    else:
+        hydrogen()
+        water()

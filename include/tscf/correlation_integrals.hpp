@@ -56,6 +56,9 @@ class CorrelationIntegrals {
   FitMetric factor(int workers, const ProgressCallback& progress = {});
   // Returns whitened three-center factors after factor(), in three_center order.
   Matrix factors(const Matrix& occupied, const Matrix& virtuals, int workers) const;
+  // Applies the current domain's whitening to raw three-center rows in
+  // selected shell order. Supports concurrent reads of the same factor.
+  Matrix whiten(const Eigen::Ref<const Matrix>& raw) const;
   // Returns the same layout as transform_ovov. RI uses at most width virtuals
   // per factor block, or reuses caller-owned full factors if supplied.
   std::vector<double> ovov(const Matrix& occupied, const Matrix& virtuals,

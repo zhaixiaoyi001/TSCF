@@ -18,4 +18,14 @@ Eigen::VectorX<Eigen::Index> correlation_order(const AoIntegrals& ao,
                                              const RhfResult& ref, Eigen::Index frozen,
                                              const ProgressCallback& progress = {});
 
+struct SemicoreCharacter {
+  Matrix weights;
+  Eigen::Index radial_dimensions = 0;
+};
+
+// Sums active occupied projections onto explicit Sc–Zn 3s and 3p AO
+// subspaces and counts the atomic directions represented by the basis.
+// The input columns must be orthonormal in the AO overlap metric.
+SemicoreCharacter semicore_character(const AoIntegrals& ao, const Matrix& occupied);
+
 }  // namespace tscf::detail

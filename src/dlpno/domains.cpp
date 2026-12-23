@@ -195,7 +195,8 @@ Indices domain_union(const Indices& a, const Indices& b) {
 
 std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoOrbitals& o, const Locality& data, const DlpnoMp2Options& opts,
-    LocalDomains& stats, const std::array<Matrix, 3>* cached) {
+    LocalDomains& stats, const std::array<Matrix, 3>* cached, const ProgressCallback& progress,
+    std::vector<bool>* screened) {
   const Index n = o.occupied.cols();
   std::vector<Candidate> pairs;
   std::vector<Transition> transitions;
@@ -231,6 +232,10 @@ std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,
         if (auto energy = distant_energy(transitions[i], transitions[j], opts.t_cut_pre)) {
           stats.dipole_energy += *energy;
           ++stats.distant;
+          if (screened) (*screened)[triangular_size(j) + i] = true;
+          if (opts.report_pairs && progress)
+            progress(DlpnoPairDiagnostic{DlpnoPairDiagnostic::Stage::dipole,
+                DlpnoPairDiagnostic::Class::eliminated, size_t(i), size_t(j), *energy, 0, 0, 0, 0});
           continue;
         }
       }

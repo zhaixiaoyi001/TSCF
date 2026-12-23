@@ -11,9 +11,12 @@ struct PnoPair {
   Matrix coefficients;  // Common virtual rows, semicanonical PNO columns.
   Matrix integrals, denominators, initial;
   Eigen::VectorXd occupations;  // Full spectrum in descending order.
-  double before, after;
+  CcSinglesSpace singles;
+  std::optional<CcPairSpace> semicanonical_cc;
+  double before = 0, after = 0;
   std::vector<Eigen::Index> paos, fitting_atoms;  // Only for CC reconstruction.
   bool weak = false, fixed = false;  // Fixed weak pairs still couple to neighbors.
+  bool screened = false;  // Keep the integral frame only.
   Eigen::Index offset = 0;  // First element in packed row-major amplitudes.
 };
 
@@ -41,7 +44,12 @@ PnoPair build_pno_pair(Eigen::Index i, Eigen::Index j, const Matrix& k,
 
 // Rebuilds the CC space from the converged amplitudes in p.initial. Returns
 // the projected pair with semicanonical virtual energies in the new basis.
-CcPairSpace rebuild_cc(const PnoPair& p, double occupied_sum, const DlpnoMp2Options& options);
+// Optionally transfers the occupation spectrum in decreasing order.
+CcPairSpace rebuild_cc(const PnoPair& p, double occupied_sum, const DlpnoMp2Options& options,
+                       Eigen::VectorXd* occupations = nullptr);
+
+// Converts a semicanonical MP2 pair into a CC input in common virtual coordinates.
+CcPairSpace cc_pair_space(PnoPair p, const Matrix& virtuals, double occupied_sum);
 
 // Projects a neighbor's matrix into target columns, transposing the amplitudes
 // for a reversed occupied pair. Both coefficient sets share orthonormal rows.

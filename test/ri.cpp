@@ -350,8 +350,8 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   check(detail::domain_union({0, 2}, {1, 2}) == detail::Indices{0, 1, 2}, "pair union");
 }
 
-// Exercises both CC screens, fixed and iterative weak pairs, projections,
-// and the replacement of the MP2 truncation correction.
+// Exercises both CC screens, projected semicanonical amplitudes and the
+// allocation of projection losses between weak pairs and the PNO correction.
 void cc_spaces(const Molecule& mol) {
   AoIntegrals ao(mol, {"cc-pvdz"}, 2);
   const auto hf = run_rhf(ao, {100, 1e-11});
@@ -363,7 +363,8 @@ void cc_spaces(const Molecule& mol) {
   opts.t_cut_pairs_mp2 = 0;
   opts.t_cut_pno = 0;
   const auto all = run_dlpno_mp2(ao, hf, opts);
-  check(all.converged && all.domains.weak == 6 && all.domains.strong == 4, "weak pairs");
+  check(all.converged && !all.iterations && all.cc_singles.size() == 4 &&
+        all.domains.weak == 6 && all.domains.strong == 4, "semicanonical weak pairs");
   opts.t_cut_pno = 1e-4;
   const auto cut = run_dlpno_mp2(ao, hf, opts);
   check(cut.converged && cut.space.total_rank < all.space.total_rank &&
@@ -375,13 +376,23 @@ void cc_spaces(const Molecule& mol) {
     check((p.coefficients.transpose() * p.coefficients).isIdentity(1e-9), "CC orthogonality");
     check(p.amplitudes.isApprox(detail::project_pair(p.coefficients, source.coefficients,
                                                     source.amplitudes, false), 1e-8), "CC projection");
-    energy += (p.i == p.j ? 1 : 2) * detail::pair_energy(p.integrals, p.amplitudes);
+    const double projected = detail::pair_energy(p.integrals, p.amplitudes);
+    if (p.weak)
+      check(std::abs(projected + p.weak_projection -
+                     detail::pair_energy(source.integrals, source.amplitudes)) < 1e-12,
+            "weak energy before truncation");
+    else
+      check(!p.weak_projection, "strong loss belongs in the PNO correction");
+    energy += (p.i == p.j ? 1 : 2) * (projected + p.weak_projection);
   }
   check(std::abs(energy + cut.pno_correction - *cut.corrected_energy) < 1e-12, "weak count");
-  opts.preset = PnoPreset::tight;
+  apply_pno_preset(opts, PnoPreset::tight);
+  opts.t_cut_pairs = 1;
+  opts.t_cut_pairs_mp2 = 0;
   const auto tight = run_dlpno_mp2(ao, hf, opts);
-  check(tight.converged && std::abs(*tight.corrected_energy - *cut.corrected_energy) > 1e-7,
-        "iterative weak pairs");
+  check(tight.converged && !tight.iterations && tight.domains.weak == 6 &&
+        std::abs(*tight.corrected_energy - *cut.corrected_energy) < 1e-12,
+        "tight semicanonical weak pairs");
   opts.t_cut_pairs_mp2 = 1;
   const auto diag = run_dlpno_mp2(ao, hf, opts);
   check(diag.converged && diag.domains.eliminated == 6 && diag.domains.strong == 4 &&

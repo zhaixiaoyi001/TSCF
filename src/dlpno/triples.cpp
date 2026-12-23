@@ -142,6 +142,13 @@ size_t resident_bytes(const DlpnoCcsdResult& cc, size_t a, size_t retained) {
     bytes = checked_sum(
         bytes, array_bytes<Index>(p.paos.size() + p.fitting_atoms.size() + p.neighbors.size()));
   }
+  // The graph holds a second copy of the independent T1 basis, in addition
+  // to the input coefficients, energies and converged single amplitudes.
+  for (const auto& s : cc.mp2.cc_singles) {
+    const size_t rank = s.energies.size();
+    bytes = checked_sum(bytes, checked_sum(1024,
+        checked_sum(checked_product(2, matrix_bytes(a, rank)), array_bytes<double>(3 * rank))));
+  }
   return bytes;
 }
 

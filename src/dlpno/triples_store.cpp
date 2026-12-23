@@ -143,8 +143,10 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
       const auto common = checked_sum(checked_product(12, matrix_bytes(a, a)),
                                      checked_product(2, cube));
       const auto integrals = integral_bytes(r, n, aux ? r : tile);
+      const auto contraction = matrix_bytes(std::min<size_t>(tile, triples_contraction_batch),
+                                            checked_sum(checked_product(2, checked_product(r, r)), n));
       auto worker = checked_sum(common, std::max(checked_sum(integrals,
-          std::max(transform, packed)), cube));
+          std::max(transform, checked_sum(packed, contraction))), coupled ? cube : 0));
       if (coupled) worker = std::max(worker, checked_sum(checked_product(8, cube), matrix_bytes(a, a)));
       plan.bytes = checked_sum(fixed, checked_sum(fit.fit_bytes(plan.workers),
           checked_product(plan.workers, checked_sum(worker, matrix_bytes(aux, aux)))));

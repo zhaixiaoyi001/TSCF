@@ -7,6 +7,7 @@
 
 #include <filesystem>
 #include <optional>
+#include <utility>
 #include <vector>
 
 namespace tscf {
@@ -29,6 +30,10 @@ struct DlpnoOptions {
   // Optional orthogonal active-space rotation, applied before any localization.
   std::optional<Matrix> initial_rotation;
   LocOptimizer optimizer = LocOptimizer::automatic;
+  // When separating semicore for CC, select entire occupied columns by
+  // their projected character before localizing the two blocks. By default
+  // the eigenspace of the projected character operator defines the block.
+  bool select_semicore_columns = false;
 };
 
 struct BoysSweep {
@@ -47,6 +52,8 @@ struct DlpnoOrbitals {
   Matrix paos;  // Normalized PAO columns in retained canonical virtual coordinates.
   // Original RHF column indices for the rows of rotation.
   Eigen::VectorX<Eigen::Index> active_indices;
+  // Active occupied indices assigned to the explicit 3s/3p semicore space.
+  std::vector<bool> semicore;
 };
 
 struct PaoDomain {
@@ -74,6 +81,10 @@ std::vector<PaoDomain> semicanonicalize_domains(
 
 enum class PnoPreset { loose, normal, tight, very_tight };
 
+// Weak pairs are fixed. Their double amplitudes can be omitted while retaining
+// their graph connections, or their MP2 contributions can enter only the energy.
+enum class DlpnoWeakPairMode { coupled, zero_doubles, energy_only };
+
 struct DlpnoMp2Options {
   DlpnoOptions orbitals;
   bool retain_all_pnos = true;  // Includes zero occupations.
@@ -98,18 +109,50 @@ struct DlpnoMp2Options {
   bool prepare_cc = false;
   PnoPreset preset = PnoPreset::normal;
   double t_cut_pairs_mp2 = 1e-5, t_cut_pairs = 1e-4;
+  double coarse_fit_scale = 100;  // Multiplier of TCutMKN in the coarse MP2 screen.
+  bool screen_ordered_pairs = false;  // Compare unweighted ordered-pair energies to cutoffs.
+  bool classify_coarse_pairs = false;  // Classify strong pairs with the coarse MP2 energy.
+  bool report_pairs = false;  // Emit synchronous per-pair diagnostics.
+  bool semicanonical_singles = false;  // Build an independent T1 basis from diagonal MP2.
+  // Overrides 0.03 * TCutPNO for the independent singles space, before semicore scaling.
+  std::optional<double> t_cut_pno_singles;
+  bool semicanonical_doubles = false;  // Build the CC doubles basis before local MP2 iteration.
+  bool semicanonical_mp2 = false;  // Use the projected semicanonical MP2 guess directly.
+  DlpnoWeakPairMode weak_pairs = DlpnoWeakPairMode::coupled;
+  // Tighten the PNO cutoff for integral-only weak frames, without changing the
+  // strong spaces or the semicanonical MP2 energy assigned to weak pairs.
+  double weak_integral_pno_scale = 1;
+  // Include all occupied indices in CC contractions. With zero_doubles,
+  // screened pairs supply integral frames. With energy_only, only strong
+  // pairs supply frames, but the occupied sums still cover the full list.
+  bool full_occupied_interactions = false;
+  // Optional explicit strong-pair set for a verified occupied replay. Uses
+  // unique zero-based (i,j), i <= j, and includes every diagonal pair.
+  std::optional<std::vector<std::pair<Eigen::Index, Eigen::Index>>> strong_pair_mask;
+  bool spin_summed_pno_density = false;  // Use 4T - 2Tᵀ for the MP2 pair density.
+  // Scale for CC pairs involving 3d-metal 3s/3p orbitals. One disables
+  // semicore selection and separate Boys localization.
+  double t_scale_pno_core = 1;
 
-  // CC singles use diagonal pair spaces. Keep additional directions there
-  // during both MP2 preparation and the final CC projection.
-  double diagonal_pno_cutoff() const { return prepare_cc ? 0.03 * t_cut_pno : t_cut_pno; }
+  // Independent singles use a fraction of the effective doubles cutoff
+  // unless an explicit cutoff was supplied. Semicore scaling follows.
+  double singles_pno_cutoff() const {
+    return t_cut_pno_singles.value_or(0.03 * t_cut_pno);
+  }
+
+  // Shared T1/T2 diagonal spaces use the tighter singles cutoff.
+  double diagonal_pno_cutoff() const {
+    return prepare_cc && !semicanonical_doubles ? 0.03 * t_cut_pno : t_cut_pno;
+  }
 
   // Sets the CC pair threshold and derives the distant and coarse pair
   // screens from it. Apply any independent screen overrides afterwards.
   void set_cc_pair_cutoff(double cutoff);
 };
 
-// Enables domain and PNO selection for the configured integral type.
-// With prepare_cc, also sets the CC pair cutoff and its two derived screens.
+// Selects local MP2 domains and PNOs for the configured integral type.
+// With prepare_cc, selects semicanonical CC preparation instead. Use the
+// enclosing options overload for a CCSD or triples calculation.
 void apply_pno_preset(DlpnoMp2Options& options, PnoPreset preset);
 
 // One unique CC input pair, in the retained canonical virtual coordinates.
@@ -123,6 +166,14 @@ struct CcPairSpace {
   // Original AO sources, fitting atom indices and common occupied neighbors.
   // All three lists use zero-based indices.
   std::vector<Eigen::Index> paos, fitting_atoms, neighbors;
+  double weak_projection = 0;  // Ordered MP2 projection loss assigned to the weak energy.
+  bool screened = false;  // Integral-only frame for the full-occupied diagnostic.
+};
+
+// The orthonormal semicanonical T1 basis of one active occupied orbital.
+struct CcSinglesSpace {
+  Matrix coefficients;  // Rows are the retained canonical virtual orbitals.
+  Eigen::VectorXd energies;
 };
 
 // All energies are correlation contributions in hartree. On iteration
@@ -139,10 +190,12 @@ struct DlpnoMp2Result {
   DlpnoSpace space{};
   LocalDomains domains;
   std::vector<CcPairSpace> cc_pairs;  // Populated on successful CC preparation.
+  std::vector<CcSinglesSpace> cc_singles;  // Empty when T1 uses diagonal pair spaces.
   Matrix occupied_fock;  // Active localized occupied block, in hartree.
   Matrix occupied_rotation;  // CC active canonical to localized columns.
   // Original RHF column indices for the rows of occupied_rotation.
   Eigen::VectorX<Eigen::Index> active_indices;
+  std::vector<bool> semicore;  // Labels for the columns of occupied_rotation.
 };
 
 // Borrows a matching converged RHF reference. Uses the selected correlation
@@ -158,6 +211,17 @@ struct DlpnoCcsdOptions {
   // Starts with full domains, all PNOs and only strong pairs.
   DlpnoCcsdOptions();
   DlpnoMp2Options mp2;
+  // Diagnose the linear T1 part of R1 using mixed singles-space integrals.
+  // Each interacting occupied orbital retains its own T1 virtual space.
+  bool mixed_singles_integrals = false;
+  // Project both legs of the linear R1 interaction through each strong
+  // doubles space. Requires independent singles and energy-only weak pairs.
+  bool pair_singles_fock = false;
+  // With pair_singles_fock, contract the T1-dependent virtual and
+  // occupied-virtual Fock blocks in diagonal doubles spaces. The bare
+  // singles Fock matrix and T1 denominators retain the independent basis.
+  bool diagonal_pair_dressing = false;
+  bool freeze_singles = false;  // Hold T1 at zero for a doubles-only diagnostic.
   int max_iterations = 100, diis_history = 6;
   double energy_convergence = 1e-9, r1_convergence = 1e-7, r2_convergence = 1e-7;
   double denominator_threshold = 1e-12;
@@ -168,7 +232,11 @@ struct DlpnoCcsdOptions {
   std::size_t volume_bytes = std::size_t{4} << 30;
 };
 
-// Owns the projected starting solution, final singles in ii spaces, and
+// Selects semicanonical pair preparation and strong-pair CCSD with independent
+// singles. Set the integral type first and apply custom cutoffs afterwards.
+void apply_pno_preset(DlpnoCcsdOptions& options, PnoPreset preset);
+
+// Owns the projected starting solution, final singles in the selected T1 spaces, and
 // unique final doubles in the same order as mp2.cc_pairs. Energies are Eh.
 struct DlpnoCcsdResult {
   DlpnoMp2Result mp2;

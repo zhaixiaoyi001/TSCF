@@ -215,6 +215,12 @@ Matrix CorrelationIntegrals::factors(const Matrix& occ, const Matrix& virt, int 
   return fit_->inverse_root() * three_center(occ, virt, workers);
 }
 
+Matrix CorrelationIntegrals::whiten(const Eigen::Ref<const Matrix>& raw) const {
+  if (!fit_ || !fit_->inverse_root().size() || fit_->inverse_root().cols() != raw.rows())
+    throw std::invalid_argument("Missing or incompatible RI metric factor");
+  return fit_->inverse_root() * raw;
+}
+
 std::vector<double> CorrelationIntegrals::ovov(const Matrix& occ, const Matrix& virt,
     Index first, Index width, int workers, const Matrix* cached) const {
   detail::validate_threads(workers);

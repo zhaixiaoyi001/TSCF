@@ -32,6 +32,9 @@ struct FormatProgress {
   std::ostream& output;
   bool debug;
 
+  // Per-pair data is consumed by the dedicated diagnostics driver.
+  void operator()(const DlpnoPairDiagnostic&) const {}
+
   // AO counters are cumulative through the named stage, including migration.
   void storage(const char* name, const DlpnoStorageStats& s) const {
     if (!s.logical) return;
@@ -342,6 +345,7 @@ struct FormatProgress {
            << e.eliminated << " / " << e.weak << " / " << e.strong << '\n'
            << "Dipole energy = " << e.dipole_energy << ", eliminated energy = "
            << e.eliminated_energy << ", PNO correction = " << e.pno_correction << '\n';
+    if (e.report_semicore) output << "Semicore occupied orbitals = " << e.semicore << '\n';
   }
 
   // Summarizes the retained pair spaces.
@@ -353,6 +357,17 @@ struct FormatProgress {
   void operator()(const DlpnoIteration& e) const {
     output << "PNO-MP2 " << e.iteration << "  " << e.energy << "  " << e.energy_change
            << "  " << e.update_norm << "  " << e.elapsed_seconds << " s\n" << std::flush;
+  }
+
+  // Shows the work shared between the two passes and each pass's wall time.
+  void pair_preparation_timing(const DlpnoTiming& e) const {
+    if (e.pair_cache_bytes) {
+      write_timing(output, "Shared occupied-PAO RI projection", e.pair_cache_seconds);
+      output << "Shared occupied-PAO RI cache bytes " << e.pair_cache_bytes
+             << ", cached pair blocks " << e.cached_pair_blocks << '\n';
+    }
+    if (e.screening_seconds) write_timing(output, "Coarse pair screening", e.screening_seconds);
+    if (e.construction_seconds) write_timing(output, "Pair and PNO construction", e.construction_seconds);
   }
 
   // Reports elapsed wall times in seconds.
@@ -380,6 +395,7 @@ struct FormatProgress {
       output << "MP2 transform workers " << e.workers << ", tile " << e.tile
              << ", pair batch " << e.batch << '\n';
     if (e.transform_seconds) write_timing(output, "PNO-MP2 transform", e.transform_seconds);
+    pair_preparation_timing(e);
     if (e.pno_seconds) write_timing(output, "PNO construction and reconstruction", e.pno_seconds);
     if (e.iteration_seconds) write_timing(output, "PNO-MP2 iterations", e.iteration_seconds);
   }
@@ -519,7 +535,6 @@ struct FormatProgress {
 struct TriplesReport : FormatProgress {
   using FormatProgress::operator();
   std::optional<BoysProgress> last_sweep;
-  bool mp2_space_reported = false;
   bool triples_started = false;
 
   // RI projection may precede dispatch, and screening can remove all triples.
@@ -555,6 +570,7 @@ struct TriplesReport : FormatProgress {
 
   // Show the plan for each pass before dispatch, including scratch if used.
   void operator()(const MemoryEstimate& e) {
+    if (e.stage == MemoryStage::dlpno_ccsd) output << "\n=== DLPNO-CCSD ===\n";
     if (e.stage == MemoryStage::dlpno_triples) start_triples();
     if (e.stage != MemoryStage::dlpno_mp2 && e.stage != MemoryStage::dlpno_ccsd &&
         e.stage != MemoryStage::dlpno_triples)
@@ -585,12 +601,9 @@ struct TriplesReport : FormatProgress {
     FormatProgress::operator()(e);
   }
 
-  // The MP2 driver first reports the solver space, then the reconstructed
-  // CC space after MP2 convergence. Their truncation thresholds can differ.
-  void operator()(const DlpnoSpace& e) {
-    if (mp2_space_reported) output << "\n=== DLPNO-CCSD ===\n";
+  // Semicanonical preparation reports a single set of pair ranks.
+  void operator()(const DlpnoSpace& e) const {
     output << "Pairs = " << e.pairs << ", PNO ranks = " << e.min_rank << " to " << e.max_rank << '\n';
-    mp2_space_reported = true;
   }
 
   // Omit fitting dimensions for four-center jobs and keep the pair counts
@@ -600,6 +613,7 @@ struct TriplesReport : FormatProgress {
     if (e.max_fit_atoms) output << ", max fitting atoms = " << e.max_fit_atoms;
     output << "\nPairs distant / eliminated / weak / strong = " << e.distant << " / "
            << e.eliminated << " / " << e.weak << " / " << e.strong << '\n';
+    if (e.report_semicore) output << "Semicore occupied orbitals = " << e.semicore << '\n';
   }
 
   // Use the same column widths and precision conventions as the SCF table.
@@ -644,13 +658,17 @@ struct TriplesReport : FormatProgress {
     if (s.disk) output << name << " = disk" << (s.automatic ? " (automatic)" : "") << '\n';
   }
 
-  // The final summary already includes MP2 wall time.
-  void operator()(const DlpnoTiming& e) const { scratch("Packed AO through MP2", e.ao); }
+  // Reports preparation subphases and identifies disk-backed AO data.
+  void operator()(const DlpnoTiming& e) const {
+    scratch("Packed AO through MP2", e.ao);
+    pair_preparation_timing(e);
+  }
 
   // Identify any disk stores used during CC iterations.
   void operator()(const DlpnoCcsdTiming& e) const {
     scratch("Packed AO through CCSD", e.ao);
     scratch("Local CC factors", e.factors);
+    if (e.integral_seconds) write_timing(output, "Local CC integral transformation", e.integral_seconds);
   }
 
   // Report actual disk use and the screening decision once for all passes.
@@ -659,6 +677,14 @@ struct TriplesReport : FormatProgress {
     scratch("Triples W/V", e.numerators);
     scratch("Triples T3", e.amplitudes);
     screening_summary(e);
+    if (e.orbital_cache_bytes)
+      write_timing(output, "Triples occupied and PAO projection", e.orbital_cache_seconds);
+    if (e.preliminary.groups) write_timing(output, "Preliminary (T0)", e.pre_seconds);
+    if (e.refined.groups) write_timing(output, "Refined (T0)", e.refined_seconds);
+    if (e.coupled.groups) {
+      write_timing(output, "Local (T) setup", e.setup_seconds);
+      write_timing(output, "Local (T) iterations", e.iteration_seconds);
+    }
   }
 };
 
