@@ -1,11 +1,44 @@
-// Orbital locality measures, atom-complete PAO domains and dipole screening.
+// Orbital locality measures, PAO and fitting domains, and dipole screening.
 #pragma once
 #include "tscf/dlpno.hpp"
 #include "tscf/correlation_integrals.hpp"
+#include <map>
 
 namespace tscf::detail {
 
 using Indices = std::vector<Eigen::Index>;
+
+// Owns local whitening factors for one calculation, with a single auxiliary
+// basis and cutoff. Moving a factor out also releases its reservation.
+class MetricCache {
+ public:
+  // Charge both the dense payload and the atom list owned by the map node.
+  static size_t entry_bytes(const Indices& atoms, size_t elements);
+  // Saves an already computed factor for the next pass.
+  void save(const Indices& atoms, Matrix factor);
+  // Returns an empty matrix on a miss. Otherwise transfers the stored factor.
+  Matrix take(const Indices& atoms);
+  // Evicts entries until the next fixed-team workspace fits.
+  void trim(size_t limit);
+  // Drops domains not requested by the next pass before reserving scratch.
+  template<class Needed>
+  void retain(Needed needed) {
+    for (auto it = entries_.begin(); it != entries_.end();) {
+      if (needed(it->first)) {
+        ++it;
+      } else {
+        bytes_ -= entry_bytes(it->first, it->second.size());
+        it = entries_.erase(it);
+      }
+    }
+  }
+  // Returns the total reservation of entries still owned by the cache.
+  size_t bytes() const { return bytes_; }
+
+ private:
+  std::map<Indices, Matrix> entries_;
+  size_t bytes_ = 0;
+};
 
 struct Locality {
   Matrix occupied_doi, pao_doi, populations;
@@ -42,7 +75,8 @@ struct TriplesPreparation {
 DlpnoMp2Result local_mp2(const AoIntegrals& ao, const RhfResult& ref,
                         const DlpnoMp2Options& options, const ProgressCallback& progress,
                         TriplesPreparation* triples,
-                        std::unique_ptr<CorrelationIntegrals>* handoff = nullptr);
+                        std::unique_ptr<CorrelationIntegrals>* handoff = nullptr,
+                        MetricCache* metrics = nullptr);
 
 // Runs the CC driver with an optional handoff for the subsequent triples stage.
 DlpnoCcsdResult local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
@@ -67,6 +101,15 @@ Selection select_domains(const Locality& data, double pao_cut, double fit_cut);
 
 // Returns the sorted union of two sorted unique domain lists.
 Indices domain_union(const Indices& a, const Indices& b);
+
+// Returns whitening matrices in domain order, using the provider's cached
+// Coulomb metric and the same relative cutoff used to construct it. The
+// caller budgets one square per domain plus metric scratch per worker.
+// Consumes matching cache entries when supplied. Changes the provider
+// selection and reports new solves on the calling thread in domain order.
+std::vector<Matrix> factor_domains(CorrelationIntegrals& provider,
+    const std::vector<const Indices*>& domains, double cutoff, int workers,
+    const ProgressCallback& progress, MetricCache* cache = nullptr, size_t* hits = nullptr);
 
 // Retains diagonal and nonscreenable pairs. Accounts for discarded pairs
 // once, with both occupied orientations included in the dipole estimate.

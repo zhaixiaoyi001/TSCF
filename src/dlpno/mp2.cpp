@@ -10,7 +10,7 @@
 #include "integrals/ao2mo.hpp"
 #include "integrals/ri_tiles.hpp"
 #include "rhf/rhf_memory.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 #include "tscf/correlation_integrals.hpp"
 
 #include <algorithm>
@@ -23,6 +23,7 @@ namespace {
 
 using namespace detail;
 using Eigen::Index;
+using Groups = std::map<std::pair<Indices, Indices>, std::vector<size_t>>;
 
 // Checks solver controls before orbital preparation.
 void validate(const DlpnoMp2Options& o) {
@@ -132,8 +133,8 @@ struct PairProjection {
   Matrix integrals;
 };
 
-// Shared data for the two screening passes. The factorization is scoped to
-// one fitting domain, and all raw integral blocks die before iteration.
+// Shared data for the two screening passes. Only whitening factors may
+// survive both passes for subsequent semicanonical CC preparation.
 struct Preparation {
   const AoIntegrals& ao;
   const RhfResult& ref;
@@ -145,6 +146,7 @@ struct Preparation {
   LocalDomains& stats;
   const std::vector<bool>& strong, &coarse_weak, &screened;
   size_t base;
+  MetricCache* metrics;
   std::vector<PairProjection> projection;
   size_t projection_bytes = 0;
 
@@ -155,12 +157,18 @@ struct Preparation {
         candidates.size() < 2) return;
     const size_t n = orbitals.occupied.cols(), p = orbitals.paos.cols();
     const size_t a = orbitals.occupied.rows(), atoms = data.atom_paos.size();
-    const size_t budget = (options.memory_bytes - base) / 2;
+    const size_t budget = options.memory_bytes - base;
     size_t bytes = checked_product(atoms, checked_sum(sizeof(PairProjection),
                                                         array_bytes<Index>(n + p)));
     const auto staging = checked_sum(provider.fit_bytes(ao.threads()),
         checked_sum(matrix_bytes(a, n), checked_product(2, matrix_bytes(a, p))));
-    if (checked_sum(bytes, staging) > budget) return;
+    const auto require_projection = [&] {
+      const auto need = checked_sum(bytes, staging);
+      if (need > budget)
+        insufficient_memory("PNO-MP2", ao.threads(), options.memory_bytes, checked_sum(base, need),
+                            provider.ao_stats().disk ? "disk" : "memory", "shared RI projection");
+    };
+    require_projection();
     projection.resize(atoms);
     for (auto& block : projection) {
       block.occupied.assign(n, -1);
@@ -186,10 +194,7 @@ struct Preparation {
       if (!occupied) continue;
       bytes = checked_sum(bytes, matrix_bytes(provider.select({atom}),
                                                checked_product(occupied, block.width)));
-      if (checked_sum(bytes, staging) > budget) {
-        std::vector<PairProjection>().swap(projection);
-        return;
-      }
+      require_projection();
     }
     const auto peak = checked_sum(base, checked_sum(bytes, staging));
     Step step(progress, "Shared occupied-PAO RI projection",
@@ -210,14 +215,12 @@ struct Preparation {
     timing.transform_bytes = std::max(timing.transform_bytes, peak);
   }
 
-  // Frees optional storage before the standard integral path needs workspace.
-  void release_projection() { std::vector<PairProjection>().swap(projection); projection_bytes = 0; }
-
   // Gathers the raw rows of this domain, rotates the PAOs and whitens each
   // distinct occupied leg once. The fitting atom order matches the provider.
   std::vector<Matrix> projected_blocks(const Indices& fit, const Indices& paos,
       const Matrix& rotation, const std::vector<CorrelationIntegrals::Pair>& requests,
-      size_t aux, int workers) const {
+      const Matrix& whitening, int workers) const {
+    const Index aux = whitening.cols();
     Indices slots(orbitals.occupied.cols(), -1), occupied;
     for (const auto& [i, j] : requests)
       for (const auto index : {i, j})
@@ -239,7 +242,7 @@ struct Preparation {
           row += b.integrals.rows();
         }
         rotated.noalias() = raw * rotation;
-        factors[k] = provider.whiten(rotated);
+        factors[k].noalias() = whitening * rotated;
       }
     });
     std::vector<Matrix> blocks(requests.size());
@@ -250,6 +253,84 @@ struct Preparation {
       }
     });
     return blocks;
+  }
+
+  // Builds one independent screening result or PNO pair in its original slot.
+  // All inputs except the destination are read-only during parallel dispatch.
+  void build_pair(PnoPair& p, CorrelationIntegrals::Pair request, const Matrix& block,
+                  const Indices& fit, const Indices& paos, const PaoDomain& d,
+                  const DlpnoMp2Options& controls, const DlpnoMp2Options& semicore_controls,
+                  bool coarse) const {
+    const auto [i, j] = request;
+    const double sum = orbitals.fock(i, i) + orbitals.fock(j, j);
+    if (coarse) {
+      p.i = i;
+      p.j = j;
+      p.before = semicanonical_energy(block, d.energies, sum,
+                                       controls.denominator_threshold);
+    } else {
+      const bool semicore = semicore_pair(orbitals, i, j);
+      const auto& pair_options = semicore ? semicore_controls : controls;
+      p = build_pno_pair(i, j, block, d.energies, sum, pair_options);
+      if (options.weak_integral_pno_scale != 1 &&
+          ((!screened.empty() && screened[pair_slot(i, j)]) ||
+           weak_pair(p, options, strong, coarse_weak))) {
+        auto wide = pair_options;
+        wide.t_cut_pno *= options.weak_integral_pno_scale;
+        wide.retain_all_pnos |= options.weak_integral_pno_scale == 0;
+        p = {};
+        p = build_pno_pair(i, j, block, d.energies, sum, wide);
+      }
+      if (!options.report_pairs) p.occupations.resize(0);
+      // Each domain uses its own PAO coordinates. All interpair
+      // overlaps must instead use the same orthonormal virtual rows.
+      p.coefficients = d.virtuals * p.coefficients;
+      if (options.prepare_cc) {
+        p.paos = paos;
+        p.fitting_atoms = fit;
+      }
+      if ((options.semicanonical_singles && i == j) ||
+          (options.semicanonical_doubles && !options.semicanonical_mp2)) {
+        auto cc_options = options;
+        if (semicore) cc_options.t_cut_pno *= options.t_scale_pno_core;
+        if (options.semicanonical_doubles && !options.semicanonical_mp2)
+          p.semicanonical_cc = cc_pair_space(
+              build_pno_pair(i, j, block, d.energies, sum, cc_options), d.virtuals, sum);
+        if (options.semicanonical_singles && i == j) {
+          cc_options.t_cut_pno = options.singles_pno_cutoff();
+          if (semicore) cc_options.t_cut_pno *= options.t_scale_pno_core;
+          cc_options.semicanonical_doubles = true;  // Use the explicit cutoff as supplied.
+          if (options.t_cut_pno_singles == 0.0) cc_options.retain_all_pnos = true;
+          const auto s = build_pno_pair(i, i, block, d.energies, sum, cc_options);
+          p.singles = {d.virtuals * s.coefficients, (sum - s.denominators.diagonal().array()) * 0.5};
+        }
+      }
+    }
+  }
+
+  // Reports borrowed occupations on the caller before releasing them. Only
+  // the fine pass retains numerical pair data beyond this batch.
+  void finish_pair(PnoPair& p, size_t paos, size_t fit, bool coarse, size_t& retained) const {
+    using Diagnostic = DlpnoPairDiagnostic;
+    if (options.report_pairs && progress) {
+      const auto classification = coarse && below_pair_cutoff(p, options.t_cut_pairs_mp2, options)
+          ? Diagnostic::Class::eliminated : Diagnostic::Class::candidate;
+      report_pair(progress, p, coarse ? Diagnostic::Stage::coarse : Diagnostic::Stage::fine,
+                  classification, coarse ? p.before : p.after, paos, fit, p.initial.rows());
+    }
+    p.occupations.resize(0);
+    if (!coarse) {
+      const size_t v = orbitals.paos.rows();
+      retained = checked_sum(retained, checked_sum(pair_bytes(v, p.initial.rows()), extra_pair_bytes(p, v)));
+    }
+  }
+
+  // Bounds retained numerical data before any natural occupations are known.
+  size_t payload_bytes(size_t rank) const {
+    const auto copies = 1 + options.semicanonical_singles +
+        (options.semicanonical_doubles && !options.semicanonical_mp2);
+    return checked_sum(checked_product(copies, pair_bytes(orbitals.paos.rows(), rank)),
+                       options.report_pairs ? array_bytes<double>(rank) : 0);
   }
 
   // Replace the cache reservation in both the current and next pass.
@@ -271,7 +352,6 @@ struct Preparation {
     const size_t aux = provider.select(fit);
     const size_t v = orbitals.paos.rows(), n = orbitals.occupied.cols();
     const int workers = ao.threads();
-    bool cached = projection_bytes && !fit.empty();
     // Use the untruncated domain for the initial estimate. Reuse the same
     // model with the measured rank when planning the individual batches.
     const auto footprint = [&](size_t r, size_t batch, size_t width) {
@@ -279,17 +359,11 @@ struct Preparation {
       const auto blocks = checked_product(batch, matrix_bytes(r, r));
       const auto fixed = checked_sum(retained, blocks);
       const auto transform = checked_sum(fixed, aux ?
-          checked_sum(provider.fit_bytes(workers),
-                      cached ? matrix_bytes(aux, checked_product(count, paos.size() + 2 * r)) :
-                        checked_product(width == r ? 2 : 3,
+          checked_sum(provider.fit_bytes(workers), checked_product(width == r ? 2 : 3,
                                         matrix_bytes(aux, checked_product(count, width)))) :
           ovov_workspace_bytes(ao, std::min(n, batch), r, width, workers));
-      const auto payload_count = 1 + options.semicanonical_singles +
-          (options.semicanonical_doubles && !options.semicanonical_mp2);
-      const auto pair_payload = checked_sum(checked_product(payload_count, pair_bytes(v, r)),
-          options.report_pairs ? array_bytes<double>(r) : 0);
       const auto build = checked_sum(fixed, checked_sum(matrix_bytes(aux, aux),
-          checked_sum(coarse ? 0 : checked_product(batch, pair_payload),
+          checked_sum(coarse ? 0 : checked_product(batch, payload_bytes(r)),
                       checked_product(12 * std::min<size_t>(workers, batch), matrix_bytes(r, r)))));
       return std::make_pair(transform, build);
     };
@@ -327,12 +401,6 @@ struct Preparation {
           timing.pno_bytes = std::max(timing.pno_bytes, build + extra);
           break;
         }
-        if (projection_bytes) {
-          retained -= projection_bytes;
-          release_projection();
-          cached = false;
-          continue;
-        }
         if (shrink(retained)) continue;
         if (batch > 1) batch = (batch + 1) / 2;
         else if (width > 1) width = (width + 1) / 2;
@@ -358,84 +426,153 @@ struct Preparation {
       // During contraction, reuse the eigensolver allowance in fit_bytes
       // for distant RI tiles. The fixed budget still covers whitening.
       const auto cache = aux ? metric_scratch_bytes(aux) : eri;
-      const auto blocks = cached ? projected_blocks(fit, paos, d.transform, requests, aux, workers) :
-          provider.pair_blocks(orbitals.occupied, d.coefficients, requests, workers, width, cache);
-      if (cached) timing.cached_pair_blocks += requests.size();
+      const auto blocks = provider.pair_blocks(orbitals.occupied, d.coefficients, requests,
+                                                workers, width, cache);
       timing.transform_seconds += transform_step.finish();
       Step build_step(progress, coarse ? "Pair screening energy" : "PNO construction",
                       build_peak, disk);
       parallel_ranges(batch, workers, [&](auto begin, auto end, int) {
         for (auto k = begin; k < end; ++k) {
-          const auto [i, j] = requests[k];
-          const double sum = orbitals.fock(i, i) + orbitals.fock(j, j);
-          auto& p = pairs[slots[first + k]];
-          if (coarse) {
-            p.i = i;
-            p.j = j;
-            p.before = semicanonical_energy(blocks[k], d.energies, sum,
-                                             controls.denominator_threshold);
-          } else {
-            const bool semicore = semicore_pair(orbitals, i, j);
-            const auto& pair_options = semicore ? semicore_controls : controls;
-            p = build_pno_pair(i, j, blocks[k], d.energies, sum, pair_options);
-            if (options.weak_integral_pno_scale != 1 &&
-                ((!screened.empty() && screened[pair_slot(i, j)]) ||
-                 weak_pair(p, options, strong, coarse_weak))) {
-              auto wide = pair_options;
-              wide.t_cut_pno *= options.weak_integral_pno_scale;
-              wide.retain_all_pnos |= options.weak_integral_pno_scale == 0;
-              p = {};
-              p = build_pno_pair(i, j, blocks[k], d.energies, sum, wide);
-            }
-            if (!options.report_pairs) p.occupations.resize(0);
-            // Each domain uses its own PAO coordinates. All interpair
-            // overlaps must instead use the same orthonormal virtual rows.
-            p.coefficients = d.virtuals * p.coefficients;
-            if (options.prepare_cc) {
-              p.paos = paos;
-              p.fitting_atoms = fit;
-            }
-            if ((options.semicanonical_singles && i == j) ||
-                (options.semicanonical_doubles && !options.semicanonical_mp2)) {
-              auto cc_options = options;
-              if (semicore) cc_options.t_cut_pno *= options.t_scale_pno_core;
-              if (options.semicanonical_doubles && !options.semicanonical_mp2)
-                p.semicanonical_cc = cc_pair_space(
-                    build_pno_pair(i, j, blocks[k], d.energies, sum, cc_options), d.virtuals, sum);
-              if (options.semicanonical_singles && i == j) {
-                cc_options.t_cut_pno = options.singles_pno_cutoff();
-                if (semicore) cc_options.t_cut_pno *= options.t_scale_pno_core;
-                cc_options.semicanonical_doubles = true;  // Use the explicit cutoff as supplied.
-                if (options.t_cut_pno_singles == 0.0) cc_options.retain_all_pnos = true;
-                const auto s = build_pno_pair(i, i, blocks[k], d.energies, sum, cc_options);
-                p.singles = {d.virtuals * s.coefficients, (sum - s.denominators.diagonal().array()) * 0.5};
-              }
-            }
-          }
+          build_pair(pairs[slots[first + k]], requests[k], blocks[k], fit, paos, d,
+                     controls, semicore_controls, coarse);
         }
       });
-      using Diagnostic = DlpnoPairDiagnostic;
-      for (size_t k = first; k < first + batch; ++k) {
-        auto& p = pairs[slots[k]];
-        if (options.report_pairs && progress) {
-          const auto classification = coarse && below_pair_cutoff(p, options.t_cut_pairs_mp2, options)
-              ? Diagnostic::Class::eliminated : Diagnostic::Class::candidate;
-          report_pair(progress, p, coarse ? Diagnostic::Stage::coarse : Diagnostic::Stage::fine,
-                      classification, coarse ? p.before : p.after, paos.size(), fit.size(),
-                      p.initial.rows());
-        }
-        p.occupations.resize(0);
-      }
-      if (!coarse) {
-        for (size_t k = first; k < first + batch; ++k) {
-          const auto& p = pairs[slots[k]];
-          retained = checked_sum(retained, checked_sum(pair_bytes(v, p.initial.rows()), extra_pair_bytes(p, v)));
-        }
-      }
+      for (size_t k = first; k < first + batch; ++k)
+        finish_pair(pairs[slots[k]], paos.size(), fit.size(), coarse, retained);
       timing.pno_seconds += build_step.finish();
       batch_step.finish();
     }
     domain.finish();
+  }
+
+  // Charge retained matrices once per distinct domain and scratch once per
+  // active worker. Metric, PAO, transform and PNO tasks use disjoint phases.
+  std::pair<size_t, size_t> cached_bytes(const Groups::value_type& group, bool coarse,
+                                         bool new_fit, bool new_span) const {
+    const auto& [key, slots] = group;
+    const size_t v = orbitals.paos.rows(), p = key.second.size(), rank = std::min(v, p);
+    const size_t a = std::max(v, p), count = slots.size();
+    size_t aux = 0;
+    for (auto atom : key.first) aux = checked_sum(aux, projection[atom].integrals.rows());
+    const auto metric = new_fit ? MetricCache::entry_bytes(key.first, checked_product(aux, aux)) : 0;
+    const auto pao = new_span ? matrix_bytes(1 + v + p, rank) : 0;
+    const auto legs = std::min<size_t>(orbitals.occupied.cols(), checked_product(2, count));
+    const auto panels = matrix_bytes(aux, checked_product(legs, p + 2 * rank));
+    const auto block = matrix_bytes(rank, rank);
+    const auto scratch = std::max({metric_scratch_bytes(aux), checked_product(12, matrix_bytes(a, a)),
+                                   panels});
+    const auto output = checked_product(count, checked_sum(block, coarse ? 0 : payload_bytes(rank)));
+    return {checked_sum(checked_sum(metric, pao), output), scratch};
+  }
+
+  // Processes several small cached domains per team. The provider's current
+  // selection is mutable, so snapshot each distinct submetric on the caller.
+  // The workers share only read-only inputs and populate disjoint output slots.
+  // Reserve a complete team first. Additional domains share worker scratch.
+  size_t cached_batch(Groups::const_iterator first, Groups::const_iterator end,
+                      const std::vector<Candidate>& candidates, const DlpnoMp2Options& controls,
+                      const DlpnoMp2Options& semicore_controls, std::vector<PnoPair>& pairs,
+                      bool coarse, size_t& retained, size_t batch_id) {
+    struct Task {
+      const Groups::value_type& group;
+      size_t metric, span;
+      std::vector<CorrelationIntegrals::Pair> requests;
+      std::vector<Matrix> blocks;
+    };
+    const int workers = ao.threads();
+    std::vector<Task> tasks;
+    std::vector<const Indices*> fits, spans;
+    std::map<Indices, size_t> span_ids;
+    std::vector<std::pair<size_t, size_t>> jobs;
+    size_t bound = retained, live = retained, scratch = 0;
+    for (auto it = first; it != end; ++it) {
+      const auto& [key, slots] = *it;
+      const bool new_fit = fits.empty() || *fits.back() != key.first;
+      const auto [bytes, temporary] = cached_bytes(*it, coarse, new_fit, !span_ids.count(key.second));
+      const auto count = std::min<size_t>(workers, tasks.size() + 1);
+      const auto pairs_in_flight = std::min<size_t>(workers, checked_sum(jobs.size(), slots.size()));
+      const auto v = orbitals.paos.rows();
+      const auto build = checked_product(12 * pairs_in_flight, matrix_bytes(v, v));
+      const auto next = checked_sum(checked_sum(live, bytes),
+          std::max(build, checked_product(count, std::max(scratch, temporary))));
+      // Evict optional factors before rejecting a required worker. Never
+      // silently switch to a smaller team when the requested one cannot fit.
+      if (tasks.size() >= size_t(workers) &&
+          next > options.memory_bytes - (metrics ? metrics->bytes() : 0)) break;
+      if (next > options.memory_bytes)
+        insufficient_memory("PNO-MP2", workers, options.memory_bytes, next,
+                            provider.ao_stats().disk ? "disk" : "memory", "parallel RI domains");
+      if (metrics) metrics->trim(options.memory_bytes - next);
+      live += bytes;
+      scratch = std::max(scratch, temporary);
+      bound = next;
+      if (new_fit) fits.push_back(&key.first);
+      const auto [span, added] = span_ids.emplace(key.second, spans.size());
+      if (added) spans.push_back(&key.second);
+      tasks.push_back({*it, fits.size() - 1, span->second, {}, {}});
+      auto& requests = tasks.back().requests;
+      for (auto slot : slots) {
+        jobs.emplace_back(tasks.size() - 1, requests.size());
+        const auto [i, j] = candidates[slot];
+        requests.emplace_back(i, j);
+      }
+    }
+    if (metrics) bound = checked_sum(bound, metrics->bytes());
+    const auto peak = checked_sum(rhf_reference_bytes(ao, ref), bound);
+    const auto disk = disk_bytes(provider.ao_stats());
+    Step batch(progress, "PNO-MP2 batch " + std::to_string(batch_id) + " (" +
+               std::to_string(jobs.size()) + " pairs)", peak, disk);
+    Step metric(progress, "Local metric factorization", peak, disk);
+    auto factors = factor_domains(provider, fits, options.integrals.metric_cutoff,
+                                  workers, progress, metrics, &timing.metric_hits);
+    timing.fitting_seconds += metric.finish();
+
+    Step span(progress, "PAO semicanonicalization", peak, disk);
+    std::vector<PaoDomain> solved(spans.size());
+    parallel_dynamic(spans.size(), workers, [&](size_t i, int) {
+      solved[i] = solve_domain(ref, orbitals, *spans[i], false);
+      const auto r = solved[i].energies.size();
+      if (!r || (!options.t_cut_do && r != orbitals.paos.rows()))
+        throw std::runtime_error("Empty or incomplete PAO domain");
+    });
+    span.finish();
+    Step transform(progress, "Pair integral transformation", peak, disk);
+    // A single shared domain can still distribute its distinct occupied
+    // legs and pair products across the team.
+    const auto transform_domain = [&](size_t i, int team) {
+      auto& task = tasks[i];
+      const auto& [fit, paos] = task.group.first;
+      const auto& w = factors[task.metric];
+      task.blocks = projected_blocks(fit, paos, solved[task.span].transform, task.requests,
+                                     w, team);
+    };
+    if (tasks.size() == 1) transform_domain(0, workers);
+    else parallel_dynamic(tasks.size(), workers, [&](size_t i, int) { transform_domain(i, 1); });
+    timing.transform_seconds += transform.finish();
+    Step build(progress, coarse ? "Pair screening energy" : "PNO construction", peak, disk);
+    parallel_dynamic(jobs.size(), workers, [&](size_t k, int) {
+      const auto [i, j] = jobs[k];
+      const auto& task = tasks[i];
+      const auto& [key, slots] = task.group;
+      build_pair(pairs[slots[j]], task.requests[j], task.blocks[j], key.first, key.second,
+                 solved[task.span], controls, semicore_controls, coarse);
+    });
+    for (const auto& task : tasks) {
+      const auto& [key, slots] = task.group;
+      for (auto slot : slots)
+        finish_pair(pairs[slot], key.second.size(), key.first.size(), coarse, retained);
+    }
+    timing.pno_seconds += build.finish();
+    timing.transform_bytes = std::max(timing.transform_bytes, bound);
+    timing.pno_bytes = std::max(timing.pno_bytes, bound);
+    timing.cached_pair_blocks += jobs.size();
+    if (metrics)
+      for (size_t i = 0; i < fits.size(); ++i) metrics->save(*fits[i], std::move(factors[i]));
+    timing.workers = workers;
+    timing.batch = jobs.size();
+    timing.tile = solved[tasks.back().span].energies.size();
+    batch.finish();
+    return tasks.size();
   }
 
   // Sorts work by auxiliary domain first so the same submetric is factored
@@ -447,11 +584,10 @@ struct Preparation {
                         checked_sum(base, reference), disk_bytes(provider.ao_stats()));
     const auto selection = select_domains(data, options.t_cut_do * (coarse ? 2 : 1),
                                          options.t_cut_mkn * (coarse ? options.coarse_fit_scale : 1));
-    using Key = std::pair<Indices, Indices>;
-    std::map<Key, std::vector<size_t>> groups;
+    Groups groups;
     for (size_t k = 0; k < candidates.size(); ++k) {
       const auto [i, j] = candidates[k];
-      Key key;
+      Groups::key_type key;
       if (options.integrals.ri)
         key.first = domain_union(selection.fitting_atoms[i], selection.fitting_atoms[j]);
       key.second = domain_union(selection.paos[i], selection.paos[j]);
@@ -467,6 +603,13 @@ struct Preparation {
         semicore_controls.t_cut_pno = std::min(semicore_controls.t_cut_pno, 1e-10);
       }
     }
+    // The coarse and fine selections can differ. Drop coarse-only matrices
+    // before sizing the next queue, preserving exact shared domains.
+    if (metrics && !coarse)
+      metrics->retain([&](const Indices& atoms) {
+        const auto it = groups.lower_bound({atoms, {}});
+        return it != groups.end() && it->first.first == atoms;
+      });
     size_t retained = checked_sum(checked_sum(base, projection_bytes),
                                   array_bytes<PnoPair>(candidates.size()));
     for (const auto& entry : groups) {
@@ -474,10 +617,6 @@ struct Preparation {
       const auto copies = options.prepare_cc && !coarse ? 1 + entry.second.size() : 1;
       retained = checked_sum(retained, checked_sum(checked_product(copies, domain),
                                                    array_bytes<size_t>(entry.second.size())));
-    }
-    if (retained > options.memory_bytes && projection_bytes) {
-      retained -= projection_bytes;
-      release_projection();
     }
     while (retained > options.memory_bytes && shrink(retained)) {}
     if (retained > options.memory_bytes)
@@ -492,12 +631,24 @@ struct Preparation {
     // just one solve in the existing domain workspace.
     const Indices* previous = nullptr;
     PaoDomain solved;
-    for (const auto& [key, slots] : groups) {
-      if (!coarse) {
+    if (!coarse)
+      for (const auto& [key, slots] : groups) {
         ++stats.domains;
         stats.max_fit_atoms = std::max(stats.max_fit_atoms, key.first.size());
         stats.max_paos = std::max(stats.max_paos, key.second.size());
       }
+    size_t batch_id = 0;
+    for (auto it = groups.begin(); it != groups.end();) {
+      if (projection_bytes) {
+        const auto count = cached_batch(it, groups.end(), candidates, controls, semicore_controls,
+                                        pairs, coarse, retained, batch_id + 1);
+        ++batch_id;
+        domain += count;
+        std::advance(it, count);
+        status.advance(count);
+        continue;
+      }
+      const auto& [key, slots] = *it++;
       const auto name = std::string(coarse ? "Screening" : "PNO") +
           " domain " + std::to_string(++domain) + " / " + std::to_string(groups.size());
       if (previous && *previous != key.second) solved = {};
@@ -619,7 +770,8 @@ DlpnoMp2Result run_dlpno_mp2(const AoIntegrals& ao, const RhfResult& ref,
 
 DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     const DlpnoMp2Options& options, const ProgressCallback& progress,
-    TriplesPreparation* triples, std::unique_ptr<CorrelationIntegrals>* handoff) {
+    TriplesPreparation* triples, std::unique_ptr<CorrelationIntegrals>* handoff,
+    MetricCache* metrics) {
   validate(options);
   if (triples && options.full_occupied_interactions && options.weak_pairs == DlpnoWeakPairMode::zero_doubles)
     throw std::invalid_argument("Screened integral frames currently require a CCSD-only calculation");
@@ -684,7 +836,7 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
                        triples != nullptr, progress, memory);
     base = checked_sum(base, timing.cache_bytes);
     Preparation prep{ao, ref, o, options, progress, *provider, timing, stats,
-                     strong, coarse_weak, screened, base, {}};
+                     strong, coarse_weak, screened, base, options.semicanonical_mp2 ? metrics : nullptr, {}};
     if (screened.empty()) prep.cache_projection(data, candidates);
     // A zero elimination cutoff keeps every pair. The coarse energies can
     // still be needed to distinguish weak pairs from strong ones.
@@ -713,8 +865,8 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     }
     const double construction_start = omp_get_wtime();
     pairs = prep.pass(data, candidates, false);
+    if (metrics) timing.metric_cache_bytes = metrics->bytes();
     timing.construction_seconds = omp_get_wtime() - construction_start;
-    prep.release_projection();
     timing.ao = provider->ao_stats();
     timing.cache_bytes = provider->cache_bytes();
     base = prep.base;

@@ -381,6 +381,9 @@ struct FormatProgress {
              << "AO and DOI = " << e.grid_contraction_worker_seconds << " worker-s\n";
     if (e.grid_points) write_timing(output, "Grid and DOI", e.grid_seconds);
     if (e.fitting_seconds) write_timing(output, "Local fitting", e.fitting_seconds);
+    if (e.metric_cache_bytes || e.metric_hits)
+      output << "PNO-MP2 reused metrics " << e.metric_hits << ", retained metric bytes "
+             << e.metric_cache_bytes << '\n';
     if (debug)
       output << "grid / transform / PNO / iteration bytes " << e.grid_bytes << " / "
              << e.transform_bytes << " / " << e.pno_bytes << " / " << e.iteration_bytes << '\n';
@@ -412,6 +415,9 @@ struct FormatProgress {
     output << "\n=== DLPNO-CCSD statistics ===\n";
     storage("Packed AO through CCSD", e.ao);
     storage("Local CC factors", e.factors);
+    if (e.metric_hits || e.projection_bytes)
+      output << "Local CC reused metrics " << e.metric_hits << ", shared projection bytes "
+             << e.projection_bytes << '\n';
     output << "Local CC workers " << e.workers << ", tile " << e.tile
            << ", workspace bytes " << e.workspace_bytes << ", integral bytes "
            << e.integral_bytes << ", scratch volumes " << e.volumes << '\n'
@@ -493,6 +499,7 @@ struct FormatProgress {
     // Projection and contraction counters sum across workers, unlike stage times.
     const auto profile = [&](const char* name, const TriplesProfile& p) {
       if (!p.groups) return;
+      if (p.metric_batch) output << name << " metric batch capacity " << p.metric_batch << '\n';
       output << name << " groups " << p.groups << ", workers " << p.workers
              << ", tile " << p.tile << '\n'
              << name << " TNO construction = " << p.tno_seconds << " s\n";

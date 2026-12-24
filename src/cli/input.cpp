@@ -4,9 +4,7 @@
 
 #include "memory_limit.hpp"
 
-#ifdef TSCF_EXTERNAL_LAPACK
 #include "runtime/execution.hpp"
-#endif
 
 #include <libint2/atom.h>
 
@@ -611,6 +609,14 @@ Job read_job(const std::filesystem::path& filename) {
   if (coupled_cluster) job.ccsd.scratch_directory = job.rhf.scratch_directory;
   job.threads = read_threads(input);
   const auto requested_memory = read_memory(input);
+  if (local) {
+    // The local workspace planners reserve the requested OpenMP team.
+    // Prevent dynamic downsizing and diagnose a conflicting runtime cap.
+    omp_set_dynamic(0);
+    if (job.threads > omp_get_thread_limit())
+      throw std::runtime_error("DLPNO requested threads " + std::to_string(job.threads) +
+                               " exceed OpenMP thread limit " + std::to_string(omp_get_thread_limit()));
+  }
 #ifdef TSCF_EXTERNAL_LAPACK
   detail::initialize_math_backend(job.threads, job.method != Method::rhf ||
                                                scf.mode != ScfIntegralMode::four_center);

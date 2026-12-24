@@ -1,5 +1,6 @@
 // Pass-local workspace planning and variable-length triples scratch blocks.
 #include "common/workspace.hpp"
+#include "integrals/ri_tiles.hpp"
 #include "triples.hpp"
 
 namespace tscf::detail {
@@ -84,7 +85,7 @@ size_t integral_bytes(size_t rank, size_t neighbors, size_t width) {
 
 TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
                          const std::vector<Triple>& triples, size_t base, CorrelationIntegrals& fit,
-                         bool coupled) {
+                         bool coupled, size_t domains) {
   size_t r = 0, n = 0, aux = 0, persistent = 0, active = 0, paos = 0;
   const size_t a = ao.overlap().rows();
   const Triple* largest = nullptr;
@@ -104,7 +105,7 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
       persistent = checked_sum(persistent,
                                checked_product(4, matrix_bytes(rank, checked_product(rank, rank))));
   }
-  if (!active) throw std::invalid_argument("No active TNO spaces");
+  if (!active || !domains) throw std::invalid_argument("No active TNO spaces");
   if (largest) fit.select(largest->fit);
   const auto cube = matrix_bytes(r, checked_product(r, r));
   const auto chunk = std::min(o.volume_bytes, scratch_io_block_bytes) / sizeof(double);
@@ -126,6 +127,7 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
         fixed = checked_sum(fixed, array_bytes<TripleNeighbor>(checked_product(3, p.neighbors.size())));
     if (tier) fixed = checked_sum(fixed, checked_product(128, plan.disk_bytes / sizeof(double) / chunk));
     plan.workers = std::min<size_t>(ao.threads(), active);
+    plan.metric_batch = std::min<size_t>(plan.workers, domains);
     plan.tile = r;
     plan.ri_rows = 1;
     // A single pair of panels fits the existing 12-square worker allowance.
@@ -148,8 +150,14 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
       auto worker = checked_sum(common, std::max(checked_sum(integrals,
           std::max(transform, checked_sum(packed, contraction))), coupled ? cube : 0));
       if (coupled) worker = std::max(worker, checked_sum(checked_product(8, cube), matrix_bytes(a, a)));
+      // While factoring, the contraction workspace is idle except for RI
+      // panels kept across batches. fit_bytes includes one eigensolver.
+      const auto idle = checked_product(plan.workers, worker - std::min(worker, panel));
+      const auto solvers = checked_product(plan.metric_batch - 1, metric_scratch_bytes(aux));
+      const auto payload = checked_sum(checked_product(plan.workers, worker),
+                                      checked_product(plan.metric_batch, matrix_bytes(aux, aux)));
       plan.bytes = checked_sum(fixed, checked_sum(fit.fit_bytes(plan.workers),
-          checked_product(plan.workers, checked_sum(worker, matrix_bytes(aux, aux)))));
+          checked_sum(payload, solvers - std::min(solvers, idle))));
       if (plan.bytes <= o.mp2.memory_bytes) {
         if (aux) {
           const auto spare = (o.mp2.memory_bytes - plan.bytes) / plan.workers;
@@ -166,6 +174,15 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
         if (plan.spill_t) {
           plan.hot_bytes = std::min(persistent / 4, o.mp2.memory_bytes - plan.bytes);
           plan.bytes += plan.hot_bytes;
+        }
+        if (aux) {
+          // Additional domains only retain their factor. Their solvers and
+          // contractions reuse the fixed team rather than allocating workers.
+          const auto square = matrix_bytes(aux, aux);
+          const auto extra_domains = std::min(std::min(domains, active) - plan.metric_batch,
+                                              (o.mp2.memory_bytes - plan.bytes) / square);
+          plan.metric_batch += extra_domains;
+          plan.bytes += extra_domains * square;
         }
         if (coupled) {
           const auto buffers = checked_sum(checked_product(8, cube), matrix_bytes(a, a));

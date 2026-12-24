@@ -252,6 +252,7 @@ struct DlpnoTiming {
   std::size_t cache_bytes = 0;
   double pair_cache_seconds = 0, screening_seconds = 0, construction_seconds = 0;
   std::size_t pair_cache_bytes = 0, cached_pair_blocks = 0;
+  std::size_t metric_hits = 0, metric_cache_bytes = 0;
   double transform_seconds = 0, pno_seconds = 0, projection_seconds = 0;
   double iteration_seconds = 0, grid_seconds = 0, fitting_seconds = 0;
   std::size_t grid_bytes = 0;
@@ -273,6 +274,7 @@ struct DlpnoCcsdTiming {
   double mp2_seconds = 0, integral_seconds = 0, iteration_seconds = 0, io_seconds = 0;
   std::size_t workspace_bytes = 0, integral_bytes = 0, volumes = 0;
   std::size_t bytes_read = 0, bytes_written = 0, tile = 0;
+  std::size_t metric_hits = 0, projection_bytes = 0;
   int workers = 0;
 };
 
@@ -298,7 +300,7 @@ struct TriplesProfile {
   std::size_t tile = 0;
   double tno_seconds = 0, metric_seconds = 0;
   double transform_worker_seconds = 0, contraction_worker_seconds = 0;
-  std::size_t groups = 0;
+  std::size_t groups = 0, metric_batch = 0;
 };
 
 // Completed work in one local correlation pass. Counts refer to domains

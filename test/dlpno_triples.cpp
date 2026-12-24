@@ -516,6 +516,24 @@ void storage(const Molecule& water, const RhfResult& hf) {
             plan.bytes <= o.ccsd.mp2.memory_bytes,
         "automatic triples spill");
   o.ccsd.mp2.memory_bytes = 4100000;
+  // A broad queue can hold all seven nonempty water fitting domains.
+  // Tightening the allowance must preserve every solver in the team.
+  auto fitted = o.ccsd;
+  fitted.mp2.integrals = {true, {"cc-pvdz/C"}};
+  fitted.mp2.memory_bytes = 100000000;
+  CorrelationIntegrals provider(ao, fitted.mp2.integrals);
+  auto distinct = triples;
+  for (size_t i = 0; i < distinct.size(); ++i)
+    for (int atom = 0; atom < 3; ++atom)
+      if ((i % 7 + 1) & (1 << atom)) distinct[i].fit.push_back(atom);
+  const auto wide = plan_triples(ao, fitted, distinct, 0, provider, false, 7);
+  check(wide.metric_batch == 7 && wide.workers == 4, "reuse RI scratch across a broad queue");
+  fitted.mp2.memory_bytes = wide.bytes - 1;
+  const auto narrow = plan_triples(ao, fitted, distinct, 0, provider, false, 7);
+  check(narrow.metric_batch == 6 && narrow.workers == 4 && narrow.bytes <= fitted.mp2.memory_bytes,
+        "smaller RI batch at fixed concurrency");
+  fitted.mp2.memory_bytes = 1;
+  rejects([&] { plan_triples(ao, fitted, distinct, 0, provider, false, 7); }, "requested threads 4");
   const auto mixed = plan_triples(ao, o.ccsd, triples, 0, fit, true);
   check(mixed.disk_bytes == mixed.persistent / 2 && !mixed.spill_t, "only W/V spill");
   {

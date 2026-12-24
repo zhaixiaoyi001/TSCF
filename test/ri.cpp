@@ -232,6 +232,42 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   ri.release_ao();
   check(ri.cache_bytes() == 84 * 84 * sizeof(double), "retain only the full metric");
 
+  // Triples keep the full metric after releasing AO rows. Include unequal,
+  // noncontiguous domains and more tasks than workers to check ordering.
+  const detail::Indices oh{0, 2}, hydrogen{1}, oxygen_domain{0};
+  std::vector<size_t> dimensions;
+  const auto factors = detail::factor_domains(ri, {&oh, &hydrogen, &oxygen_domain},
+      opts.integrals.metric_cutoff, 2, [&](const ProgressEvent& event) {
+        dimensions.push_back(std::get<FitMetric>(event).dimension);
+      });
+  check(dimensions == std::vector<size_t>{70, 14, 56}, "ordered local metric diagnostics");
+  check((factors[0] * sub * factors[0].transpose()).isIdentity(1e-9) &&
+        (factors[1] * v.block(56, 56, 14, 14) * factors[1].transpose()).isIdentity(1e-9) &&
+        (factors[2] * v.topLeftCorner(56, 56) * factors[2].transpose()).isIdentity(1e-9),
+        "batched whitening after AO release");
+  // Two exact hits surround a miss. The consumed factors must retain the
+  // original row order even when the one remaining metric is solved alone.
+  detail::MetricCache metrics;
+  metrics.save(oh, factors[0]);
+  metrics.save(oxygen_domain, factors[2]);
+  const auto limit = metrics.bytes();
+  size_t metric_hits = 0;
+  dimensions.clear();
+  const auto reused = detail::factor_domains(ri, {&oh, &hydrogen, &oxygen_domain},
+      opts.integrals.metric_cutoff, 2, [&](const ProgressEvent& event) {
+        dimensions.push_back(std::get<FitMetric>(event).dimension);
+      }, &metrics, &metric_hits);
+  check(limit && !metrics.bytes() && metric_hits == 2 && dimensions == std::vector<size_t>{14} &&
+        reused[0] == factors[0] && reused[2] == factors[2] &&
+        (reused[1] * v.block(56, 56, 14, 14) * reused[1].transpose()).isIdentity(1e-9),
+        "mixed cached and uncached metrics");
+  metrics.save(oh, factors[0]);
+  metrics.save(oxygen_domain, factors[2]);
+  metrics.trim(limit - 1);
+  check(metrics.bytes() && metrics.bytes() < limit, "bounded metric eviction");
+  metrics.trim(0);
+  check(!metrics.bytes(), "release optional metrics");
+
   // A single packed row crosses several volumes. A second domain visit
   // should need no reads once its hot blocks are pinned.
   const detail::ScratchDirectory root(std::filesystem::temp_directory_path(), 0);

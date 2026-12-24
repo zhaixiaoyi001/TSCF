@@ -605,6 +605,8 @@ correction. Use `FineGrid true` in `%DLPNO` to check grid sensitivity.
 libraries and thread stacks and cannot exceed an inherited system limit.
 If a stage exceeds its memory budget, increase `%mem` or lower `%np`.
 TSCF keeps the requested thread count under memory pressure.
+For DLPNO, a lower OpenMP thread limit than `%np` is an error. A pass with
+fewer independent tasks than threads can leave workers idle.
 
 Fitted SCF and correlation calculations can create scratch files under
 `tmp/` **beside the input file**. Ensure the directory is writable and has
@@ -619,8 +621,9 @@ Cumulative I/O can exceed the peak space used.
 - **MP2 and RI-MP2** batch the integral transformation to fit the available memory.
 - **CCSD and CCSD(T)** can store half-transformed and four-virtual integrals on disk. Amplitudes, DIIS history and integral blocks with occupied indices must fit in memory.
 - **RI-DLPNO** keeps the Coulomb metric in memory (8 × Q² bytes for Q auxiliary functions). Packed three-center rows can use scratch storage.
+- **RI-DLPNO-CCSD preparation** reserves workspace for the requested team and the shared occupied–PAO projection when screening pairs. Spare memory holds more domains per batch, local metric factors for matching domains in subsequent passes, and expanded AO rows with occupied projections during CC integral transformation. `debug` reports reuse counts and cache sizes.
 - **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace.
-- **Local triples** require the RI orbital cache in memory for fitted jobs. Iterative (T) can store intermediates and amplitudes on disk.
+- **Local triples** require the RI orbital cache in memory for fitted jobs. Additional memory can hold more fitting domains per batch, allowing workers to process other triples while the largest contractions finish. Iterative (T) can store intermediates and amplitudes on disk.
 
 See [local correlation](#local-correlation) for `Storage` options.
 Storage choices preserve precision and truncation thresholds.

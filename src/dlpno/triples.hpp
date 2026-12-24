@@ -76,6 +76,7 @@ struct TripleState {
 
 struct TriplesPlan {
   int workers;
+  size_t metric_batch = 0;  // Fitting domains retained for one contraction queue.
   size_t eri_bytes, ri_rows, tile, bytes, disk_bytes, persistent, hot_bytes;
   bool spill_t, reuse;
   size_t iteration_bytes = 0;  // Excludes transient transformation panels.
@@ -85,10 +86,11 @@ struct TriplesPlan {
 size_t integral_bytes(size_t rank, size_t neighbors, size_t width);
 
 // Bounds the peak payload using actual TNO ranks. Tries smaller four-center tiles
-// at fixed concurrency before switching storage. Requires at least one triple.
+// at fixed concurrency before switching storage. Pass the distinct domain
+// count to avoid charging unused metric slots for shared fitting domains.
 TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& options,
                          const std::vector<Triple>& triples, size_t base, CorrelationIntegrals& fit,
-                         bool coupled);
+                         bool coupled, size_t domains = SIZE_MAX);
 
 // Evaluates the closed-shell spin sum over all ordered virtual indices for
 // one sorted occupied triple. V includes the disconnected terms.

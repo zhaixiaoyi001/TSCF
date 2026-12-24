@@ -205,7 +205,8 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
   mp2.volume_bytes = options.volume_bytes;
   const double start = omp_get_wtime();
   std::unique_ptr<CorrelationIntegrals> fit;
-  result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples, &fit);
+  MetricCache metrics;
+  result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples, &fit, &metrics);
   const double prepared = omp_get_wtime();
   timing.mp2_seconds = prepared - start;
   if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
@@ -214,7 +215,7 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     graph.pair_singles_fock = options.pair_singles_fock;
     graph.diagonal_pair_dressing = options.diagonal_pair_dressing;
     detail::LocalStore store(ao, ref, options, graph, result, progress,
-                             triples ? triples->bytes() : 0, fit.get());
+                             triples ? triples->bytes() : 0, fit.get(), &metrics);
     const auto released = !triples && fit ? fit->cache_bytes() : 0;
     if (triples) triples->fit = std::move(fit);
     else fit.reset();  // The final AO access was in LocalStore construction.

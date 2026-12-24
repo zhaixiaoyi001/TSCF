@@ -3,6 +3,10 @@ set(suite local-cc-cli)
 include("${CMAKE_CURRENT_LIST_DIR}/cli_job.cmake")
 read_cli_input("${SOURCE}/test/h2o-dlpno-ccsd.inp" four)
 read_cli_input("${SOURCE}/test/h2o-ri-dlpno-ccsd.inp" ri)
+set(saved_limit "$ENV{OMP_THREAD_LIMIT}")
+set(ENV{OMP_THREAD_LIMIT} 2)
+job(thread-limit "${four}" 1 "requested threads 4 exceed OpenMP thread limit 2")
+set(ENV{OMP_THREAD_LIMIT} "${saved_limit}")
 job(normal "${four}" 0 "SCF base preset = VeryTight" "PNO base preset = NormalPNO"
     "CCSD model = semicanonical MP2, energy-only weak pairs" "TCutPairs = 0[.]0001"
     "TCutPNOSingles = 9[.]99e-09" "diagonal TCutPNO = 3[.]33e-07" "Local CC workers 4" "R1 = " "R2 = " "Strong pair energy"

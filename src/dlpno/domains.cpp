@@ -1,10 +1,10 @@
-// Differential overlap quadrature, modified Mulliken populations and
-// transition-dipole estimates for distant occupied pairs.
+// Differential overlap quadrature, modified Mulliken populations, local
+// fitting metrics and transition-dipole estimates for distant occupied pairs.
 #include "common/step.hpp"
 #include "rhf/rhf_memory.hpp"
 #include "domains.hpp"
 #include "common/array_size.hpp"
-#include "runtime/execution.hpp"
+#include "runtime/dynamic.hpp"
 #include "integrals/quadrature.hpp"
 
 #include <libint2/basis.h>
@@ -191,6 +191,61 @@ Indices domain_union(const Indices& a, const Indices& b) {
   Indices result;
   std::set_union(a.begin(), a.end(), b.begin(), b.end(), std::back_inserter(result));
   return result;
+}
+
+size_t MetricCache::entry_bytes(const Indices& atoms, size_t elements) {
+  return checked_sum(128, checked_sum(array_bytes<Index>(atoms.size()), array_bytes<double>(elements)));
+}
+
+void MetricCache::save(const Indices& atoms, Matrix factor) {
+  const auto size = entry_bytes(atoms, factor.size());
+  if (entries_.try_emplace(atoms, std::move(factor)).second) bytes_ = checked_sum(bytes_, size);
+}
+
+Matrix MetricCache::take(const Indices& atoms) {
+  auto node = entries_.extract(atoms);
+  if (node.empty()) return {};
+  bytes_ -= entry_bytes(atoms, node.mapped().size());
+  return std::move(node.mapped());
+}
+
+void MetricCache::trim(size_t limit) {
+  while (bytes_ > limit) take(entries_.begin()->first);
+}
+
+std::vector<Matrix> factor_domains(CorrelationIntegrals& provider,
+    const std::vector<const Indices*>& domains, double cutoff, int workers,
+    const ProgressCallback& progress, MetricCache* cache, size_t* hits) {
+  std::vector<Matrix> factors(domains.size());
+  std::vector<size_t> missing;
+  for (size_t i = 0; i < domains.size(); ++i) {
+    if (cache) factors[i] = cache->take(*domains[i]);
+    if (!factors[i].size()) missing.push_back(i);
+    else if (hits) ++*hits;
+  }
+  if (missing.size() == 1) {
+    const auto i = missing.front();
+    provider.select(*domains[i]);
+    provider.factor(workers, progress);
+    factors[i] = provider.take_factor();
+    return factors;
+  }
+  // Selection mutates the integral provider. Copy only the small submetrics
+  // here, then run independent single-threaded eigensolvers across domains.
+  std::vector<FitMetric> info(domains.size());
+  for (auto i : missing) {
+    provider.select(*domains[i]);
+    factors[i] = provider.metric(1);
+  }
+  parallel_dynamic(missing.size(), workers, [&](size_t task, int) {
+    const auto i = missing[task];
+    const double start = omp_get_wtime();
+    factors[i] = whiten_metric(factors[i], cutoff, info[i]);
+    info[i].seconds = omp_get_wtime() - start;
+  });
+  if (progress)
+    for (auto i : missing) progress(info[i]);
+  return factors;
 }
 
 std::vector<Candidate> prescreen(const AoIntegrals& ao, const RhfResult& ref,

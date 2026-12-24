@@ -15,6 +15,7 @@ namespace tscf::detail {
 using Pair = CcPairSpace;
 using Eigen::Index;
 using Vector = Eigen::VectorXd;
+class MetricCache;
 
 struct PairGraph {
   const std::vector<Pair>& pairs;
@@ -74,7 +75,8 @@ class LocalStore {
   // Include any orbital data held for a later triples calculation in the peak.
   LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& options,
              PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
-             size_t retained_bytes = 0, CorrelationIntegrals* shared = nullptr);
+             size_t retained_bytes = 0, CorrelationIntegrals* shared = nullptr,
+             MetricCache* metrics = nullptr);
   // Visits consecutive rows in global order. The caller reuses buffer
   // across all pairs on one worker. Pointers expire after the callback.
   template<class Visit>

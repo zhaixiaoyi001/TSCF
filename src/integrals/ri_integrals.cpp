@@ -161,6 +161,7 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     const auto selected = rows();
     // CCSD requests a half transform to reuse its AO leg across pair spaces.
     const bool keep_ao = virt.cols() == virt.rows() && virt.isIdentity(0);
+    const bool expand = keep_ao && occ.cols() == occ.rows() && occ.isIdentity(0);
     // Restore one symmetric AO slice per worker. The same packed rows serve
     // all fitting domains, including noncontiguous auxiliary shell lists.
     const auto contract = [&](size_t first, size_t count, const Matrix& packed, Index origin) {
@@ -174,8 +175,12 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
             slice.col(i).head(i) = slice.row(i).head(i).transpose();
             data += i + 1;
           }
-          half.noalias() = occ.transpose() * slice;
           Eigen::Map<Matrix> out(b.row(q).data(), occ.cols(), virt.cols());
+          if (expand) {
+            out = slice;
+            continue;
+          }
+          half.noalias() = occ.transpose() * slice;
           if (keep_ao) out = half;
           else out.noalias() = half * virt;
         }

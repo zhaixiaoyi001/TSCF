@@ -10,6 +10,7 @@
 #include <cmath>
 #include <iostream>
 #include <thread>
+#include <tuple>
 
 namespace {
 using namespace tscf;
@@ -287,12 +288,14 @@ void pair_fock_check(const AoIntegrals& ao, const RhfResult& hf, const DlpnoCcsd
 
 // Compares a fixed nonzero step with both the determinant oracle and TSCF's
 // dense CCSD update. Only this tiny test constructs a global doubles matrix.
-void one_step(bool ri, bool separate_singles = false, bool mixed = false) {
+void one_step(bool ri, bool separate_singles = false, bool mixed = false,
+              bool truncate_metric = false) {
   AoIntegrals ao({{{1, 0, 0, 0}, {1, 0, 0, 1.4}, {1, 0, 0, 4.1}, {1, 0, 0, 5.6}}}, {"sto-3g"});
   const auto hf = run_rhf(ao, {100, 1e-11});
   DlpnoCcsdOptions o;
   o.mixed_singles_integrals = mixed;
   if (ri) o.mp2.integrals = {true, {"cc-pvdz/C"}};
+  if (truncate_metric) o.mp2.integrals.metric_cutoff = 1e-3;
   DlpnoCcsdResult state;
   state.mp2 = run_dlpno_mp2(ao, hf, o.mp2);
   check(state.mp2.converged, "H4 preparation");
@@ -314,7 +317,26 @@ void one_step(bool ri, bool separate_singles = false, bool mixed = false) {
   f.topLeftCorner(2, 2) = state.mp2.occupied_fock;
   f.diagonal().tail(2) = hf.orbital_energies.tail(2);
   CorrelationIntegrals provider(ao, o.mp2.integrals);
-  provider.factor(1);
+  const auto metric = provider.factor(1);
+  if (truncate_metric) {
+    check(metric.rank < metric.dimension, "rectangular CC metric");
+    // Remove the optional shared projection, then force a partial AO tile.
+    // The tiled path whitens before rotation and gives an independent check
+    // of both mixed J/K orientations in the compact transformation.
+    auto limited = o;
+    DlpnoCcsdResult tiled;
+    tiled.mp2 = state.mp2;
+    auto budget = state.timing.workspace_bytes;
+    do {
+      limited.mp2.memory_bytes = budget - 1;
+      PairGraph other(tiled.mp2);
+      LocalStore small(ao, hf, limited, other, tiled, {});
+      budget = tiled.timing.workspace_bytes;
+      check(budget <= limited.mp2.memory_bytes, "bounded RI transformation");
+      for (const auto& p : graph.pairs)
+        near((small.cross(p) - store.cross(p)).norm(), 0, 1e-11, "tiled mixed J/K");
+    } while (tiled.timing.tile == state.timing.tile);
+  }
   const auto values = provider.ovov(x, x, 0, 4, 1);
   const Matrix eri = Eigen::Map<const Matrix>(values.data(), 16, 16);
   if (mixed && separate_singles) {
@@ -546,21 +568,37 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
     o.scratch_directory = root;
     o.volume_bytes = 64 * 1024;
     const auto caller = std::this_thread::get_id();
+    o.mp2.report_pairs = true;
+    using Diagnostic = DlpnoPairDiagnostic;
+    using Record = std::tuple<Diagnostic::Stage, size_t, size_t, size_t, size_t>;
+    std::vector<Record> serial;
     double energy = 0;
     for (int team : {1, 2, 4}) {
       AoIntegrals parallel(mol, {basis}, team);
       size_t cached_pairs = 0;
+      std::vector<Record> records;
       auto r = run_dlpno_ccsd(parallel, ref, o, [&](const ProgressEvent& event) {
         check(caller == std::this_thread::get_id(), "worker callback");
+        if (const auto* d = std::get_if<Diagnostic>(&event)) {
+          records.emplace_back(d->stage, d->i, d->j, d->rank, d->occupation_count);
+          if (d->stage == Diagnostic::Stage::fine)
+            check(d->occupations && d->occupation_count >= d->rank &&
+                  std::isfinite(d->occupations[0]), "live occupation spectrum");
+        }
         if (const auto* timing = std::get_if<DlpnoTiming>(&event))
           cached_pairs = timing->cached_pair_blocks;
       });
       check(r.converged && !r.timing.volumes && !r.mp2.iterations, "RAM convergence");
       check(ri == (cached_pairs > 0), "shared RI projections in the coarse and fine passes");
+      if (team == 1) serial = records;
+      check(!records.empty() && records == serial, "ordered diagnostics and identical pair ranks");
       if (team == 1) energy = *r.corrected_energy;
       near(*r.corrected_energy, energy, 1e-10, "thread invariance");
       if (distant) {
         check(r.mp2.domains.distant == 16 && r.mp2.domains.dipole_energy < 0, "dimer screen");
+        if (ri)
+          check(r.timing.metric_hits == 2 && r.timing.projection_bytes > 0,
+                "CC reuses both dimer metrics and occupied projections");
         for (const auto& p : r.mp2.cc_pairs)
           check(p.neighbors.size() == 8 && p.paos.size() == 7 &&
                 (!ri || p.fitting_atoms.size() == 3), "dimer locality");
@@ -581,6 +619,9 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
           disk.timing.bytes_read == disk.iterations * disk.timing.bytes_written &&
           fs::is_empty(root), "volume lifecycle");
     near(*disk.corrected_energy, energy, 1e-10, "disk equivalence");
+    if (ri && distant)
+      check(disk.timing.metric_hits == 2 && !disk.timing.projection_bytes,
+            "disk reuses metrics without expanding AO rows");
     if (!distant) {
       // Exercise the separately configurable coupled equations with shared
       // diagonal spaces, which are outside the four production presets.
@@ -773,6 +814,7 @@ int main() {
   one_step(false, true, true);
   one_step(true, true, true);
   one_step(true, false, true);
+  one_step(true, false, true, true);
   semicore_columns();
   truncated_hydrogen();
   full_limit(water);

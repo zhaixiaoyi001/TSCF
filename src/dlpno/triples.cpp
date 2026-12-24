@@ -396,7 +396,7 @@ struct Pass {
     if (progress) progress(TriplesDispatch{stage, limit - first, groups.size()});
     auto& fit = *prep.fit;
     // plan_triples includes the active metric factor in its own estimate.
-    const auto plan = plan_triples(ao, o.ccsd, triples, base - carried, fit, coupled);
+    const auto plan = plan_triples(ao, o.ccsd, triples, base - carried, fit, coupled, groups.size());
     if (!timing.tile || plan.bytes >= timing.workspace_bytes) {
       timing.workspace_bytes = std::max(timing.workspace_bytes, plan.bytes);
       timing.workers = plan.workers;
@@ -404,6 +404,7 @@ struct Pass {
     }
     profile.workers = plan.workers;
     profile.tile = plan.tile;
+    if (ri) profile.metric_batch = std::max(profile.metric_batch, plan.metric_batch);
     const auto memory = checked_sum(reference, plan.bytes);
     Step setup(progress, name + " integral storage", memory, plan.disk_bytes);
     TripleStore store(o.ccsd, plan.disk_bytes, plan.spill_t);
@@ -440,30 +441,35 @@ struct Pass {
     for (auto& panel : panels) panel.rows = plan.ri_rows;
     PassProgress status(progress, DlpnoProgress::Stage::triples, limit - first);
     setup.finish();
-    batch_id = domain_id = 0;
+    batch_id = 0;
     auto group = groups.begin();
     while (group != groups.end()) {
       Step batch(progress, name + " integral batch " + std::to_string(++batch_id),
                  memory, plan.disk_bytes);
-      std::vector<Matrix> factors;
+      std::vector<const Indices*> fits;
       std::vector<std::pair<size_t, size_t>> tasks;
-      while (group != groups.end() && factors.size() < size_t(plan.workers)) {
+      while (group != groups.end() && fits.size() < plan.metric_batch) {
         const auto& [atoms, slots] = *group++;
-        for (auto z : slots) tasks.emplace_back(z, factors.size());
-        if (whitening.size()) {
-          factors.push_back(std::move(whitening));
-        } else if (ri) {
-          Step domain(progress, name + " fitting domain " + std::to_string(++domain_id),
-                      memory, plan.disk_bytes);
-          fit.select(atoms);
-          fit.factor(plan.workers, progress);
-          profile.metric_seconds += domain.finish();
-          factors.push_back(fit.take_factor());
-        } else {
-          factors.emplace_back();
-        }
+        for (auto z : slots) tasks.emplace_back(z, fits.size());
+        fits.push_back(&atoms);
+      }
+      std::vector<Matrix> factors(fits.size());
+      if (whitening.size()) {
+        factors.front() = std::move(whitening);
+      } else if (ri) {
+        Step domain(progress, name + " fitting batch " + std::to_string(batch_id),
+                    memory, plan.disk_bytes);
+        factors = factor_domains(fit, fits, o.ccsd.mp2.integrals.metric_cutoff,
+                                 plan.workers, progress);
+        profile.metric_seconds += domain.finish();
       }
       Step contractions(progress, name + " transformation and contraction", memory, plan.disk_bytes);
+      // Start expensive TNO spaces early. Results and energies are still
+      // stored by original triple index and reduced in the original order.
+      if (ri && tasks.size() > size_t(plan.workers))
+        std::stable_sort(tasks.begin(), tasks.end(), [&](const auto& left, const auto& right) {
+          return triples[left.first].energies.size() > triples[right.first].energies.size();
+        });
       parallel_dynamic(tasks.size(), plan.workers, [&](size_t index, int id) {
         const auto [z, domain] = tasks[index];
         build_triple(triples[z], graph, cc, orbitals.occupied, virt, source.get(),
