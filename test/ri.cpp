@@ -350,15 +350,18 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const auto pinned = ri.pair_blocks(occ, virt, {{0, 3}, {0, 0}}, 1, 5, 100000);
   check(ri.ao_stats().hits - hits == 4 * visits && pinned[0].isApprox(direct, 1e-10) &&
         pinned[1].isApprox(diagonal, 1e-10), "generate each pinned pair tile once");
+  const auto disk_minimum = ri.minimum_ao_cache_bytes();
   while (ri.shrink_ao()) {}
-  check(ri.ao_stats().block_rows == 1 && ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
+  check(ri.ao_stats().block_rows == 1 && ri.cache_bytes() == disk_minimum &&
+        ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
         "single-row eviction across volumes");
   ri.release_ao();
   check(std::filesystem::is_empty(root.path()), "AO directory cleanup");
   storage.storage = DlpnoStorageMode::automatic;
   ri.cache_ao(2, 10000000, cache, storage, false);
   const auto migrated = ri.migrated_ao_cache_bytes();
-  check(!ri.ao_stats().disk && migrated < ri.cache_bytes() && ri.shrink_ao() &&
+  check(ri.minimum_ao_cache_bytes() == disk_minimum && !ri.ao_stats().disk &&
+        migrated < ri.cache_bytes() && ri.shrink_ao() &&
         ri.ao_stats().disk && ri.cache_bytes() == migrated, "late AO migration and exact plan");
   ri.select({0, 2});
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "migrated AO rows");
@@ -367,7 +370,8 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   storage.storage = DlpnoStorageMode::memory;
   ri.cache_ao(2, 500000, cache, storage, true);
   const auto oxygen = ri.atom_bytes(0);
-  check(oxygen == 56 * 300 * sizeof(double) && !ri.shrink_ao(), "releasable RAM blocks");
+  check(oxygen == 56 * 300 * sizeof(double) && ri.minimum_ao_cache_bytes() == ri.cache_bytes() &&
+        !ri.shrink_ao(), "releasable RAM blocks");
   ri.select({0, 2});
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "segmented shell order");
   ri.release_atom(0);
@@ -381,9 +385,10 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
         detail::PackedRows::panel_end(shell_ends, 3, 2) == 5, "complete and split shell panels");
   panel_rows.generated_panel(0, 3, shell_ends);
   panel_rows.generated_panel(3, 5, shell_ends);
+  panel_rows.record_panel(7);
   check(panel_rows.stats.generated_panels == 2 && panel_rows.stats.split_shell_panels == 1 &&
-        panel_rows.stats.min_panel_rows == 2 && panel_rows.stats.max_panel_rows == 3,
-        "generation panel diagnostics");
+        panel_rows.stats.min_panel_rows == 2 && panel_rows.stats.max_panel_rows == 7,
+        "combined generation and consumption panel diagnostics");
   rejects([&] { detail::matrix_bytes(SIZE_MAX, 2); });
 
   auto limited = local;

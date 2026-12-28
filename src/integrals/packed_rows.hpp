@@ -34,11 +34,16 @@ struct PackedRows {
     return size_t(next[-1]) > begin ? size_t(next[-1]) : end;
   }
 
-  void generated_panel(size_t first, size_t end, const std::vector<Eigen::Index>& shells) {
-    const auto rows = end - first;
-    ++stats.generated_panels;
-    stats.min_panel_rows = stats.generated_panels == 1 ? rows : std::min(stats.min_panel_rows, rows);
+  // Include generated and consumed panels in the same row-count range.
+  void record_panel(size_t rows) {
+    if (!stats.min_panel_rows || rows < stats.min_panel_rows) stats.min_panel_rows = rows;
     stats.max_panel_rows = std::max(stats.max_panel_rows, rows);
+  }
+
+  // Count a split when the next panel must resume an unfinished shell.
+  void generated_panel(size_t first, size_t end, const std::vector<Eigen::Index>& shells) {
+    ++stats.generated_panels;
+    record_panel(end - first);
     if (!std::binary_search(shells.begin(), shells.end(), Eigen::Index(end)))
       ++stats.split_shell_panels;
   }
@@ -133,13 +138,12 @@ struct PackedRows {
   void panels(const std::vector<Eigen::Index>& selected, Consumer consume) {
     std::vector<const double*> data;
     data.reserve(selected.size());
-    const auto consume_panel = [&](size_t first) { consume(first, data); };
     size_t pinned = 0;
     for (size_t first = 0; first < selected.size();) {
       const auto id = index.at(selected[first]);
       const auto bytes = checked_product(blocks[id].count, row);
       if (volumes && bytes > capacity - pinned) {
-        consume_panel(first - data.size());
+        consume(first - data.size(), data);
         data.clear();
         pinned = 0;
       }
@@ -150,7 +154,7 @@ struct PackedRows {
         ++first;
       } while (first < selected.size() && index.at(selected[first]) == id);
     }
-    if (!data.empty()) consume_panel(selected.size() - data.size());
+    if (!data.empty()) consume(selected.size() - data.size(), data);
   }
 
   // Releases completed atoms in ascending order, including unneeded atoms.

@@ -25,6 +25,10 @@ job(factor-auto "${factor_auto}" 0 "CCFactorLayout = Auto"
 string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout dEnSe" factor_dense "${ri}")
 job(factor-dense "${factor_dense}" 0 "CCFactorLayout = Dense"
     "DLPNO-CCSD correlation energy = -0[.]21131376")
+string(REPLACE "%DLPNO" "%DLPNO\n    Storage Disk\n    CCFactorLayout Dense" dense_disk "${detailed}")
+job(factor-dense-disk "${dense_disk}" 0 "Local CC plan final[^\n]*storage disk, dense, accepted"
+    "Local CC factors = disk" "Local CC compact iteration unpack / read 0[.0]* / 0[.0]* worker-s"
+    "DLPNO-CCSD correlation energy = -0[.]21131376")
 string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout CoMpAcT" factor_compact "${ri}")
 job(factor-compact "${factor_compact}" 0 "CCFactorLayout = Compact"
     "DLPNO-CCSD correlation energy = -0[.]21131376")

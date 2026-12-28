@@ -166,6 +166,14 @@ size_t CorrelationIntegrals::migrated_ao_cache_bytes() const {
       detail::checked_sum(rows.metadata, detail::checked_product(rows.row, rows.stats.block_rows)));
 }
 
+size_t CorrelationIntegrals::minimum_ao_cache_bytes() const {
+  if (!fit_ || !fit_->packed_rows) return cache_bytes();
+  const auto& rows = *fit_->packed_rows;
+  if (!rows.volumes && !rows.stats.automatic) return cache_bytes();
+  return detail::checked_sum(detail::array_bytes<double>(fit_->full_metric.size()),
+                             detail::checked_sum(rows.metadata, rows.row));
+}
+
 DlpnoStorageStats CorrelationIntegrals::ao_stats() const {
   if (!fit_ || !fit_->packed_rows) return {};
   const auto& rows = *fit_->packed_rows;

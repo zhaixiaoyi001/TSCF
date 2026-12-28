@@ -231,6 +231,9 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     if (options.max_iterations > 1)
       workspace += store.cache_factors(mp2.memory_bytes - workspace, timing);
     timing.workspace_bytes = std::max(timing.workspace_bytes, workspace);
+    // The final plan includes AO release and any reload of spilled factors.
+    timing.plans.back().iteration = workspace;
+    timing.plans.back().workspace = timing.workspace_bytes;
     const double built = steady_seconds();
     timing.integral_seconds = built - prepared;
     const auto memory = checked_sum(rhf_reference_bytes(ao, ref), workspace);

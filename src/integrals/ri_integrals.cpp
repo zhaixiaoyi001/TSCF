@@ -186,14 +186,13 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     const auto contract = [&](size_t first, const std::vector<const double*>& panel) {
       auto& stats = packed_rows->stats;
       ++stats.consumed_panels;
-      stats.min_panel_rows = stats.consumed_panels == 1 ? panel.size()
-                                                        : std::min(stats.min_panel_rows, panel.size());
-      stats.max_panel_rows = std::max(stats.max_panel_rows, panel.size());
+      packed_rows->record_panel(panel.size());
       stats.expanded_rows += panel.size();
       if (!expand) stats.projected_rows += panel.size();
       std::vector<double> expansion(detailed_profile ? workers : 0);
       std::vector<double> contraction(detailed_profile ? workers : 0);
       parallel_ranges(panel.size(), workers, [&](auto begin, auto end, int worker) {
+        double expansion_time = 0, contraction_time = 0;
         const Index n = occ.rows();
         Matrix slice, half;
         if (!expand) slice.resize(n, n);
@@ -206,7 +205,7 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
           } else {
             unpack_ao(panel[q], slice);
           }
-          if (detailed_profile) expansion[worker] += steady_seconds() - start;
+          if (detailed_profile) expansion_time += steady_seconds() - start;
           if (!expand) {
             if (detailed_profile) start = steady_seconds();
             if (keep_ao) out.noalias() = occ.transpose() * slice;
@@ -214,9 +213,13 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
               half.noalias() = occ.transpose() * slice;
               out.noalias() = half * virt;
             }
-            if (detailed_profile) contraction[worker] += steady_seconds() - start;
+            if (detailed_profile) contraction_time += steady_seconds() - start;
           }
           if (!out.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
+        }
+        if (detailed_profile) {
+          expansion[worker] = expansion_time;
+          contraction[worker] = contraction_time;
         }
       });
       if (detailed_profile)

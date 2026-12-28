@@ -203,7 +203,7 @@ struct Sweep {
           else d.a.noalias() += rv * (uik * lx.row(k).transpose());
         }
       }
-    }, read_seconds);
+    }, compact ? read_seconds : nullptr);
     // Singles already subtract T1 * Fov * T1 through occupied(). Use the
     // partially dressed virtual block here to count this term exactly once.
     if (build_single) z.fai.noalias() += z.fvv * s.row(u).transpose();
@@ -340,12 +340,18 @@ LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
   LocalResidual result;
   result.singles.resize(foo.rows());
   result.doubles.resize(count);
-  std::vector<double> unpack(workers), read(workers);
+  std::vector<double> unpack(profile ? workers : 0), read(profile ? workers : 0);
   parallel_queue(tasks, workers, [&](int worker, auto next) {
     std::vector<double> buffer;
+    // Keep per-row updates off cache lines shared by other workers.
+    double unpack_time = 0, read_time = 0;
     for (auto task = next(); task < tasks; task = next())
       sweep.dress(graph.frame(store.scheduled_pair(task)), store, buffer,
-                  profile ? &unpack[worker] : nullptr, profile ? &read[worker] : nullptr);
+                  profile ? &unpack_time : nullptr, profile ? &read_time : nullptr);
+    if (profile) {
+      unpack[worker] = unpack_time;
+      read[worker] = read_time;
+    }
   });
   if (profile)
     for (int worker = 0; worker < workers; ++worker) {

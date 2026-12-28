@@ -687,35 +687,35 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
           LocalStore plain_store(parallel, ref, plain_opt, plain_graph, plain_state, {},
                                  0, plain_fit.get(), nullptr, false);
           check(plain_state.timing.workspace_bytes <= plain_opt.mp2.memory_bytes, "bounded plain CC store");
-            check(plain_state.timing.profile.borrowed_panels == 0 &&
-                  plain_state.timing.profile.borrowed_bytes == 0,
-                  "per-pair CC path does not borrow batch panels");
-            for (size_t id = 0; id < expanded_graph.frame_count(); ++id) {
-              const auto& p = expanded_graph.frame(id);
-              if (!expanded_graph.active(p) ||
-                  (expanded_graph.diagonal_pair_dressing && id >= expanded_graph.pairs.size()))
-                continue;
-              check(expanded_store.compact(p) == plain_store.compact(p), "matching factor layout");
-              const auto ea = factor_rows(expanded_store, p), eb = factor_rows(plain_store, p);
-              check(ea.size() == eb.size() && !ea.empty(), "matching factor block sizes");
-              near((Eigen::Map<const Vector>(ea.data(), ea.size()) -
-                    Eigen::Map<const Vector>(eb.data(), eb.size())).norm(), 0, 1e-10,
-                   "expanded batch factor blocks");
-              near((expanded_store.cross(p) - plain_store.cross(p)).norm(), 0, 1e-11,
-                   "expanded batch cross blocks");
-              near((expanded_store.singles_linear(p) - plain_store.singles_linear(p)).norm(), 0, 1e-11,
-                   "expanded batch singles blocks");
-            }
-            const auto ra = cc_residual(expanded_graph, expanded_store, expanded_state, team);
-            const auto rb = cc_residual(plain_graph, plain_store, plain_state, team);
-            for (size_t i = 0; i < ra.singles.size(); ++i)
-              near((ra.singles[i] - rb.singles[i]).norm(), 0, 1e-10, "expanded batch R1");
-            for (size_t i = 0; i < ra.doubles.size(); ++i)
-              near((ra.doubles[i] - rb.doubles[i]).norm(), 0, 1e-10, "expanded batch R2");
+          check(plain_state.timing.profile.borrowed_panels == 0 &&
+                plain_state.timing.profile.borrowed_bytes == 0,
+                "per-pair CC path does not borrow batch panels");
+          for (size_t id = 0; id < expanded_graph.frame_count(); ++id) {
+            const auto& p = expanded_graph.frame(id);
+            if (!expanded_graph.active(p) ||
+                (expanded_graph.diagonal_pair_dressing && id >= expanded_graph.pairs.size()))
+              continue;
+            check(expanded_store.compact(p) == plain_store.compact(p), "matching factor layout");
+            const auto ea = factor_rows(expanded_store, p), eb = factor_rows(plain_store, p);
+            check(ea.size() == eb.size() && !ea.empty(), "matching factor block sizes");
+            near((Eigen::Map<const Vector>(ea.data(), ea.size()) -
+                  Eigen::Map<const Vector>(eb.data(), eb.size())).norm(), 0, 1e-10,
+                 "expanded batch factor blocks");
+            near((expanded_store.cross(p) - plain_store.cross(p)).norm(), 0, 1e-11,
+                 "expanded batch cross blocks");
+            near((expanded_store.singles_linear(p) - plain_store.singles_linear(p)).norm(), 0, 1e-11,
+                 "expanded batch singles blocks");
+          }
+          const auto ra = cc_residual(expanded_graph, expanded_store, expanded_state, team);
+          const auto rb = cc_residual(plain_graph, plain_store, plain_state, team);
+          for (size_t i = 0; i < ra.singles.size(); ++i)
+            near((ra.singles[i] - rb.singles[i]).norm(), 0, 1e-10, "expanded batch R1");
+          for (size_t i = 0; i < ra.doubles.size(); ++i)
+            near((ra.doubles[i] - rb.doubles[i]).norm(), 0, 1e-10, "expanded batch R2");
 
-            const auto batch_cc = run_dlpno_ccsd(parallel, ref, expanded_opt);
-            check(batch_cc.converged, "expanded batch CC converges");
-            near(*batch_cc.corrected_energy, *r.corrected_energy, 1e-8, "expanded batch CC energy");
+          const auto batch_cc = run_dlpno_ccsd(parallel, ref, expanded_opt);
+          check(batch_cc.converged, "expanded batch CC converges");
+          near(*batch_cc.corrected_energy, *r.corrected_energy, 1e-8, "expanded batch CC energy");
         }
         for (const auto& p : r.mp2.cc_pairs)
           check(p.neighbors.size() == 8 && p.paos.size() == 7 &&
@@ -752,32 +752,39 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
       check(disk.timing.metric_hits == 2 && disk.timing.projection_bytes &&
             disk.timing.ao.disk && !disk.timing.ao.resident,
             "disk reuses dimer metrics and shared AO projections, then releases read buffers");
-      // Lower the actual accepted workspace until the expanded cache no
-      // longer fits. Use the same MP2 frames to isolate occupied-only reuse.
+      // Reuse the MP2 frames and obtain the smallest occupied-only plan
+      // without allowing the failed preflight to migrate the AO cache.
       auto limited = o;
-      limited.mp2.memory_bytes = disk.timing.workspace_bytes - disk.timing.projection_bytes / 2;
-      limited.mp2.storage = DlpnoStorageMode::disk;
+      limited.force_disk = false;
+      limited.mp2.storage = DlpnoStorageMode::automatic;
       limited.mp2.scratch_directory = root;
+      limited.factor_layout = DlpnoCcFactorLayout::compact;
+      DlpnoTiming ao_timing;
+      CorrelationIntegrals fit(ao, o.mp2.integrals);
+      fit.cache_ao(4, o.mp2.memory_bytes, ao_timing, limited.mp2, false);
+      const auto minimum = fit.minimum_ao_cache_bytes();
       DlpnoCcsdResult rebuilt;
       rebuilt.mp2 = disk.mp2;
       PairGraph graph(rebuilt.mp2, o.mp2.weak_pairs);
       graph.pair_singles_fock = o.pair_singles_fock;
       graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
-      std::unique_ptr<LocalStore> store;
-      for (int attempt = 0; attempt < 32; ++attempt) {
-        DlpnoTiming ao_timing;
-        CorrelationIntegrals fit(ao, o.mp2.integrals);
-        fit.cache_ao(4, limited.mp2.memory_bytes, ao_timing, limited.mp2, false);
-        while (fit.shrink_ao()) {}
-        rebuilt.timing = {};
-        store = std::make_unique<LocalStore>(ao, ref, limited, graph, rebuilt, ProgressCallback{}, 0, &fit);
-        if (rebuilt.timing.projection_bytes < disk.timing.projection_bytes) break;
-        limited.mp2.memory_bytes = rebuilt.timing.workspace_bytes - rebuilt.timing.projection_bytes / 2 - 1;
-      }
+      limited.mp2.memory_bytes = 1;
+      rejects([&] { LocalStore invalid(ao, ref, limited, graph, rebuilt, {}, 0, &fit); },
+              "CC workspace");
+      check(!fit.ao_stats().disk && !fit.ao_stats().written && fs::is_empty(root),
+            "infeasible plan leaves resident AO rows intact");
+      for (const auto& plan : rebuilt.timing.plans)
+        if (!plan.disk && plan.ao_cache == minimum && plan.projection &&
+            plan.projection < disk.timing.projection_bytes) limited.mp2.memory_bytes = plan.workspace;
+      check(limited.mp2.memory_bytes > 1, "minimum occupied-only candidate");
+      rebuilt.timing = {};
+      LocalStore store(ao, ref, limited, graph, rebuilt, {}, 0, &fit);
       check(rebuilt.timing.projection_bytes > 0 &&
             rebuilt.timing.projection_bytes < disk.timing.projection_bytes &&
-            rebuilt.timing.workspace_bytes <= limited.mp2.memory_bytes, "occupied-only CC cache");
-      const auto residual = cc_residual(graph, *store, disk, 4);
+            rebuilt.timing.workspace_bytes == limited.mp2.memory_bytes &&
+            rebuilt.timing.ao.disk && fit.cache_bytes() == minimum && !rebuilt.timing.factors.disk,
+            "occupied-only CC cache with one-row AO migration");
+      const auto residual = cc_residual(graph, store, disk, 4);
       double norm = 0;
       for (const auto& p : graph.pairs)
         if (!p.weak) norm += (p.i == p.j ? 1 : 2) * residual.doubles[p.id].squaredNorm();
@@ -810,11 +817,53 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
   }
 }
 
+// Hold orbitals and nonzero amplitudes fixed. With one worker and no DIIS
+// history the transform determines the minimum workspace for a full tile.
+void compact_tiles(const Molecule& water, const RhfResult& ref) {
+  AoIntegrals ao(water, {"cc-pvdz"}, 1);
+  DlpnoCcsdOptions o;
+  o.mp2.integrals = {true, {"cc-pvdz/C"}};
+  o.mp2.storage = DlpnoStorageMode::memory;
+  o.mixed_singles_integrals = true;
+  o.diis_history = 0;
+  o.factor_layout = DlpnoCcFactorLayout::dense;
+  DlpnoCcsdResult state;
+  state.mp2 = run_dlpno_mp2(ao, ref, o.mp2);
+  for (const auto& p : state.mp2.cc_pairs) {
+    state.doubles.push_back(p.amplitudes);
+    if (p.i == p.j) state.singles.push_back(Vector::Constant(p.energies.size(), 0.01));
+  }
+  PairGraph dense_graph(state.mp2);
+  LocalStore dense(ao, ref, o, dense_graph, state, {});
+  const auto expected = cc_residual(dense_graph, dense, state, 1);
+  o.factor_layout = DlpnoCcFactorLayout::compact;
+  const auto full_tile = state.timing.tile;
+  for (bool partial : {false, true}) {
+    PairGraph graph(state.mp2);
+    state.timing = {};
+    LocalStore compact(ao, ref, o, graph, state, {});
+    check((state.timing.tile < full_tile) == partial && !state.timing.volumes &&
+          state.timing.workspace_bytes <= o.mp2.memory_bytes, "budget-selected compact tile");
+    const auto residual = cc_residual(graph, compact, state, 1);
+    for (const auto& p : graph.pairs) {
+      near((compact.cross(p) - dense.cross(p)).norm(), 0, 1e-10, "compact mixed J/K");
+      near((residual.doubles[p.id] - expected.doubles[p.id]).norm(), 0, 1e-10, "compact R2");
+      if (p.i != p.j) continue;
+      check(compact.singles_linear(p).size() > 0, "mixed singles operator present");
+      near((compact.singles_linear(p) - dense.singles_linear(p)).norm(), 0, 1e-10,
+           "compact mixed singles");
+      near((residual.singles[p.i] - expected.singles[p.i]).norm(), 0, 1e-10, "compact R1");
+    }
+    o.mp2.memory_bytes = state.timing.workspace_bytes - 1;
+  }
+}
+
 // Exercises the limited-budget planner, including automatic spill, and injects
 // file errors from progress callbacks before the first write and second read.
 void storage(const Molecule& water, const fs::path& root) {
   AoIntegrals ao(water, {"cc-pvdz"}, 4);
   const auto ref = run_rhf(ao, {125, 1e-11});
+  compact_tiles(water, ref);
   DlpnoCcsdOptions o;
   o.scratch_directory = root;
   o.mp2.memory_bytes = 2000000;
