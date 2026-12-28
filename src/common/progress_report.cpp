@@ -43,11 +43,19 @@ struct FormatProgress {
     output << ", logical / resident bytes " << s.logical << " / " << s.resident;
     if (s.block_rows) output << ", block rows " << s.block_rows;
     output << ", bytes read / written " << s.read << " / " << s.written
-           << ", I/O " << s.seconds << " s";
+           << ", cumulative I/O time " << s.seconds << " s";
     if (s.hits || s.misses)
       output << ", cache hits " << s.hits << " / " << s.hits + s.misses << " ("
              << 100.0 * s.hits / (s.hits + s.misses) << "%)";
     output << '\n';
+    if (debug && (s.generated_panels || s.consumed_panels))
+      output << name << " panels generated / consumed / split-shell " << s.generated_panels
+             << " / " << s.consumed_panels << " / " << s.split_shell_panels
+             << ", rows min / max " << s.min_panel_rows << " / " << s.max_panel_rows
+             << ", expanded / projected rows " << s.expanded_rows << " / " << s.projected_rows
+             << "\n  read wall " << s.read_seconds << " s, unpack / contraction "
+             << s.expansion_worker_seconds << " / " << s.contraction_worker_seconds
+             << " worker-s\n";
   }
 
   // Show the original RHF indices in one-based notation.
@@ -265,7 +273,7 @@ struct FormatProgress {
   void operator()(const CcsdIntegralProgress& event) const {
     output << "CCSD AO-to-MO transformation completed in " << event.elapsed_seconds << " s"
            << " (read " << event.bytes_read << ", wrote " << event.bytes_written
-           << " bytes in " << event.io_seconds << " s)\n\n"
+           << " bytes, cumulative I/O time " << event.io_seconds << " s)\n\n"
            << "Iter          E(CCSD corr)            |Delta E|           |Delta T|"
            << "    Time(s)\n";
   }
@@ -279,7 +287,8 @@ struct FormatProgress {
            << std::setw(22) << event.energy_change << std::setw(20) << event.amplitude_residual
            << std::fixed << std::setw(11) << event.elapsed_seconds;
     if (event.bytes_read)
-      output << "  (read " << event.bytes_read << " bytes in " << event.io_seconds << " s)";
+      output << "  (read " << event.bytes_read << " bytes, cumulative I/O time "
+             << event.io_seconds << " s)";
     output << '\n';
     output.flags(flags);
     output.precision(digits);
@@ -311,10 +320,11 @@ struct FormatProgress {
     output << ", setup " << e.setup_seconds << " s\n" << std::flush;
   }
 
-  // Reports cumulative wall times and physical scratch transfers.
+  // Reports stage wall time and logical scratch transfers. I/O sums call times.
   void operator()(const ScfFockTiming& e) const {
     output << "SCF Fock builds = " << e.fock_seconds << " s, scratch read " << e.bytes_read
-           << " bytes, written " << e.bytes_written << " bytes, I/O " << e.io_seconds << " s\n";
+           << " bytes, written " << e.bytes_written << " bytes, cumulative I/O time "
+           << e.io_seconds << " s\n";
   }
 
   // Reports the separate correlation integral choice.
@@ -422,7 +432,28 @@ struct FormatProgress {
            << ", workspace bytes " << e.workspace_bytes << ", integral bytes "
            << e.integral_bytes << ", scratch volumes " << e.volumes << '\n'
            << "Scratch bytes read / written = " << e.bytes_read << " / "
-           << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
+           << e.bytes_written << ", cumulative I/O time " << e.io_seconds << " s\n";
+    if (debug) {
+      for (const auto& p : e.plans)
+        output << "Local CC plan " << p.reason << ", budget / workspace / base / iteration "
+               << p.budget << " / " << p.workspace << " / " << p.base << " / " << p.iteration
+               << ", AO / metric / projection / factor bytes " << p.ao_cache << " / "
+               << p.metric_cache << " / " << p.projection << " / " << p.factors
+               << ", storage " << (p.disk ? "disk" : "memory")
+               << (p.compact ? ", compact" : ", dense")
+               << (p.accepted ? ", accepted" : ", retry") << '\n';
+      const auto& p = e.profile;
+      output << "Local CC borrowed panels / bytes " << p.borrowed_panels << " / "
+             << p.borrowed_bytes << '\n'
+             << "Local CC wall breakdown (shared projection / metric / raw / whitening / frame / mixed / packing / writes) "
+             << p.shared_projection_seconds << " / " << p.metric_seconds << " / "
+             << p.raw_transform_seconds << " / " << p.whitening_seconds << " / "
+             << p.frame_transform_seconds << " / " << p.mixed_seconds << " / "
+             << p.packing_seconds << " / " << p.factor_write_seconds << " s\n"
+             << "Local CC compact iteration unpack / read "
+             << p.compact_unpack_worker_seconds << " / " << p.compact_read_worker_seconds
+             << " worker-s\n";
+    }
     write_timing(output, "Local MP2 preparation", e.mp2_seconds);
     if (e.workers) write_timing(output, "Local CC integral transformation", e.integral_seconds);
     if (e.workers) write_timing(output, "Local CC iterations", e.iteration_seconds);
@@ -491,7 +522,7 @@ struct FormatProgress {
     output << "Triples workers " << e.workers << ", tile " << e.tile
            << ", workspace bytes " << e.workspace_bytes << ", scratch volumes " << e.volumes
            << "\nTriples bytes read / written = " << e.bytes_read << " / "
-           << e.bytes_written << ", I/O " << e.io_seconds << " s\n";
+           << e.bytes_written << ", cumulative I/O time " << e.io_seconds << " s\n";
     if (e.orbital_cache_bytes)
       output << "LMO/PAO RI cache bytes " << e.orbital_cache_bytes << ", projection "
              << e.orbital_cache_seconds << " s\n";

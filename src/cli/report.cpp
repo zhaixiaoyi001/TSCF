@@ -82,6 +82,7 @@ void Report::usage(std::string_view program) const {
           << "MaxIter limits standalone local MP2 iterations.\n"
           << "Local CC accepts TCutPairs, TCutPairsMP2, CCMaxIter,\n"
           << "CCEnergyTol, CCR1Tol and CCR2Tol in %DLPNO. TCutMKN requires RI.\n"
+          << "CCFactorLayout Auto|Dense|Compact selects RI local CC strong-pair factors.\n"
           << "Before the coordinates, optional blocks end with %end.\n"
           << "For orbital bases in %basis, write one comma-separated element list\n"
           << "and one basis name per line. Cover every element in the geometry.\n"
@@ -167,7 +168,9 @@ void Report::local_cc_started(const Job& job) const {
           << ", semicore TCutPNO = " << m.t_scale_pno_core * m.t_cut_pno
           << ", semicore TCutPNOSingles = " << m.t_scale_pno_core * m.singles_pno_cutoff()
           << "\nCCMaxIter = " << cc.max_iterations << ", CCEnergyTol = " << cc.energy_convergence
-          << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence << '\n';
+          << ", CCR1Tol = " << cc.r1_convergence << ", CCR2Tol = " << cc.r2_convergence
+          << "\nCCFactorLayout = " << (cc.factor_layout == DlpnoCcFactorLayout::automatic ? "Auto" :
+              cc.factor_layout == DlpnoCcFactorLayout::dense ? "Dense" : "Compact") << '\n';
   if (triples && !job.debug) {
     output_ << "TCutPairs = " << m.t_cut_pairs << ", TCutPNO = " << m.t_cut_pno
             << ", TCutTNO = " << t.t_cut_tno << '\n';

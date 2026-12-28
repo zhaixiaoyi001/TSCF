@@ -5,6 +5,7 @@
 #include <algorithm>
 #include "common/array_size.hpp"
 #include "common/scratch.hpp"
+#include "common/step.hpp"
 #include "tscf/dlpno.hpp"
 
 namespace tscf::detail {
@@ -31,6 +32,15 @@ struct PackedRows {
     const auto end = begin + std::min(limit, size_t(shells.back()) - begin);
     const auto next = std::upper_bound(shells.begin(), shells.end(), Eigen::Index(end));
     return size_t(next[-1]) > begin ? size_t(next[-1]) : end;
+  }
+
+  void generated_panel(size_t first, size_t end, const std::vector<Eigen::Index>& shells) {
+    const auto rows = end - first;
+    ++stats.generated_panels;
+    stats.min_panel_rows = stats.generated_panels == 1 ? rows : std::min(stats.min_panel_rows, rows);
+    stats.max_panel_rows = std::max(stats.max_panel_rows, rows);
+    if (!std::binary_search(shells.begin(), shells.end(), Eigen::Index(end)))
+      ++stats.split_shell_panels;
   }
 
   // Repartition a linear file without rewriting it. Only the index and
@@ -103,9 +113,11 @@ struct PackedRows {
       const auto bytes = checked_product(block.count, row);
       while (capacity - used < bytes) evict(lru.back());
       block.data.resize(block.count, row / sizeof(double));
+      const auto start = steady_seconds();
       fragments(block, [&](ScratchBlock part, size_t offset) {
         volumes->read(part, block.data.data() + offset);
       });
+      stats.read_seconds += steady_seconds() - start;
       used += bytes;
     }
     lru.push_front(id);
@@ -121,12 +133,13 @@ struct PackedRows {
   void panels(const std::vector<Eigen::Index>& selected, Consumer consume) {
     std::vector<const double*> data;
     data.reserve(selected.size());
+    const auto consume_panel = [&](size_t first) { consume(first, data); };
     size_t pinned = 0;
     for (size_t first = 0; first < selected.size();) {
       const auto id = index.at(selected[first]);
       const auto bytes = checked_product(blocks[id].count, row);
       if (volumes && bytes > capacity - pinned) {
-        consume(first - data.size(), data);
+        consume_panel(first - data.size());
         data.clear();
         pinned = 0;
       }
@@ -137,7 +150,7 @@ struct PackedRows {
         ++first;
       } while (first < selected.size() && index.at(selected[first]) == id);
     }
-    if (!data.empty()) consume(selected.size() - data.size(), data);
+    if (!data.empty()) consume_panel(selected.size() - data.size());
   }
 
   // Releases completed atoms in ascending order, including unneeded atoms.

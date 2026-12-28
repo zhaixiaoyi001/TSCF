@@ -521,11 +521,11 @@ void storage(const Molecule& water, const RhfResult& hf) {
   limited.ccsd.mp2.memory_bytes = 4900000;
   const auto reduced = run_dlpno_ccsd_t(ao, hf, limited);
   const auto& cc = reduced.ccsd.timing;
-  check(reduced.converged && cc.workers == 4 && cc.ao.disk && !cc.volumes &&
+  check(reduced.converged && cc.workers == 4 && !cc.volumes &&
         cc.factors.resident == cc.factors.logical && !cc.bytes_read && !cc.bytes_written &&
         cc.workspace_bytes <= limited.ccsd.mp2.memory_bytes && fs::is_empty(root.path()),
-        "compact resident CC factors with automatic AO spill");
-  limited.ccsd.mp2.memory_bytes = 4700000;
+        "compact resident CC factors within automatic budget");
+  limited.ccsd.mp2.memory_bytes = 4500000;
   const auto mixed_cc = run_dlpno_ccsd_t(ao, hf, limited);
   const auto& spilled = mixed_cc.ccsd.timing;
   const auto& factors = spilled.factors;

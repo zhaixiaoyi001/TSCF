@@ -441,6 +441,18 @@ CCSD(T), including RI variants. It leaves the SCF RI-J and RI-JK policy unchange
 | `Memory` | Keep all data in memory. Fail the stage if its smallest workspace exceeds the remaining budget. |
 | `Disk` | Use scratch files for packed RI rows, local CC factors and coupled triples state. Frequently used T3 amplitudes can stay in memory. Four-center standalone local MP2 needs no scratch. |
 
+`CCFactorLayout Auto|Dense|Compact` in `%DLPNO` (case-insensitive) selects only
+the strong-pair RI factor layout of local CCSD, CCSD(T0) and CCSD(T); weak pairs
+stay compact. It is independent of `Storage`, which controls AO/RI row and
+triple-state placement and spilling rather than the strong-pair factor shape.
+`Auto` (default) lets the memory plan choose between dense and compact resident
+strong-pair factors. Explicit `Dense` and `Compact` pin the layout for
+reproducible performance comparisons and require an RI local CC method; the
+keyword is rejected for standalone local MP2. Explicit `Dense` or `Compact` does
+not by itself force memory residency or disable scratch storage. The effective
+requested value is printed as `CCFactorLayout` in the local CC report; the
+selected layout under `Auto` appears in the `debug` final storage plan.
+
 <details>
 <summary>DLPNO presets, localization and pair selection</summary>
 
@@ -621,16 +633,18 @@ Cumulative I/O can exceed the peak space used.
 - **MP2 and RI-MP2** batch the integral transformation to fit the available memory.
 - **CCSD and CCSD(T)** can store half-transformed and four-virtual integrals on disk. Amplitudes, DIIS history and integral blocks with occupied indices must fit in memory.
 - **RI-DLPNO** keeps the Coulomb metric in memory (8 × Q² bytes for Q auxiliary functions). The disk cache generates complete auxiliary shells when space permits and groups multiple read blocks for parallel contraction.
-- **RI-DLPNO-CCSD preparation** reserves workspace for the requested team and the shared occupied–PAO projection when screening pairs. With either AO storage mode, spare memory can hold occupied projections and expanded AO rows for the fitting atoms used by CC pairs.
-- **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace. After mixed integrals are built, compact RI factors keep the two required occupied columns, the occupied–virtual rectangle and one triangle of the virtual block. Auto can reuse freed transformation workspace to cache additional pairs during iteration.
+- **RI-DLPNO-CCSD preparation** reserves workspace for the requested team and the shared occupied–PAO projection when screening pairs. CC planning jointly considers occupied projections, expanded AO rows and packed-AO migration for the fitting atoms used by CC pairs.
+- **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace. For RI strong pairs, `CCFactorLayout Dense` stores the full virtual block, whereas `Compact` keeps the two required occupied columns, the occupied–virtual rectangle and one triangle of the virtual block. `CCFactorLayout Auto` (default) compares dense and compact candidates together with shared projection, AO migration and scratch fallbacks, favoring resident factors and less repeated transformation. This factor choice is independent of `Storage` and does not change local triples storage.
 - **Local triples** require the RI orbital cache in memory for fitted jobs. Iterative (T) can reuse fitting metrics from the refined (T0) pass. The disk solver caches both generations of frequently used amplitudes together and skips writes for frozen triples.
 
 The local storage statistics report cumulative logical bytes read and written.
 These include requests served by the operating system’s page cache. Use
 `debug` for individual batch timings, workspace estimates and cache sizes.
+For repeatable `CCFactorLayout Dense` versus `Compact` timings, keep `Storage`
+fixed and compare the `debug` final storage plan alongside the local CC wall breakdown.
 
-See [local correlation](#local-correlation) for `Storage` options.
-Storage choices preserve precision and truncation thresholds.
+See [local correlation](#local-correlation) for `Storage` and `CCFactorLayout` options.
+Storage and factor-layout choices preserve precision and truncation thresholds.
 
 </details>
 

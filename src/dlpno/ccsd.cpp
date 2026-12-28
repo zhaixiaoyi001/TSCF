@@ -19,6 +19,12 @@ using namespace detail;
 
 // Validates CC-specific settings before the expensive MP2 preparation.
 void validate_cc(const DlpnoCcsdOptions& o) {
+  if (o.factor_layout != DlpnoCcFactorLayout::automatic &&
+      o.factor_layout != DlpnoCcFactorLayout::dense &&
+      o.factor_layout != DlpnoCcFactorLayout::compact)
+    throw std::invalid_argument("Invalid local CC factor layout");
+  if (o.factor_layout != DlpnoCcFactorLayout::automatic && !o.mp2.integrals.ri)
+    throw std::invalid_argument("CCFactorLayout requires an RI- method");
   if (o.diagonal_pair_dressing && !o.pair_singles_fock)
     throw std::invalid_argument("Diagonal pair dressing requires pair singles Fock");
   if (o.pair_singles_fock && (o.mixed_singles_integrals || !o.mp2.semicanonical_singles ||
@@ -137,8 +143,9 @@ void iterate(const PairGraph& graph, const LocalStore& store, const Vector& gaps
   while (state.iterations < o.max_iterations) {
     detail::Step iteration(progress, "DLPNO-CCSD iteration " +
                            std::to_string(state.iterations + 1), memory, disk);
-    evaluate(graph, cc_residual(graph, store, state, state.timing.workers), state, x, error,
-             o.freeze_singles);
+    evaluate(graph, cc_residual(graph, store, state, state.timing.workers,
+                                o.mp2.detailed_profile ? &state.timing.profile : nullptr),
+             state, x, error, o.freeze_singles);
     const double energy = state.strong_energy + state.weak_energy;
     const double change = energy - previous;
     if (!std::isfinite(change) || !std::isfinite(state.r1_norm) || !std::isfinite(state.r2_norm))

@@ -13,7 +13,31 @@ job(normal "${four}" 0 "SCF base preset = VeryTight" "PNO base preset = NormalPN
     "Weak pair energy" "Eliminated pair energy" "Dipole correction" "PNO correction"
     "DLPNO-CCSD correlation energy = -0[.]21114180" "Total energy = -76[.]2379499")
 job(tight "${ri}" 0 "RI-DLPNO-CCSD" "TCutPairs = 1e-05" "TCutPNO = 1e-08"
-    "TCutMKN = 0[.]001" "DLPNO-CCSD correlation energy = -0[.]21131376")
+    "TCutMKN = 0[.]001" "CCFactorLayout = Auto" "DLPNO-CCSD correlation energy = -0[.]21131376")
+string(REPLACE "! " "! debug " detailed "${ri}")
+job(debug "${detailed}" 0 "Local CC wall breakdown" "Local CC plan final"
+    "Local CC borrowed panels / bytes [1-9][0-9]* / [1-9]"
+    "Packed AO through CCSD panels generated / consumed" "cumulative I/O time")
+
+string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout aUtO" factor_auto "${ri}")
+job(factor-auto "${factor_auto}" 0 "CCFactorLayout = Auto"
+    "DLPNO-CCSD correlation energy = -0[.]21131376")
+string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout dEnSe" factor_dense "${ri}")
+job(factor-dense "${factor_dense}" 0 "CCFactorLayout = Dense"
+    "DLPNO-CCSD correlation energy = -0[.]21131376")
+string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout CoMpAcT" factor_compact "${ri}")
+job(factor-compact "${factor_compact}" 0 "CCFactorLayout = Compact"
+    "DLPNO-CCSD correlation energy = -0[.]21131376")
+string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout Auto" nonri_factor_auto "${four}")
+job(nonri-factor-auto "${nonri_factor_auto}" 0 "CCFactorLayout = Auto"
+    "DLPNO-CCSD correlation energy = -0[.]21114180")
+string(REPLACE "%DLPNO" "%DLPNO\n    CCFactorLayout Full" factor_bad "${ri}")
+job(cc-factor-invalid "${factor_bad}" 1 "CCFactorLayout expects Auto, Dense or Compact")
+read_cli_input("${SOURCE}/test/h2o-dlpno-mp2.inp" local_mp2)
+string(REPLACE "0 1" "%DLPNO\nCCFactorLayout Auto\n%end\n0 1" mp2_factor_auto "${local_mp2}")
+job(mp2-factor-auto "${mp2_factor_auto}" 1 "CCFactorLayout requires a local CC method")
+string(REPLACE "0 1" "%DLPNO\nCCFactorLayout Dense\n%end\n0 1" mp2_factor_dense "${local_mp2}")
+job(mp2-factor-dense "${mp2_factor_dense}" 1 "CCFactorLayout requires a local CC method")
 # A one-step MP2 limit would prevent an iterative guess from converging.
 string(REPLACE "TightPNO" "MaxIter 1\n    TScalePNOCore 1\n    TCutDOij 0\n    NormalPNO" explicit "${ri}")
 job(explicit-normal "${explicit}" 0 "PNO base preset = NormalPNO" "TCutPairs = 0[.]0001"
@@ -40,6 +64,8 @@ reject_local(ri-only "TCutMKN 0" "TCutMKN requires")
 reject_local(tolerance "CCR2Tol 0" "invalid value")
 reject_local(iterations "CCMaxIter 0" "positive iteration limit")
 reject_local(semicore-scale "TScalePNOCore 0" "TScalePNOCore must be in")
+reject_local(cc-factor-nonri-dense "CCFactorLayout Dense" "CCFactorLayout requires an RI- method")
+reject_local(cc-factor-nonri-compact "CCFactorLayout Compact" "CCFactorLayout requires an RI- method")
 string(REPLACE "RI-DLPNO-CCSD" "DLPNO-CCSD" extra "${ri}")
 job(extra "${extra}" 1 "Auxiliary basis requires")
 string(REPLACE " cc-pVDZ/C" "" missing "${ri}")

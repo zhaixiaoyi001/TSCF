@@ -325,6 +325,14 @@ void read_local(Input& input, Job& job) {
       else if (value == "memory") o.storage = DlpnoStorageMode::memory;
       else if (value == "disk") o.storage = DlpnoStorageMode::disk;
       else input.fail("Storage expects Auto, Memory or Disk");
+    } else if (key == "ccfactorlayout") {
+      if (!o.prepare_cc) input.fail("CCFactorLayout requires a local CC method");
+      if (value == "auto") cc.factor_layout = DlpnoCcFactorLayout::automatic;
+      else if (value == "dense" || value == "compact") {
+        if (!o.integrals.ri) input.fail("CCFactorLayout requires an RI- method");
+        cc.factor_layout = value == "dense" ? DlpnoCcFactorLayout::dense :
+                                              DlpnoCcFactorLayout::compact;
+      } else input.fail("CCFactorLayout expects Auto, Dense or Compact");
     } else if (job.local_triples && (key == "mintnos" || key == "triplesmaxweakpairs")) {
       const int n = parse_integer<int>(input, value, "expected an integer triples setting");
       if (key == "mintnos") {
@@ -594,6 +602,7 @@ Job read_job(const std::filesystem::path& filename) {
                  job.method == Method::ri_dlpno_t;
   const bool local = local_cc || job.method == Method::dlpno_mp2 || job.method == Method::ri_dlpno_mp2;
   auto& prep = job.local.ccsd.mp2;
+  prep.detailed_profile = job.debug;
   prep.prepare_cc = local_cc;
   prep.integrals.ri = integrals.ri;
   if (job.local_triples)

@@ -492,6 +492,12 @@ struct Preparation {
     std::vector<const Indices*> fits, spans;
     std::map<Indices, size_t> span_ids;
     std::vector<std::pair<size_t, size_t>> jobs;
+    // Remaining group references in this pass are real future metric uses,
+    // including groups packed into the current batch. Cached domains absent
+    // here have no further requests in the pass and are evicted first.
+    MetricCache::Weights future_refs;
+    if (metrics)
+      for (auto future = first; future != end; ++future) ++future_refs[future->first.first];
     size_t bound = retained, live = retained, scratch = 0;
     for (auto it = first; it != end; ++it) {
       const auto& [key, slots] = *it;
@@ -510,7 +516,7 @@ struct Preparation {
       if (next > options.memory_bytes)
         insufficient_memory("PNO-MP2", workers, options.memory_bytes, next,
                             provider.ao_stats().disk ? "disk" : "memory", "parallel RI domains");
-      if (metrics) metrics->trim(options.memory_bytes - next);
+      if (metrics) metrics->trim(options.memory_bytes - next, future_refs);
       live += bytes;
       scratch = std::max(scratch, temporary);
       bound = next;

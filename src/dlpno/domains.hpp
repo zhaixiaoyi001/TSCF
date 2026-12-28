@@ -12,6 +12,10 @@ using Indices = std::vector<Eigen::Index>;
 // basis and cutoff. Moving a factor out also releases its reservation.
 class MetricCache {
  public:
+  // Future reference counts keyed by fitting domain. A domain missing from
+  // a weight map has zero future references.
+  using Weights = std::map<Indices, size_t>;
+
   // Charge both the dense payload and the atom list owned by the map node.
   static size_t entry_bytes(const Indices& atoms, size_t elements);
   // Saves an already computed factor for the next pass.
@@ -20,6 +24,11 @@ class MetricCache {
   Matrix take(const Indices& atoms);
   // Evicts entries until the next fixed-team workspace fits.
   void trim(size_t limit);
+  // Evicts entries until bytes() <= limit, dropping lower-weight entries
+  // first, then larger entries (retaining smaller peers), then
+  // lexicographically smaller atom lists. Only cached entries are removed;
+  // factor values and caller workspaces are unaffected.
+  void trim(size_t limit, const Weights& weights);
   // Drops domains not requested by the next pass before reserving scratch.
   template<class Needed>
   void retain(Needed needed) {

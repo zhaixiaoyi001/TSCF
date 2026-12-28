@@ -12,6 +12,7 @@
 #include "tscf/correlation_integrals.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <stdexcept>
 
 namespace tscf::detail {
@@ -38,7 +39,9 @@ const Pair* PairGraph::find(Index i, Index j) const {
 
 namespace {
 
-constexpr Eigen::Index weak_row_batch = 4;
+constexpr Eigen::Index dressing_row_batch = 4;
+using RawView = Eigen::Map<const Matrix, Eigen::Unaligned,
+                           Eigen::OuterStride<Eigen::Dynamic>>;
 
 // RI dressing reads only the two endpoint columns of OO, the occupied-virtual
 // rectangle and the symmetric virtual block.
@@ -65,11 +68,23 @@ void pack_dressing_row(const Eigen::Ref<const Matrix>& row, Index n, Index i, In
   }
 }
 
-// Transforms bounded batches of weak RI rows directly into their compact layout.
-void pack_weak_factors(const Pair& p, const Matrix& raw, const Matrix& frame, Matrix& packed) {
+// Transforms bounded RI row batches directly into their compact dressing layout.
+void pack_dressing_factors(const Pair& p, const RawView& raw, const Matrix& frame, Matrix& packed,
+                       int workers) {
   const Index n = p.neighbors.size(), m = frame.cols();
   const Index i = occupied_row(p, p.i), j = occupied_row(p, p.j);
-  const Index batch = std::min(weak_row_batch, packed.rows());
+  if (raw.outerStride() != raw.cols()) {
+    parallel_ranges(packed.rows(), workers, [&](Index first, Index end, int) {
+      Matrix transformed(m, m);
+      for (Index q = first; q < end; ++q) {
+        const Eigen::Map<const Matrix> half(raw.row(q).data(), m, frame.rows());
+        transformed.noalias() = half * frame;
+        pack_dressing_row(transformed, n, i, j, packed.row(q).data());
+      }
+    });
+    return;
+  }
+  const Index batch = std::min(dressing_row_batch, packed.rows());
   Matrix transformed(batch * m, m);
   for (Index first = 0; first < packed.rows(); first += batch) {
     const Index count = std::min(batch, packed.rows() - first);
@@ -78,6 +93,23 @@ void pack_weak_factors(const Pair& p, const Matrix& raw, const Matrix& frame, Ma
     for (Index q = 0; q < count; ++q)
       pack_dressing_row(transformed.middleRows(q * m, m), n, i, j, packed.row(first + q).data());
   }
+}
+
+// Rotates the second AO leg without copying a borrowed batch panel. Owned
+// contiguous rows retain the single large GEMM; strided rows are independent.
+void transform_frame(const RawView& raw, const Matrix& frame, Matrix& transformed, int workers) {
+  const Index m = frame.cols(), a = frame.rows();
+  if (raw.outerStride() == raw.cols()) {
+    Eigen::Map<Matrix>(transformed.data(), raw.rows() * m, m).noalias() =
+        Eigen::Map<const Matrix>(raw.data(), raw.rows() * m, a) * frame;
+    return;
+  }
+  parallel_ranges(raw.rows(), workers, [&](Index begin, Index end, int) {
+    for (Index q = begin; q < end; ++q) {
+      const Eigen::Map<const Matrix> half(raw.row(q).data(), m, a);
+      Eigen::Map<Matrix>(transformed.row(q).data(), m, m).noalias() = half * frame;
+    }
+  });
 }
 
 // Enumerates exactly the retained kl edges within the common neighborhood.
@@ -91,14 +123,16 @@ void edges(const PairGraph& graph, const Pair& p, Visit visit) {
 }
 
 // Estimates simultaneously live numerical payloads, including a private
-// factor read buffer on disk. Shrink tiles while retaining the requested team.
+// factor read buffer on disk. Shrink metric batches and tiles, retaining the team.
 bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& graph,
           CorrelationIntegrals& fit, bool disk, bool compact_ri, size_t metric_batch,
-          DlpnoCcsdTiming& t, size_t retained_bytes,
-          std::string& limiting, size_t& iteration_bytes) {
+          DlpnoCcsdTiming& t, size_t retained_bytes, size_t projection_bytes,
+          bool expanded_rows, bool full_tile,
+          std::string& limiting, size_t& iteration_bytes, size_t& base_bytes,
+          size_t& actual_metric_batch) {
   const size_t a = ao.overlap().rows(), aa = matrix_bytes(a, a);
   size_t base = checked_sum(retained_bytes, checked_product(12, aa)), packed = 0, total = 0, largest = 0;
-  size_t max_m = 0, max_rows = 0, max_fit = 0, metadata = 0, dense_staging = 0;
+  size_t max_m = 0, max_rows = 0, max_fit = 0, metadata = 0, compact_staging = 0;
   const Pair* biggest = nullptr;
   for (size_t id = 0; id < graph.frame_count(); ++id) {
     const auto& p = graph.frame(id);
@@ -129,7 +163,7 @@ bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& gra
     const auto cols = aux ? (p.weak || compact_ri ? dressing_columns(n, r) : checked_product(m, m))
                           : triangular_size(m);
     if (aux && compact_ri && !p.weak)
-      dense_staging = std::max(dense_staging, matrix_bytes(rows, checked_product(m, m)));
+      compact_staging = std::max(compact_staging, matrix_bytes(rows, cols));
     const auto bytes = matrix_bytes(rows, cols);
     total = checked_sum(total, bytes);
     if (bytes > largest) {
@@ -171,33 +205,45 @@ bool plan(const AoIntegrals& ao, const DlpnoCcsdOptions& o, const PairGraph& gra
   const auto history = checked_sum(checked_product(6 + 2 * h, packed),
                                    checked_product(8, matrix_bytes(h + 1, h + 1)));
   base = checked_sum(base, disk ? metadata : total);
+  base = checked_sum(base, projection_bytes);
+  base_bytes = base;
+  t.projection_bytes = projection_bytes;
   const auto row = matrix_bytes(max_m, max_m);
   if (biggest) base = checked_sum(base, matrix_bytes(a, max_m));
   const auto block = std::min(scratch_io_block_bytes, o.volume_bytes);
   const auto target = std::min(max_rows, std::max<size_t>(1, block / row));
-  // The first metric solve is part of fit_bytes. Reserve the remaining
-  // concurrent solvers before deciding whether to shrink or migrate AO.
-  const auto solvers = checked_product(metric_batch - 1,
-      checked_sum(matrix_bytes(max_fit, max_fit), metric_scratch_bytes(max_fit)));
-  const auto staging = checked_sum(solvers, std::max(dense_staging, disk ? largest : 0));
+  // Metric eigensolvers finish before pair transformation. Only their
+  // rectangular outputs remain live with the raw panels and read buffers.
+  size_t batch = metric_batch;
   t.integral_bytes = total;
   t.workers = std::min<size_t>(ao.threads(), graph.pairs.size());
   t.tile = max_m;
   t.factors.block_rows = disk ? target : 0;
   for (;;) {
+    const auto solvers = checked_product(batch - 1,
+        checked_sum(matrix_bytes(max_fit, max_fit), metric_scratch_bytes(max_fit)));
+    const auto outputs = checked_product(batch, matrix_bytes(max_fit, max_fit));
+    const auto staging = checked_sum(outputs, std::max(compact_staging, disk ? largest : 0));
     const auto iteration = checked_sum(history, checked_product(t.workers,
         checked_product(36 + t.factors.block_rows, row)));
+    const auto factorization = checked_sum(fit.fit_bytes(t.workers), checked_sum(solvers, outputs));
+    const auto ao_fit = fit.fit_bytes(t.workers) - matrix_bytes(max_fit, max_fit) -
+                        metric_scratch_bytes(max_fit);
+    const auto tile_copies = projection_bytes ? (expanded_rows ? 0 : 1) : 2;
     const auto transform = biggest ?
-        checked_sum(fit.fit_bytes(t.workers), checked_sum(matrix_bytes(max_rows, checked_product(max_m, a)),
-            checked_sum(checked_product(2, matrix_bytes(max_rows, checked_product(t.tile, a))),
-                        checked_product(weak_row_batch, row)))) :
+        checked_sum(ao_fit, checked_sum(matrix_bytes(max_rows, checked_product(max_m, a)),
+            checked_sum(checked_product(tile_copies, matrix_bytes(max_rows, checked_product(t.tile, a))),
+                        checked_product(dressing_row_batch, row)))) :
         ovov_workspace_bytes(ao, t.tile, max_m, max_m, t.workers);
-    iteration_bytes = checked_sum(base, iteration);
-    t.workspace_bytes = checked_sum(base, std::max(iteration, checked_sum(transform, staging)));
-    if (t.workspace_bytes <= o.mp2.memory_bytes) return true;
-    if (t.factors.block_rows > 1 && iteration > checked_sum(transform, staging))
+    const auto transforming = checked_sum(transform, staging);
+    iteration_bytes = checked_sum(base - projection_bytes, iteration);
+    t.workspace_bytes = checked_sum(base, std::max({iteration, factorization, transforming}));
+    actual_metric_batch = batch;
+    if (t.workspace_bytes <= o.mp2.memory_bytes && (!full_tile || t.tile == max_m)) return true;
+    if (t.factors.block_rows > 1 && iteration > std::max(factorization, transforming))
       t.factors.block_rows = (t.factors.block_rows + 1) / 2;
-    else if (t.tile > 1) t.tile = (t.tile + 1) / 2;
+    else if ((full_tile || t.tile == 1) && batch > 1) batch = (batch + 1) / 2;
+    else if (!full_tile && t.tile > 1) t.tile = (t.tile + 1) / 2;
     else return false;
   }
 }
@@ -245,12 +291,76 @@ Matrix project_frame(const std::vector<SharedRows>& cache, const Pair& p, const 
   return raw;
 }
 
+struct BatchSlice {
+  size_t id;
+  Index offset, virtual_offset, neighbors, virtuals;
+};
+
+// Builds one joint raw panel for frames sharing a fitting domain. Occupied
+// segments come from SharedRows::occupied. Virtual columns use cached AO rows
+// when present and one joined three-center transform otherwise. Each pair
+// borrows a RawView with row stride width * a from the returned panel.
+Matrix project_batch(const std::vector<SharedRows>& cache, const PairGraph& graph,
+                     const std::vector<Matrix>& frames,
+                     const std::vector<BatchSlice>& slices, size_t aux,
+                     const CorrelationIntegrals& fit, int workers) {
+  const Index a = frames[slices.front().id].rows();
+  Index width = 0, virtual_width = 0;
+  struct Part {
+    const std::vector<Index>* neighbors;
+    Index offset, virtual_offset, n, r;
+  };
+  std::vector<Part> parts;
+  parts.reserve(slices.size());
+  for (const auto& s : slices) {
+    parts.push_back({&graph.frame(s.id).neighbors, s.offset, s.virtual_offset, s.neighbors, s.virtuals});
+    width = checked_sum(width, checked_sum(s.neighbors, s.virtuals));
+    virtual_width = checked_sum(virtual_width, s.virtuals);
+  }
+  Matrix merged(a, virtual_width);
+  for (const auto& s : slices)
+    if (s.virtuals)
+      merged.middleCols(s.virtual_offset, s.virtuals) = frames[s.id].rightCols(s.virtuals);
+  const auto first_atom = graph.frame(slices.front().id).fitting_atoms.front();
+  const bool expanded_rows = cache[first_atom].ao.size() != 0;
+  Matrix virtual_raw = !expanded_rows && virtual_width ?
+      fit.three_center(merged, Matrix::Identity(a, a), workers) : Matrix();
+  std::vector<std::pair<Index, Index>> rows;
+  rows.reserve(aux);
+  for (auto atom : graph.frame(slices.front().id).fitting_atoms)
+    for (Index q = 0; q < cache[atom].occupied.rows(); ++q) rows.emplace_back(atom, q);
+  if (rows.size() != aux) throw std::logic_error("Inconsistent CC fitting domain");
+  Matrix joint(aux, width * a);
+  parallel_ranges(aux, workers, [&](size_t begin, size_t end, int) {
+    Matrix rotated;
+    for (auto z = begin; z < end; ++z) {
+      const auto [atom, q] = rows[z];
+      const auto& block = cache[atom];
+      const double* occ_row = block.occupied.row(q).data();
+      if (expanded_rows && virtual_width)
+        rotated.noalias() = merged.transpose() *
+            Eigen::Map<const Matrix>(block.ao.row(q).data(), a, a);
+      const double* virtual_row = expanded_rows ? rotated.data() :
+          virtual_raw.size() ? virtual_raw.row(z).data() : nullptr;
+      double* out = joint.row(z).data();
+      for (const auto& part : parts) {
+        for (Index k = 0; k < part.n; ++k)
+          std::copy_n(occ_row + (*part.neighbors)[k] * a, a, out + (part.offset + k) * a);
+        if (part.r)
+          std::copy_n(virtual_row + part.virtual_offset * a, part.r * a,
+                      out + (part.offset + part.n) * a);
+      }
+    }
+  });
+  return joint;
+}
+
 // Forms (ik|a μ) and (ia|k μ) with a in the target frame and μ in the AO basis.
 // The caller can contract either leg against a different pair or singles basis.
-void mixed_coulomb_exchange(const Matrix& x, const Matrix& factors, const Matrix& raw,
-                            const AoPairSource* source, Index n, Index u, Index k,
-                            Matrix& direct, Matrix& exchange) {
-  const Index a = x.rows(), m = x.cols(), r = m - n;
+void mixed_coulomb_exchange(const Pair& p, const Matrix& x, const Matrix& factors,
+                            const RawView& raw, const AoPairSource* source, Index u, Index k,
+                            bool compact_layout, Matrix& direct, Matrix& exchange) {
+  const Index a = x.rows(), m = x.cols(), n = p.neighbors.size(), r = m - n;
   if (source) {
     direct.setZero();
     exchange.setZero();
@@ -267,19 +377,24 @@ void mixed_coulomb_exchange(const Matrix& x, const Matrix& factors, const Matrix
       }
     }
   } else {
+    Index oo = u * m + k, ov = u * m + n;
+    if (compact_layout) {
+      const Index endpoint = u == occupied_row(p, p.i) ? 0 : 1;
+      oo = endpoint * n + k;
+      ov = 2 * n + u * r;
+    }
     // Collapse the auxiliary index before transforming the other leg.
     Eigen::Map<Eigen::RowVectorXd>(direct.data(), r * a).noalias() =
-        factors.col(u * m + k).transpose() * raw.rightCols(r * a);
-    exchange.noalias() = factors.middleCols(u * m + n, r).transpose() *
-                        raw.middleCols(k * a, a);
+        factors.col(oo).transpose() * raw.rightCols(r * a);
+    exchange.noalias() = factors.middleCols(ov, r).transpose() * raw.middleCols(k * a, a);
   }
 }
 
 // Retains the complementary-space part of the particle-hole interaction
 // by contracting the AO index directly against the neighboring PNOs.
 Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
-                   const Matrix& factors, const Matrix& raw, const AoPairSource* source,
-                   const std::vector<Matrix>& frames, bool batch_ri) {
+                   const Matrix& factors, const RawView& raw, const AoPairSource* source,
+                   const std::vector<Matrix>& frames, bool batch_ri, bool compact_layout) {
   const Index n = p.neighbors.size(), m = x.cols(), r = m - n, a = x.rows();
   Index width = 0;
   for (auto j : {p.j, p.i})
@@ -296,8 +411,13 @@ Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
     // panels fit in the allowance for one auxiliary-by-(m,mu) tile.
     Matrix coulomb, exchange_all;
     if (batch_ri) {
-      coulomb.noalias() = factors.middleCols(u * m, n).transpose() * raw.rightCols(r * a);
-      exchange_all.noalias() = factors.middleCols(u * m + n, r).transpose() * raw.leftCols(n * a);
+      Index oo = u * m, ov = u * m + n;
+      if (compact_layout) {
+        oo = (u == occupied_row(p, p.i) ? 0 : n);
+        ov = 2 * n + u * r;
+      }
+      coulomb.noalias() = factors.middleCols(oo, n).transpose() * raw.rightCols(r * a);
+      exchange_all.noalias() = factors.middleCols(ov, r).transpose() * raw.leftCols(n * a);
     }
     for (Index k = 0; k < n; ++k) {
       if (!graph.find(i, p.neighbors[k]) || !graph.find(j, p.neighbors[k])) continue;
@@ -309,7 +429,7 @@ Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
         cross.middleCols(col + other.cols(), other.cols()).noalias() =
             exchange_all.middleCols(k * a, a) * other;
       } else {
-        mixed_coulomb_exchange(x, factors, raw, source, n, u, k, direct, exchange);
+        mixed_coulomb_exchange(p, x, factors, raw, source, u, k, compact_layout, direct, exchange);
         cross.middleCols(col, other.cols()).noalias() = direct * other;
         cross.middleCols(col + other.cols(), other.cols()).noalias() = exchange * other;
       }
@@ -327,8 +447,8 @@ Matrix mixed_terms(const PairGraph& graph, const Pair& p, const Matrix& x,
 // Builds 2(ia|kc) - (ik|ac), with a in singles i and c in singles k.
 // Use the same fitting domain as the target frame's projected R1 operator.
 Matrix mixed_singles(const PairGraph& graph, const Pair& p, const Matrix& x,
-                     const Matrix& factors, const Matrix& raw, const AoPairSource* source,
-                     const std::vector<Matrix>& frames) {
+                     const Matrix& factors, const RawView& raw, const AoPairSource* source,
+                     const std::vector<Matrix>& frames, bool compact_layout) {
   const Index r = p.energies.size(), n = p.neighbors.size(), u = occupied_row(p, p.i);
   Index width = 0;
   for (auto k : p.neighbors) width += graph.singles(k).energies.size();
@@ -337,7 +457,7 @@ Matrix mixed_singles(const PairGraph& graph, const Pair& p, const Matrix& x,
   for (Index k = 0; k < n; ++k) {
     const auto& q = graph.singles(p.neighbors[k]);
     const auto other = frames[q.id].rightCols(q.energies.size());
-    mixed_coulomb_exchange(x, factors, raw, source, n, u, k, direct, exchange);
+    mixed_coulomb_exchange(p, x, factors, raw, source, u, k, compact_layout, direct, exchange);
     exchange = 2 * exchange - direct;
     terms.middleCols(col, other.cols()).noalias() = exchange * other;
     col += other.cols();
@@ -349,12 +469,17 @@ Matrix mixed_singles(const PairGraph& graph, const Pair& p, const Matrix& x,
 
 LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& o,
                        PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
-                       size_t retained_bytes, CorrelationIntegrals* shared, MetricCache* metrics)
+                       size_t retained_bytes, CorrelationIntegrals* shared, MetricCache* metrics,
+                       bool batch_projection, Index tile_limit)
     : blocks_(graph.frame_count()), coefficients_(graph.frame_count()) {
   std::unique_ptr<CorrelationIntegrals> owned;
   if (!shared) owned = std::make_unique<CorrelationIntegrals>(ao, o.mp2.integrals);
   auto& fit = shared ? *shared : *owned;
   auto& t = result.timing;
+  const auto profile_begin = [&] { return o.mp2.detailed_profile ? steady_seconds() : 0.0; };
+  const auto profile_add = [&](double& field, double start) {
+    if (o.mp2.detailed_profile) field += steady_seconds() - start;
+  };
   t.factors = {};
   t.projection_bytes = 0;
   const auto mode = o.storage_mode();
@@ -367,33 +492,144 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   size_t domains = 0;
   if (shared && o.mp2.integrals.ri)
     for (auto it = order.begin(); it != order.end(); it = order.upper_bound(it->first)) ++domains;
-  const size_t metric_batch = std::max<size_t>(1, std::min<size_t>(
+  size_t metric_batch = std::max<size_t>(1, std::min<size_t>(
       domains, std::min<size_t>(ao.threads(), graph.pairs.size())));
+  const Index a = ref.coefficients.rows();
+  std::vector<bool> used(ao.molecule().atoms.size());
+  const bool shareable = domains > 1 && std::all_of(order.begin(), order.end(), [&](const auto& item) {
+    return !graph.frame(item.second).fitting_atoms.empty();
+  });
+  if (shareable) {
+    for (const auto& item : order)
+      for (auto atom : item.first) used[atom] = true;
+  }
+  size_t shared_rows = 0;
+  for (Index atom = 0; atom < Index(used.size()); ++atom)
+    if (used[atom]) shared_rows = checked_sum(shared_rows, fit.select({atom}));
+  const auto occupied_projection = shareable ? checked_sum(
+      matrix_bytes(shared_rows, checked_product(a, result.mp2.active_indices.size())),
+      checked_sum(array_bytes<SharedRows>(used.size()),
+                  array_bytes<std::pair<Index, Index>>(shared_rows))) : 0;
+  const auto expanded_projection = shareable ? checked_sum(occupied_projection,
+      matrix_bytes(shared_rows, checked_product(a, a))) : 0;
+
+  struct Candidate {
+    bool disk = false, compact = false, migrated = false, expanded = false;
+    int shared_class = 0, workers = 0;
+    size_t metric_batch = 0, ao_bytes = 0, projection = 0, tile = 0, integral = 0;
+    size_t workspace = 0, iteration = 0, base = 0;
+    DlpnoStorageStats factors;
+  };
+  std::optional<Candidate> best;
+  size_t required = std::numeric_limits<size_t>::max();
   std::string limiting;
   bool compact_ri = false;
-  const auto feasible = [&](bool disk) {
-    return plan(ao, o, graph, fit, disk, compact_ri, metric_batch, t,
-                checked_sum(retained_bytes, fit.cache_bytes()), limiting, iteration_bytes_);
+  size_t planned_base = 0;
+  const auto record_plan = [&](bool disk, bool accepted, size_t ao_bytes, std::string reason) {
+    t.plans.push_back({o.mp2.memory_bytes, t.workspace_bytes, planned_base, iteration_bytes_,
+                       ao_bytes, metrics ? metrics->bytes() : 0, t.projection_bytes,
+                       t.integral_bytes, disk, compact_ri, accepted, std::move(reason)});
   };
   const auto retained = rhf_reference_bytes(ao, ref);
   const auto shrink = [&] {
     return fit.shrink_ao(progress, checked_sum(retained, checked_sum(retained_bytes, fit.cache_bytes())));
   };
-  bool memory = mode != DlpnoStorageMode::disk && feasible(false);
-  // Try a smaller resident representation before writing any AO rows.
-  if (!memory && o.mp2.integrals.ri) {
-    compact_ri = true;
-    if (mode != DlpnoStorageMode::disk) memory = feasible(false);
+  const auto evaluate = [&](bool disk, bool compact, size_t ao_bytes, bool migrated,
+                            size_t projection, bool expanded, int shared_class) {
+    compact_ri = compact;
+    size_t evaluated_metric_batch = 0;
+    const bool accepted = plan(ao, o, graph, fit, disk, compact, metric_batch, t,
+        checked_sum(retained_bytes, ao_bytes), projection, expanded, projection != 0,
+        limiting, iteration_bytes_, planned_base, evaluated_metric_batch);
+    record_plan(disk, accepted, ao_bytes, std::string(disk ? "disk" : "memory") +
+        (migrated ? ", migrated AO" : ", current AO") +
+        (shared_class == 2 ? ", expanded projection" :
+         shared_class == 1 ? ", occupied projection" : ", no projection") +
+        ", metric batch " + std::to_string(evaluated_metric_batch));
+    required = std::min(required, t.workspace_bytes);
+    if (!accepted) return;
+    Candidate candidate{disk, compact, migrated, expanded, shared_class, t.workers,
+        evaluated_metric_batch, ao_bytes, projection, t.tile, t.integral_bytes, t.workspace_bytes,
+        iteration_bytes_, planned_base, t.factors};
+    if (!best) {
+      best = candidate;
+      return;
+    }
+    const auto better = [&] {
+      if (candidate.disk != best->disk) return !candidate.disk;
+      if (candidate.shared_class != best->shared_class)
+        return candidate.shared_class > best->shared_class;
+      if (candidate.tile != best->tile) return candidate.tile > best->tile;
+      if (candidate.migrated != best->migrated) return !candidate.migrated;
+      if (candidate.compact != best->compact)
+        return candidate.disk ? candidate.compact : !candidate.compact;
+      return candidate.workspace < best->workspace;
+    };
+    if (better()) best = candidate;
+  };
+  auto current_ao = fit.cache_bytes();
+  auto migrated_ao = mode == DlpnoStorageMode::automatic ?
+      fit.migrated_ao_cache_bytes() : current_ao;
+  const auto evaluate_layout = [&](bool disk, bool compact) {
+    for (bool migrate : {false, true}) {
+      const size_t ao_bytes = migrate ? migrated_ao : current_ao;
+      if (migrate && ao_bytes >= current_ao) continue;
+      if (expanded_projection) evaluate(disk, compact, ao_bytes, migrate,
+                                        expanded_projection, true, 2);
+      if (occupied_projection) evaluate(disk, compact, ao_bytes, migrate,
+                                        occupied_projection, false, 1);
+      evaluate(disk, compact, ao_bytes, migrate, 0, false, 0);
+    }
+  };
+  std::vector<bool> layouts;
+  if (!o.mp2.integrals.ri || o.factor_layout != DlpnoCcFactorLayout::compact)
+    layouts.push_back(false);
+  if (o.mp2.integrals.ri && o.factor_layout != DlpnoCcFactorLayout::dense &&
+      (mode != DlpnoStorageMode::disk || o.factor_layout == DlpnoCcFactorLayout::compact))
+    layouts.push_back(true);
+  if (o.mp2.integrals.ri && mode == DlpnoStorageMode::disk &&
+      o.factor_layout == DlpnoCcFactorLayout::automatic) {
+    layouts.clear();
+    layouts.push_back(true);
   }
-  while (!memory && mode == DlpnoStorageMode::automatic && shrink())
-    memory = feasible(false);
+  if (mode != DlpnoStorageMode::disk)
+    for (bool compact : layouts) evaluate_layout(false, compact);
+  if (mode != DlpnoStorageMode::memory)
+    for (bool compact : layouts) evaluate_layout(true, compact);
+  // Preserve the small-budget fallback for AO caches already on disk. Auto
+  // keeps shrinking until it finds resident factors, even if disk already fits.
+  while (mode != DlpnoStorageMode::memory &&
+         (!best || (mode == DlpnoStorageMode::automatic && best->disk)) && shrink()) {
+    current_ao = fit.cache_bytes();
+    migrated_ao = fit.migrated_ao_cache_bytes();
+    if (mode != DlpnoStorageMode::disk)
+      for (bool compact : layouts) evaluate_layout(false, compact);
+    for (bool compact : layouts) evaluate_layout(true, compact);
+  }
+  if (!best)
+    insufficient_memory("DLPNO-CCSD", ao.threads(), o.mp2.memory_bytes, required,
+                        mode == DlpnoStorageMode::memory ? "memory" : "disk",
+                        "CC workspace" + limiting);
+  if (best->ao_bytes < fit.cache_bytes()) {
+    if (!shrink() || fit.cache_bytes() != best->ao_bytes)
+      throw std::logic_error("Inconsistent CC AO cache migration");
+  }
+  compact_ri = best->compact;
+  const bool memory = !best->disk;
+  const bool expanded = best->expanded;
+  metric_batch = best->metric_batch;
+  t.workers = best->workers;
+  t.tile = best->tile;
+  if (tile_limit < 0 || (tile_limit > 0 && best->projection))
+    throw std::invalid_argument("A CC tile limit requires the uncached projection path");
+  if (tile_limit > 0) t.tile = std::min(t.tile, size_t(tile_limit));
+  t.integral_bytes = best->integral;
+  t.workspace_bytes = best->workspace;
+  t.projection_bytes = best->projection;
+  t.factors = best->factors;
+  iteration_bytes_ = best->iteration;
+  planned_base = best->base;
   if (!memory) {
-    bool disk = mode != DlpnoStorageMode::memory && feasible(true);
-    while (!disk && mode != DlpnoStorageMode::memory && shrink()) disk = feasible(true);
-    if (!disk)
-      insufficient_memory("DLPNO-CCSD", ao.threads(), o.mp2.memory_bytes, t.workspace_bytes,
-                          mode == DlpnoStorageMode::memory ? "memory" : "disk",
-                          "CC workspace" + limiting);
     block_rows_ = t.factors.block_rows;
     t.factors.disk = true;
     t.factors.automatic = mode == DlpnoStorageMode::automatic;
@@ -402,41 +638,18 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   }
   const auto ao_stats = fit.ao_stats();
   auto slack = o.mp2.memory_bytes - t.workspace_bytes;
-  const Index a = ref.coefficients.rows();
-  std::vector<bool> used(ao.molecule().atoms.size());
-  bool expanded = false;
   if (domains) {
-    // Reuse projections across domains regardless of the packed AO backing.
-    // If expanded AO rows do not fit, retain just the occupied projections.
-    if (domains > 1 && std::all_of(order.begin(), order.end(), [&](const auto& item) {
-          const auto& p = graph.frame(item.second);
-          return !p.fitting_atoms.empty() && p.neighbors.size() + p.energies.size() <= t.tile;
-        })) {
-      for (const auto& item : order)
-        for (auto atom : item.first) used[atom] = true;
-      size_t rows = 0;
-      for (Index atom = 0; atom < Index(used.size()); ++atom)
-        if (used[atom]) rows = checked_sum(rows, fit.select({atom}));
-      const auto occupied = matrix_bytes(rows, checked_product(a, result.mp2.active_indices.size()));
-      const auto bytes = checked_sum(occupied, checked_sum(array_bytes<SharedRows>(used.size()),
-                                    array_bytes<std::pair<Index, Index>>(rows)));
-      if (bytes <= slack) {
-        const auto dense = matrix_bytes(rows, checked_product(a, a));
-        expanded = dense <= slack - bytes;
-        t.projection_bytes = bytes + (expanded ? dense : 0);
-        t.workspace_bytes += t.projection_bytes;
-        slack -= t.projection_bytes;
-      }
-    }
     if (metrics) {
       metrics->retain([&](const Indices& atoms) { return order.find(atoms) != order.end(); });
-      metrics->trim(slack);
+      MetricCache::Weights weights;
+      for (const auto& item : order) ++weights[item.first];
+      metrics->trim(slack, weights);
       t.workspace_bytes += metrics->bytes();
       slack -= metrics->bytes();
     }
   }
   size_t batch_bytes = 0;
-  if (!t.projection_bytes && o.mp2.integrals.ri) {
+  if (batch_projection && o.mp2.integrals.ri) {
     for (auto first = order.begin(); first != order.end();) {
       const auto last = order.upper_bound(first->first);
       if (std::next(first) != last) {
@@ -455,7 +668,8 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
   // Expanded rows consume each packed atom just once. A panel suffices
   // here and leaves the rest of the budget available for resident factors.
   const auto panel = checked_product(2 * size_t(t.workers), array_bytes<double>(triangular_size(a)));
-  const auto growth = fit.grow_ao(expanded ? std::min(panel, slack) : slack - batch_bytes);
+  const auto surplus = slack - batch_bytes;
+  const auto growth = fit.grow_ao(expanded ? std::min(panel, surplus) : surplus);
   t.workspace_bytes += batch_bytes + growth;
   iteration_bytes_ = checked_sum(iteration_bytes_, growth);
   const auto disk = checked_sum(disk_bytes(ao_stats), memory ? 0 : t.integral_bytes);
@@ -467,6 +681,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     factor_budget = std::min(t.integral_bytes, o.mp2.memory_bytes - t.workspace_bytes);
     t.workspace_bytes += factor_budget;
   }
+  record_plan(!memory, true, fit.cache_bytes(), "final");
   const auto peak = checked_sum(retained, t.workspace_bytes);
   if (progress) progress(MemoryEstimate{MemoryStage::dlpno_ccsd, retained, t.workspace_bytes, disk});
   Step setup(progress, "Local CC pair overlaps", peak, disk);
@@ -513,13 +728,16 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     for (Index k = 0; k < n; ++k) x.col(k) = occ.col(p.neighbors[k]);
     x.rightCols(m - n).noalias() = virt * p.coefficients;
   });
-  Matrix projected, whitening;
+  Matrix projected, joint_raw, whitening, write_buffer;
+  std::vector<Index> joint_col(graph.frame_count(), -1);
+  size_t joint_left = 0;
   std::vector<Matrix> factors;
   size_t next_factor = 0;
   Index offset = 0;
   setup.finish();
   std::vector<SharedRows> cache;
   if (t.projection_bytes) {
+    const auto profile_start = profile_begin();
     Step projection(progress, "CC shared AO and occupied projection", peak, disk);
     cache.resize(ao.molecule().atoms.size());
     const Matrix identity = Matrix::Identity(a, a);
@@ -540,6 +758,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
       });
     }
     projection.finish();
+    profile_add(t.profile.shared_projection_seconds, profile_start);
   }
   size_t pair = 0, domain = 0;
   std::optional<Step> domain_step;
@@ -558,14 +777,16 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
         std::vector<const Indices*> fits;
         for (auto k = it; k != order.end() && fits.size() < metric_batch; k = order.upper_bound(k->first))
           fits.push_back(&k->first);
+        const auto profile_start = profile_begin();
         factors = factor_domains(fit, fits, o.mp2.integrals.metric_cutoff, t.workers, progress,
                                  metrics, &t.metric_hits);
+        profile_add(t.profile.metric_seconds, profile_start);
         next_factor = 0;
       }
       whitening = std::move(factors[next_factor++]);
     }
     const auto aux = fit.select(atoms);
-    if (!projected.size() && batch_bytes) {
+    if (cache.empty() && !projected.size() && batch_bytes) {
       // Bound both raw and whitened panels, frame copies and private
       // half transforms. Fall back to the planned single-pair tile.
       const auto per_column = projection_column_bytes(a, aux, t.workers);
@@ -588,29 +809,86 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
           joined.middleCols(col, part.cols()) = part;
           col += part.cols();
         }
+        const auto profile_start = profile_begin();
         projected = fit.three_center(joined, Matrix::Identity(a, a), t.workers);
+        profile_add(t.profile.raw_transform_seconds, profile_start);
         offset = 0;
+        batch.finish();
+      }
+    }
+    if (!cache.empty() && !joint_raw.size() && batch_bytes) {
+      // Bound the joint raw panel, virtual panel and merged virtual frame by
+      // batch_bytes. Single pairs and domains exceeding the allowance fall
+      // back to project_frame below.
+      const auto per_column = projection_column_bytes(a, aux, t.workers);
+      const auto limit = batch_bytes / per_column;
+      Index width = x.cols();
+      auto end = std::next(it);
+      for (; end != order.end() && end->first == atoms; ++end) {
+        const auto& q = graph.frame(end->second);
+        const auto next = checked_sum(width, q.neighbors.size() + q.energies.size());
+        if (next > limit) break;
+        width = next;
+      }
+      if (end != std::next(it)) {
+        Step batch(progress, "CC shared projection batch from pair " +
+                   std::to_string(pair), peak, disk);
+        std::vector<BatchSlice> slices;
+        Index col = 0, virtual_col = 0;
+        for (auto k = it; k != end; ++k) {
+          const Index n = graph.frame(k->second).neighbors.size();
+          const Index count = coefficients_[k->second].cols() - n;
+          slices.push_back({k->second, col, virtual_col, n, count});
+          col += n + count;
+          virtual_col += count;
+        }
+        const auto profile_start = profile_begin();
+        joint_raw = project_batch(cache, graph, coefficients_, slices, aux, fit, t.workers);
+        profile_add(t.profile.raw_transform_seconds, profile_start);
+        for (const auto& s : slices) joint_col[s.id] = s.offset;
+        joint_left = slices.size();
         batch.finish();
       }
     }
     const Index m = x.cols();
     b.rows = source_ ? source_->ao_pairs().size() : whitening.rows();
     const Index n = p.neighbors.size();
-    b.cols = source_ ? triangular_size(m) : p.weak ? dressing_columns(n, m - n) : m * m;
+    b.cols = source_ ? triangular_size(m) : (p.weak || compact_ri) ? dressing_columns(n, m - n) : m * m;
     b.compact = !source_ && (p.weak || compact_ri);
+    b.factors.swap(write_buffer);
     b.factors.resize(b.rows, b.cols);
     // When the full tile fits, rotate the second AO leg before whitening.
     // Each of the two temporary tiles can hold an aux x m² matrix since
     // occupied and virtual frame columns together span at most a AOs.
     const bool compact = !source_ && m <= Index(t.tile);
     Matrix raw;
+    const double* borrowed_data = nullptr;
+    Index borrowed_stride = 0;
     if (!cache.empty()) {
-      raw = project_frame(cache, p, x, fit, aux, t.workers);
+      const Index col = joint_col[id];
+      if (col >= 0) {
+        joint_col[id] = -1;
+        borrowed_data = joint_raw.data() + col * a;
+        borrowed_stride = joint_raw.outerStride();
+        ++t.profile.borrowed_panels;
+        t.profile.borrowed_bytes += matrix_bytes(aux, m * a);
+      } else {
+        const auto profile_start = profile_begin();
+        raw = project_frame(cache, p, x, fit, aux, t.workers);
+        profile_add(t.profile.raw_transform_seconds, profile_start);
+      }
     } else if (projected.size()) {
-      if (compact) raw = projected.middleCols(offset, m * a);
-      else raw.noalias() = whitening * projected.middleCols(offset, m * a);
+      if (compact) {
+        borrowed_data = projected.data() + offset;
+        borrowed_stride = projected.outerStride();
+        ++t.profile.borrowed_panels;
+        t.profile.borrowed_bytes += matrix_bytes(aux, m * a);
+      } else {
+        const auto profile_start = profile_begin();
+        raw.noalias() = whitening * projected.middleCols(offset, m * a);
+        profile_add(t.profile.whitening_seconds, profile_start);
+      }
       offset += m * a;
-      if (offset == projected.cols()) projected.resize(0, 0);
     } else {
       if (!source_ && !compact) raw.resize(b.rows, m * a);
       for (Index first = 0; first < m; first += t.tile) {
@@ -625,72 +903,99 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
             b.factors.middleCols(upper_start(first + i, m), m - first - i) =
                 tile.middleCols(i * (m - first) + i, m - first - i);
         } else if (compact) {
+          const auto profile_start = profile_begin();
           raw = fit.three_center(part, Matrix::Identity(a, a), t.workers);
+          profile_add(t.profile.raw_transform_seconds, profile_start);
         } else {
-          raw.middleCols(first * a, count * a).noalias() =
-              whitening * fit.three_center(part, Matrix::Identity(a, a), t.workers);
+          const auto profile_start = profile_begin();
+          const Matrix raw_tile = fit.three_center(part, Matrix::Identity(a, a), t.workers);
+          profile_add(t.profile.raw_transform_seconds, profile_start);
+          const auto whiten_start = profile_begin();
+          raw.middleCols(first * a, count * a).noalias() = whitening * raw_tile;
+          profile_add(t.profile.whitening_seconds, whiten_start);
         }
         tile.finish();
       }
     }
+    // A borrowed view keeps the batch alive through mixed terms and packing.
+    const bool borrowed = borrowed_data != nullptr;
+    const double* raw_data = borrowed ? borrowed_data : raw.size() ? raw.data() : x.data();
+    const Index raw_rows = borrowed ? aux : raw.rows();
+    const Index raw_cols = borrowed ? m * a : raw.cols();
+    const Index raw_stride = borrowed ? borrowed_stride : raw.outerStride();
+    const RawView raw_view(raw_data, raw_rows, raw_cols, Eigen::OuterStride<>(raw_stride));
     Matrix local;
     if (compact) local.resize(aux, b.cols);
     auto& transformed = compact ? local : b.factors;
-    if (!source_ && p.weak) pack_weak_factors(p, raw, x, transformed);
-    else if (!source_)
-      Eigen::Map<Matrix>(transformed.data(), raw.rows() * m, m).noalias() =
-          Eigen::Map<const Matrix>(raw.data(), raw.rows() * m, a) * x;
+    if (!source_ && b.compact) {
+      const auto profile_start = profile_begin();
+      pack_dressing_factors(p, raw_view, x, transformed, t.workers);
+      profile_add(t.profile.packing_seconds, profile_start);
+    } else if (!source_) {
+      const auto profile_start = profile_begin();
+      transform_frame(raw_view, x, transformed, t.workers);
+      profile_add(t.profile.frame_transform_seconds, profile_start);
+    }
     if (compact) {
+      const auto profile_start = profile_begin();
       b.factors.noalias() = whitening * local;
+      profile_add(t.profile.whitening_seconds, profile_start);
       // Mixed integrals use (W B)ᵀ (W A) = (Wᵀ W B)ᵀ A. Apply Wᵀ to
       // the smaller pair frame, leaving the much wider AO panel untouched.
       // The identity also holds for a rectangular rank-truncated W.
-      // Only the two occupied endpoints appear on the left of a mixed
-      // integral. The residual still reads all rows of b.factors.
       if (!p.weak) {
+        const Index r = m - n;
         for (auto i : {p.i, p.j}) {
-          const auto first = occupied_row(p, i) * m;
-          local.middleCols(first, m).noalias() =
-              whitening.transpose() * b.factors.middleCols(first, m);
+          const Index u = occupied_row(p, i);
+          if (b.compact) {
+            const Index endpoint = i == p.i ? 0 : 1;
+            local.middleCols(endpoint * n, n).noalias() =
+                whitening.transpose() * b.factors.middleCols(endpoint * n, n);
+            local.middleCols(2 * n + u * r, r).noalias() =
+                whitening.transpose() * b.factors.middleCols(2 * n + u * r, r);
+          } else {
+            local.middleCols(u * m, m).noalias() =
+                whitening.transpose() * b.factors.middleCols(u * m, m);
+          }
           if (p.i == p.j) break;
         }
       }
     }
-    if (!p.weak && id < graph.pairs.size())
-      b.cross = mixed_terms(graph, p, x, transformed, raw, source_.get(), coefficients_,
-                            compact && 2 * n <= raw.rows());
-    if (o.mixed_singles_integrals && p.i == p.j && graph.singles(p.i).id == id)
-      b.singles_linear = mixed_singles(graph, p, x, transformed, raw, source_.get(), coefficients_);
-    // Strong pairs need the full rows until both mixed terms are complete.
-    // Reuse the released transformation workspace during compression.
+    if (!p.weak && id < graph.pairs.size()) {
+      const auto profile_start = profile_begin();
+      b.cross = mixed_terms(graph, p, x, transformed, raw_view, source_.get(), coefficients_,
+                            compact && 2 * n <= raw_view.rows(), b.compact);
+      profile_add(t.profile.mixed_seconds, profile_start);
+    }
+    if (o.mixed_singles_integrals && p.i == p.j && graph.singles(p.i).id == id) {
+      const auto profile_start = profile_begin();
+      b.singles_linear = mixed_singles(graph, p, x, transformed, raw_view, source_.get(),
+                                       coefficients_, b.compact);
+      profile_add(t.profile.mixed_seconds, profile_start);
+    }
     if (b.compact && !p.weak) {
       local.resize(0, 0);
       raw.resize(0, 0);
-      b.cols = dressing_columns(n, m - n);
-      Matrix packed(b.rows, b.cols);
-      const auto i = occupied_row(p, p.i), j = occupied_row(p, p.j);
-      parallel_ranges(b.rows, t.workers, [&](Index begin, Index end, int) {
-        for (Index q = begin; q < end; ++q)
-          pack_dressing_row(Eigen::Map<const Matrix>(b.factors.row(q).data(), m, m),
-                            n, i, j, packed.row(q).data());
-      });
-      b.factors = std::move(packed);
     }
     const auto bytes = matrix_bytes(b.rows, b.cols);
     t.integral_bytes = checked_sum(t.integral_bytes, bytes);
     if (volumes_ && bytes > factor_budget) {
+      const auto profile_start = profile_begin();
       const size_t chunk = std::min(o.volume_bytes, scratch_io_block_bytes) / sizeof(double);
       for (size_t pos = 0; pos < size_t(b.factors.size()); pos += chunk) {
         const auto count = std::min(chunk, b.factors.size() - pos);
         b.locations.push_back(layout.append(array_bytes<double>(count)));
         volumes_->write(b.locations.back(), 0, b.factors.data() + pos, count);
       }
-      b.factors.resize(0, 0);
+      profile_add(t.profile.factor_write_seconds, profile_start);
+      write_buffer = std::move(b.factors);
     } else if (volumes_) {
       factor_budget -= bytes;
       t.factors.resident += bytes;
       iteration_bytes_ += bytes;
     }
+    if (projected.size() && offset == projected.cols()) projected.resize(0, 0);
+    if (joint_left && --joint_left == 0) joint_raw.resize(0, 0);
     transform.finish();
     if (domain_step && (std::next(it) == order.end() || std::next(it)->first != atoms)) {
       whitening.resize(0, 0);
@@ -699,6 +1004,7 @@ LocalStore::LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoC
     }
     status.advance();
   }
+  write_buffer.resize(0, 0);
   if (source_) source_->release_cache();
   else coefficients_.clear();
   // Estimate dressing cost once per solve. Weak pairs skip the cubic
