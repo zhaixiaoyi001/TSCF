@@ -291,6 +291,51 @@ void one_step() {
   near(result.iteration_energy, energy, 1e-12, "one-step energy");
 }
 
+// Two coupled triples keep changing while an isolated equation is frozen.
+// Retain one hot pair of generations and check each remaining disk update.
+void frozen_traffic() {
+  ScratchDirectory root(std::filesystem::temp_directory_path(), 0);
+  DlpnoCcsdTOptions o;
+  o.ccsd.scratch_directory = root.path();
+  o.max_iterations = 4;
+  o.t_cut_iter = 1e-10;
+  o.residual_convergence = 1e-12;
+  DlpnoCcsdTResult result;
+  auto& fock = result.ccsd.mp2.occupied_fock;
+  fock = -Matrix::Identity(7, 7);
+  fock(0, 3) = fock(3, 0) = 0.2;
+  std::vector<Triple> triples(3);
+  triples[0].key = {0, 1, 2};
+  triples[1].key = {1, 2, 3};
+  triples[2].key = {4, 5, 6};
+  triples[0].neighbors = triples[1].neighbors = {0, 1, 2, 3};
+  triples[2].neighbors = {4, 5, 6};
+  for (auto& p : triples) {
+    p.coefficients = Matrix::Ones(1, 1);
+    p.energies = Vector::Ones(1);
+    p.occupied_sum = -3;
+  }
+  TriplesPlan plan{};
+  plan.spill_t = true;
+  plan.disk_bytes = 12 * sizeof(double);
+  plan.hot_bytes = 2 * sizeof(double);
+  TripleStore store(o.ccsd, plan.disk_bytes);
+  std::vector<TripleState> state(3);
+  const auto order = prepare_triple_storage(triples, state, fock, 0, store, plan, result.timing);
+  for (auto& s : state) {
+    store.put(s.w, Matrix::Constant(1, 1, -6));
+    store.put(s.v, Matrix::Ones(1, 1));
+    store.put(s.amplitudes[0], Matrix::Ones(1, 1));
+  }
+  iterate_triples(triples, state, store, 2, o, result, {}, 0, plan.disk_bytes, 0, order);
+  store.report(result.timing);
+  check(result.iterations == 4 && result.timing.amplitudes.resident == plan.hot_bytes &&
+        result.timing.amplitudes.written == 6 * sizeof(double),
+        "four cold and two frozen T3 writes");
+  check(result.timing.numerators.read == 20 * sizeof(double),
+        "frozen equation reuses energy until final residual verification");
+}
+
 // Tests the strict cumulative cutoff, stable ties and the zero limit.
 void classify() {
   std::vector<Triple> triples(20);
@@ -450,6 +495,9 @@ void storage(const Molecule& water, const RhfResult& hf) {
         if (disk) {
           check(r.timing.amplitudes.hits && r.timing.amplitudes.disk &&
                 r.timing.numerators.disk, "cached Jacobi generations");
+          check(r.timing.amplitudes.resident == r.timing.amplitudes.logical &&
+                !r.timing.amplitudes.read && !r.timing.amplitudes.written,
+                "hot T3 generations never make a disk round trip");
           check(r.timing.amplitudes.read + r.timing.numerators.read == r.timing.bytes_read &&
                 r.timing.amplitudes.written + r.timing.numerators.written == r.timing.bytes_written,
                 "only persistent triples traffic");
@@ -472,8 +520,24 @@ void storage(const Molecule& water, const RhfResult& hf) {
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "RI cache requires");
   limited.ccsd.mp2.memory_bytes = 4900000;
   const auto reduced = run_dlpno_ccsd_t(ao, hf, limited);
-  check(reduced.converged && reduced.ccsd.timing.workers == 4 && reduced.ccsd.timing.volumes && fs::is_empty(root.path()),
-        "automatic RI spill and cleanup");
+  const auto& cc = reduced.ccsd.timing;
+  check(reduced.converged && cc.workers == 4 && cc.ao.disk && !cc.volumes &&
+        cc.factors.resident == cc.factors.logical && !cc.bytes_read && !cc.bytes_written &&
+        cc.workspace_bytes <= limited.ccsd.mp2.memory_bytes && fs::is_empty(root.path()),
+        "compact resident CC factors with automatic AO spill");
+  limited.ccsd.mp2.memory_bytes = 4700000;
+  const auto mixed_cc = run_dlpno_ccsd_t(ao, hf, limited);
+  const auto& spilled = mixed_cc.ccsd.timing;
+  const auto& factors = spilled.factors;
+  check(mixed_cc.converged && spilled.volumes && spilled.workers == 4 &&
+        factors.resident && factors.resident < factors.logical &&
+        factors.read == factors.written + (mixed_cc.ccsd.iterations - 1) *
+            (factors.logical - factors.resident) &&
+        spilled.workspace_bytes <= limited.ccsd.mp2.memory_bytes && fs::is_empty(root.path()),
+        "only nonresident pairs are reread after the initial fill");
+  near(*mixed_cc.corrected_energy, *reduced.corrected_energy, 1e-10, "mixed CC storage energy");
+  check(mixed_cc.ccsd.iterations == reduced.ccsd.iterations &&
+        mixed_cc.iterations == reduced.iterations, "mixed storage convergence");
   limited.ccsd.mp2.storage = DlpnoStorageMode::memory;
   rejects([&] { run_dlpno_ccsd_t(ao, hf, limited); }, "available");
   limited.ccsd.force_disk = true;
@@ -562,6 +626,7 @@ int main() {
   presets();
   ordered_sum();
   one_step();
+  frozen_traffic();
   classify();
   const double x = 1.429936713982118, y = 1.1071752995432071;
   Molecule water{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};

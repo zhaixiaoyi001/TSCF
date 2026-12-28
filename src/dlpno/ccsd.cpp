@@ -203,11 +203,11 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
   mp2.storage = options.storage_mode();
   mp2.scratch_directory = options.scratch_directory;
   mp2.volume_bytes = options.volume_bytes;
-  const double start = omp_get_wtime();
+  const double start = steady_seconds();
   std::unique_ptr<CorrelationIntegrals> fit;
   MetricCache metrics;
   result.mp2 = detail::local_mp2(ao, ref, mp2, progress, triples, &fit, &metrics);
-  const double prepared = omp_get_wtime();
+  const double prepared = steady_seconds();
   timing.mp2_seconds = prepared - start;
   if (result.mp2.converged && !result.mp2.cc_pairs.empty()) {
     const detail::ScopedThreads threads(ao.threads());
@@ -220,10 +220,14 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
     if (triples) triples->fit = std::move(fit);
     else fit.reset();  // The final AO access was in LocalStore construction.
     const detail::ScopedThreads team(timing.workers);
-    const double built = omp_get_wtime();
+    auto workspace = store.iteration_bytes() - released;
+    if (options.max_iterations > 1)
+      workspace += store.cache_factors(mp2.memory_bytes - workspace, timing);
+    timing.workspace_bytes = std::max(timing.workspace_bytes, workspace);
+    const double built = steady_seconds();
     timing.integral_seconds = built - prepared;
-    const auto memory = checked_sum(rhf_reference_bytes(ao, ref), store.iteration_bytes() - released);
-    const auto disk = checked_sum(triples ? disk_bytes(timing.ao) : 0, disk_bytes(timing.factors));
+    const auto memory = checked_sum(rhf_reference_bytes(ao, ref), workspace);
+    const auto disk = checked_sum(triples ? disk_bytes(timing.ao) : 0, timing.factors.written);
     Step setup(progress, "Local CC amplitude initialization", memory, disk);
     const auto gaps = initialize(graph, result, options.denominator_threshold);
     setup.finish();
@@ -237,7 +241,7 @@ DlpnoCcsdResult detail::local_ccsd(const AoIntegrals& ao, const RhfResult& ref,
             size_t(p.i), size_t(p.j), energy, energy, p.paos.size(), p.fitting_atoms.size(),
             size_t(p.energies.size())});
       }
-    timing.iteration_seconds = omp_get_wtime() - built;
+    timing.iteration_seconds = steady_seconds() - built;
     store.report(timing);
     if (triples && mp2.weak_pairs == DlpnoWeakPairMode::energy_only) {
       auto& mp = result.mp2;

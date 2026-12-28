@@ -196,7 +196,10 @@ struct Preparation {
                                                checked_product(occupied, block.width)));
       require_projection();
     }
-    const auto peak = checked_sum(base, checked_sum(bytes, staging));
+    const auto panel = checked_product(2 * size_t(ao.threads()), array_bytes<double>(triangular_size(a)));
+    const auto before = provider.cache_bytes();
+    const auto growth = provider.grow_ao(std::min(panel, budget - bytes - staging));
+    const auto peak = checked_sum(base + growth, checked_sum(bytes, staging));
     Step step(progress, "Shared occupied-PAO RI projection",
               checked_sum(rhf_reference_bytes(ao, ref), peak), disk_bytes(provider.ao_stats()));
     const Matrix normalized = ref.coefficients.rightCols(orbitals.paos.rows()) * orbitals.paos;
@@ -211,6 +214,11 @@ struct Preparation {
           normalized(Eigen::placeholders::all, paos), ao.threads());
     }
     timing.pair_cache_seconds = step.finish();
+    // The next passes consume the projection, so return the read buffers.
+    if (growth) {
+      while (provider.shrink_ao()) {}
+      base = checked_sum(base - before, provider.cache_bytes());
+    }
     timing.pair_cache_bytes = projection_bytes = bytes;
     timing.transform_bytes = std::max(timing.transform_bytes, peak);
   }
@@ -842,7 +850,7 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
     // still be needed to distinguish weak pairs from strong ones.
     if (options.prepare_cc && (options.t_cut_pairs_mp2 > 0 ||
         (options.classify_coarse_pairs && options.t_cut_pairs > 0))) {
-      const double start = omp_get_wtime();
+      const double start = steady_seconds();
       const auto coarse = prep.pass(data, candidates, true);
       if (options.classify_coarse_pairs) coarse_weak.resize(triangular_size(n));
       candidates.clear();
@@ -856,17 +864,17 @@ DlpnoMp2Result detail::local_mp2(const AoIntegrals& ao, const RhfResult& ref,
         if (options.classify_coarse_pairs)
           coarse_weak[pair_slot(p.i, p.j)] = below_pair_cutoff(p, options.t_cut_pairs, options);
       }
-      timing.screening_seconds = omp_get_wtime() - start;
+      timing.screening_seconds = steady_seconds() - start;
     }
     if (!screened.empty()) {
       candidates.clear();
       for (Index j = 0; j < n; ++j)
         for (Index i = 0; i <= j; ++i) candidates.push_back({i, j});
     }
-    const double construction_start = omp_get_wtime();
+    const double construction_start = steady_seconds();
     pairs = prep.pass(data, candidates, false);
     if (metrics) timing.metric_cache_bytes = metrics->bytes();
-    timing.construction_seconds = omp_get_wtime() - construction_start;
+    timing.construction_seconds = steady_seconds() - construction_start;
     timing.ao = provider->ao_stats();
     timing.cache_bytes = provider->cache_bytes();
     base = prep.base;

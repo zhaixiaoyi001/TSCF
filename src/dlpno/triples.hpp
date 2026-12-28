@@ -43,9 +43,7 @@ class TripleStore {
   // Creates a private scratch directory only when disk_bytes is nonzero.
   TripleStore(const DlpnoCcsdOptions& options, size_t disk_bytes, bool spill_t = true);
   // Reserves a split disk block or defers RAM allocation to the first write.
-  void reserve(TripleBlock& block, size_t bytes, bool amplitude = false);
-  // True when the Jacobi generations have disk backing.
-  bool disk_amplitudes() const { return bool(dynamic_); }
+  void reserve(TripleBlock& block, size_t bytes, bool amplitude = false, bool resident = false);
   // Replaces the block contents, consuming a temporary matrix.
   void put(TripleBlock& block, Matrix data);
   // Borrows the resident block or loads the specified shape into buffer.
@@ -71,7 +69,8 @@ struct TripleNeighbor {
 // Retained only for the coupled solve. The last two blocks alternate roles.
 struct TripleState {
   TripleBlock w, v, amplitudes[2];
-  std::vector<TripleNeighbor> accesses;  // Populated only for disk T3.
+  std::vector<TripleNeighbor> accesses;
+  bool indexed = false;
 };
 
 struct TriplesPlan {
@@ -81,6 +80,13 @@ struct TriplesPlan {
   bool spill_t, reuse;
   size_t iteration_bytes = 0;  // Excludes transient transformation panels.
 };
+
+// Indexes the Jacobi substitutions and reserves both generations of the
+// most reused amplitudes together, before T0 writes any scratch blocks.
+// Returns the traversal order for the solver and records actual residency.
+std::vector<size_t> prepare_triple_storage(const std::vector<Triple>& triples,
+    std::vector<TripleState>& state, const Matrix& fock, double cutoff, TripleStore& store,
+    const TriplesPlan& plan, DlpnoTriplesTiming& timing);
 
 // Returns the packed integral size for a tile of a given triple.
 size_t integral_bytes(size_t rank, size_t neighbors, size_t width);
@@ -132,6 +138,7 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& options,
                      DlpnoCcsdTResult& result, const ProgressCallback& progress,
-                     size_t memory = 0, size_t disk = 0, size_t overlap_budget = 0);
+                     size_t memory = 0, size_t disk = 0, size_t overlap_budget = 0,
+                     const std::vector<size_t>& order = {});
 
 }  // namespace tscf::detail

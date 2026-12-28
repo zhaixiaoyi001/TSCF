@@ -5,6 +5,7 @@
 #include "basis_data.hpp"
 #include "integral_memory.hpp"
 #include "common/array_size.hpp"
+#include "common/step.hpp"
 #include "runtime/dynamic.hpp"
 
 #include <libint2.hpp>
@@ -16,6 +17,24 @@
 namespace tscf::detail {
 using Eigen::Index;
 namespace {
+
+// Restores the lower triangle with contiguous copies. Transpose small tiles
+// while both sides fit in cache, avoiding a full-height strided column store.
+void unpack_ao(const double* data, Eigen::Ref<Matrix> slice) {
+  constexpr Index tile = 32;
+  const auto n = slice.rows();
+  for (Index i = 0; i < n; ++i) {
+    std::copy_n(data, i + 1, slice.row(i).data());
+    data += i + 1;
+  }
+  for (Index i = 0; i < n; i += tile) {
+    const Index count = std::min(tile, n - i);
+    for (Index j = 0; j < i; j += tile)
+      slice.block(j, i, tile, count).noalias() = slice.block(i, j, count, tile).transpose();
+    for (Index j = i; j < i + count; ++j)
+      for (Index k = i; k < j; ++k) slice(k, j) = slice(j, k);
+  }
+}
 
 // Evaluates selected auxiliary shells with thread-private Libint engines.
 // The caller consumes each shell's blocks synchronously via visit().
@@ -143,9 +162,9 @@ FitMetric RiIntegrals::factor(int workers, const ProgressCallback& progress) {
     cached.seconds = 0;
     return cached;
   }
-  const auto start = omp_get_wtime();
+  const auto start = steady_seconds();
   whitening = whiten_metric(metric(workers), cutoff, info);
-  info.seconds = omp_get_wtime() - start;
+  info.seconds = steady_seconds() - start;
   if (progress) progress(info);
   return info;
 }
@@ -164,40 +183,36 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     const bool expand = keep_ao && occ.cols() == occ.rows() && occ.isIdentity(0);
     // Restore one symmetric AO slice per worker. The same packed rows serve
     // all fitting domains, including noncontiguous auxiliary shell lists.
-    const auto contract = [&](size_t first, size_t count, const Matrix& packed, Index origin) {
-      parallel_ranges(count, workers, [&](auto begin, auto end, int) {
+    const auto contract = [&](size_t first, const std::vector<const double*>& panel) {
+      parallel_ranges(panel.size(), workers, [&](auto begin, auto end, int) {
         const Index n = occ.rows();
-        Matrix slice(n, n), half(occ.cols(), n);
-        for (auto q = first + begin; q < first + end; ++q) {
-          const double* data = packed.row(selected[q] - origin).data();
-          for (Index i = 0; i < n; ++i) {
-            slice.row(i).head(i + 1) = Eigen::Map<const Eigen::RowVectorXd>(data, i + 1);
-            slice.col(i).head(i) = slice.row(i).head(i).transpose();
-            data += i + 1;
-          }
-          Eigen::Map<Matrix> out(b.row(q).data(), occ.cols(), virt.cols());
+        Matrix slice, half;
+        if (!expand) slice.resize(n, n);
+        if (!keep_ao) half.resize(occ.cols(), n);
+        for (auto q = begin; q < end; ++q) {
+          Eigen::Map<Matrix> out(b.row(first + q).data(), occ.cols(), virt.cols());
           if (expand) {
-            out = slice;
-            continue;
+            unpack_ao(panel[q], out);
+          } else {
+            unpack_ao(panel[q], slice);
+            if (keep_ao) out.noalias() = occ.transpose() * slice;
+            else {
+              half.noalias() = occ.transpose() * slice;
+              out.noalias() = half * virt;
+            }
           }
-          half.noalias() = occ.transpose() * slice;
-          if (keep_ao) out = half;
-          else out.noalias() = half * virt;
+          if (!out.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
         }
       });
     };
     if (packed_ao.size()) {
-      contract(0, selected.size(), packed_ao, 0);
+      std::vector<const double*> panel;
+      panel.reserve(selected.size());
+      for (auto q : selected) panel.push_back(packed_ao.row(q).data());
+      contract(0, panel);
     } else {
-      for (size_t first = 0; first < selected.size();) {
-        const auto& block = packed_rows->load(packed_rows->index.at(selected[first]));
-        size_t end = first + 1;
-        while (end < selected.size() && size_t(selected[end]) < block.first + block.count) ++end;
-        contract(first, end - first, block.data, block.first);
-        first = end;
-      }
+      packed_rows->panels(selected, contract);
     }
-    if (!b.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
     return b;
   }
   const auto& bf = ao.shell2bf();

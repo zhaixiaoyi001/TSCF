@@ -158,7 +158,7 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
                     const std::vector<Triple>& triples, const DlpnoCcsdTOptions& options,
                     size_t& base, DlpnoTriplesTiming& timing,
                     const ProgressCallback& progress, size_t reference) {
-  const double start = omp_get_wtime();
+  const double start = steady_seconds();
   auto& fit = *prep.fit;
   const auto& o = prep.orbitals;
   auto& cache = prep.orbital_cache;
@@ -216,6 +216,10 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
     if (!shrink()) require_workspace(peak, budget, workers, "LMO/PAO cache");
   }
   selection.finish();
+  // The CC iterations released the AO read cache. Restore enough rows to
+  // keep the projection team busy, bounded by the atom-by-atom peak above.
+  const auto panel = checked_product(2 * size_t(workers), array_bytes<double>(triangular_size(a)));
+  peak += fit.grow_ao(std::min(panel, budget - peak));
   const auto disk = disk_bytes(fit.ao_stats());
   if (progress) progress(MemoryEstimate{MemoryStage::dlpno_triples, reference, peak, disk});
   Step projection(progress, "LMO/PAO projection", checked_sum(reference, peak), disk);
@@ -242,7 +246,7 @@ void cache_orbitals(TriplesPreparation& prep, const RhfResult& ref, int workers,
   base = checked_sum(base, checked_sum(fit.cache_bytes(), bytes));
   timing.orbital_cache_bytes = bytes;
   projection.finish();
-  timing.orbital_cache_seconds = omp_get_wtime() - start;
+  timing.orbital_cache_seconds = steady_seconds() - start;
   timing.workspace_bytes = peak;
   timing.workers = workers;
 }
@@ -264,14 +268,14 @@ struct Pass {
   // A different domain releases it before starting another solve.
   Indices cached_paos{};
   PaoDomain cached_domain{};
-  // Refined and coupled passes have identical fitting selections. Only
-  // retain a unique factor when the intervening TNO solve has room for it.
-  Matrix whitening{};
+  // Refined and coupled passes have identical fitting selections. Consume
+  // each retained factor once in the coupled pass, in fitting-domain order.
+  MetricCache metrics{};
 
   // Builds and evaluates all surviving triples at the selected thresholds.
   void run(std::vector<Triple>& triples, TnoSpace& ranks, Stage stage,
            size_t first = 0, size_t limit = SIZE_MAX) {
-    const auto start = omp_get_wtime();
+    const auto start = steady_seconds();
     const bool pre = stage == Stage::preliminary, coupled = stage == Stage::coupled;
     limit = std::min(limit, triples.size());
     if (first >= limit) return;
@@ -283,7 +287,7 @@ struct Pass {
     const double doi = pre ? o.t_cut_do_pre : o.t_cut_do;
     const auto reference = rhf_reference_bytes(ao, ref);
     const std::string name = pre ? "Preliminary (T0)" : coupled ? "Local (T)" : "Refined (T0)";
-    const auto carried = array_bytes<double>(whitening.size());
+    const auto carried = metrics.bytes();
     size_t base = checked_sum(resident, carried);
     Step selection_step(progress, name + " domain selection", checked_sum(reference, base));
     const auto selection = select_domains(prep.locality, doi, pre ? o.t_cut_mkn_pre : o.t_cut_mkn);
@@ -292,7 +296,8 @@ struct Pass {
     // The 32 AO squares in resident_bytes include 12 shared, four for
     // optional pair densities and 16 for the first eigensolver and output.
     const auto scratch = checked_product(16 * (workers - 1), matrix_bytes(a, a));
-    size_t factor_budget = 0;
+    const bool save_metrics = ri && stage == Stage::refined && o.mode == DlpnoTriplesMode::iterative;
+    size_t coupled_output = 0;
     std::map<Indices, std::vector<size_t>> groups, domains;
     size_t keys = 0;
     for (size_t z = first; z < limit; ++z) {
@@ -304,11 +309,17 @@ struct Pass {
       auto& slots = domains[paos];
       if (slots.empty()) keys = checked_sum(keys, array_bytes<Index>(paos.size()));
       slots.push_back(z);
+      // The coupled pass can retain more TNOs. Bound its output by every
+      // PAO span before letting optional metrics survive the next solve.
+      if (save_metrics)
+        coupled_output = checked_sum(coupled_output,
+            matrix_bytes(1 + orbitals.paos.rows() + paos.size(), paos.size()));
       if (ri) p.paos = std::move(paos);
       require_workspace(checked_sum(base, checked_sum(keys, scratch)), budget, ao.threads(), "TNO domains");
     }
     // Solve each distinct PAO span once. Limit the number of live domains
     // to the team size, then distribute even a single shared domain's triples.
+    const auto tno_base = checked_sum(base, checked_sum(keys, scratch));
     selection_step.finish();
     size_t batch_id = 0, domain_id = 0;
     const bool reuse = domains.size() == 1 && cached_paos == domains.begin()->first &&
@@ -331,11 +342,6 @@ struct Pass {
       for (const auto& [z, d] : tasks)
         upper = checked_sum(upper, matrix_bytes(1 + orbitals.paos.rows() + triples[z].paos.size(),
                                                inputs[d]->size()));
-      // In the single-domain case upper also bounds the next pass, even
-      // when the coupled cutoff keeps more TNOs than the refined cutoff.
-      if (stage == Stage::refined && o.mode == DlpnoTriplesMode::iterative &&
-          ri && groups.size() == 1 && domains.size() == 1 && upper < budget)
-        factor_budget = budget - upper;
       const auto estimate = checked_sum(reference, upper);
       Step batch(progress, name + " TNO batch " + std::to_string(++batch_id), estimate);
       std::vector<double> seconds(inputs.size());
@@ -346,14 +352,16 @@ struct Pass {
         if (progress) progress(DlpnoStep{labels.back(), estimate, 0, {}});
       }
       std::vector<PaoDomain> solved(inputs.size());
-      parallel_dynamic(inputs.size(), workers, [&](size_t i, int) {
-        const auto begin = omp_get_wtime();
+      const auto solve = [&](size_t i, int) {
+        const auto begin = steady_seconds();
         if (reuse) solved[i] = std::move(cached_domain);
         else solved[i] = solve_domain(ref, orbitals, *inputs[i], false);
-        seconds[i] = omp_get_wtime() - begin;
+        seconds[i] = steady_seconds() - begin;
         if (!doi && solved[i].energies.size() != orbitals.paos.rows())
           throw std::runtime_error("Incomplete triples PAO span");
-      });
+      };
+      if (inputs.size() == 1) solve(0, 0);
+      else parallel_dynamic(inputs.size(), workers, solve);
       if (progress)
         for (size_t i = 0; i < inputs.size(); ++i)
           progress(DlpnoStep{labels[i], estimate, 0, seconds[i]});
@@ -391,12 +399,27 @@ struct Pass {
       ranks.total_rank += rank;
       ++ranks.triples;
     }
-    profile.tno_seconds += omp_get_wtime() - start;
+    profile.tno_seconds += steady_seconds() - start;
     profile.groups += groups.size();
     if (progress) progress(TriplesDispatch{stage, limit - first, groups.size()});
     auto& fit = *prep.fit;
-    // plan_triples includes the active metric factor in its own estimate.
-    const auto plan = plan_triples(ao, o.ccsd, triples, base - carried, fit, coupled, groups.size());
+    // Optional factors must fit alongside the current plan, and cannot
+    // force a smaller contraction batch or a spill of coupled amplitudes.
+    auto plan = plan_triples(ao, o.ccsd, triples, base - carried, fit, coupled, groups.size());
+    metrics.trim(budget - plan.bytes);
+    plan.bytes += metrics.bytes();
+    size_t factor_budget = 0;
+    if (save_metrics) {
+      const auto next_tno = checked_sum(tno_base, coupled_output);
+      const auto spare = budget - std::min(budget, std::max(next_tno, plan.bytes));
+      for (const auto& group : groups) {
+        if (factor_budget == spare) break;
+        const auto q = fit.select(group.first);
+        const auto bytes = MetricCache::entry_bytes(group.first, checked_product(q, q));
+        factor_budget += std::min(bytes, spare - factor_budget);
+      }
+      plan.bytes += factor_budget;
+    }
     if (!timing.tile || plan.bytes >= timing.workspace_bytes) {
       timing.workspace_bytes = std::max(timing.workspace_bytes, plan.bytes);
       timing.workers = plan.workers;
@@ -412,21 +435,14 @@ struct Pass {
     if (progress) progress(MemoryEstimate{MemoryStage::dlpno_triples, reference,
                                           std::max(plan.bytes, tno_peak), plan.disk_bytes});
     std::vector<TripleState> state(coupled ? triples.size() : 0);
+    std::vector<size_t> order;
     if (coupled) {
       for (auto* stats : {&timing.numerators, &timing.amplitudes}) {
         stats->logical = plan.persistent / 2;
         stats->automatic = o.ccsd.storage_mode() == DlpnoStorageMode::automatic;
       }
-      timing.numerators.resident = plan.disk_bytes ? 0 : plan.persistent / 2;
-      timing.amplitudes.resident = plan.spill_t ? plan.hot_bytes : plan.persistent / 2;
-      for (size_t z = first; z < limit; ++z) {
-        const size_t r = triples[z].energies.size();
-        const auto bytes = matrix_bytes(r, checked_product(r, r));
-        auto& s = state[z];
-        store.reserve(s.w, bytes);
-        store.reserve(s.v, bytes);
-        for (auto& block : s.amplitudes) store.reserve(block, bytes, true);
-      }
+      order = prepare_triple_storage(triples, state, cc.mp2.occupied_fock, o.f_cut_t,
+                                     store, plan, timing);
     }
     const Matrix virt = ri ? Matrix{} : Matrix(ref.coefficients.rightCols(orbitals.paos.rows()));
     std::unique_ptr<AoPairSource> source;
@@ -454,14 +470,14 @@ struct Pass {
         fits.push_back(&atoms);
       }
       std::vector<Matrix> factors(fits.size());
-      if (whitening.size()) {
-        factors.front() = std::move(whitening);
-      } else if (ri) {
+      if (ri) {
         Step domain(progress, name + " fitting batch " + std::to_string(batch_id),
                     memory, plan.disk_bytes);
+        size_t hits = 0;
         factors = factor_domains(fit, fits, o.ccsd.mp2.integrals.metric_cutoff,
-                                 plan.workers, progress);
-        profile.metric_seconds += domain.finish();
+                                 plan.workers, progress, coupled ? &metrics : nullptr, &hits);
+        const auto seconds = domain.finish();
+        if (hits < fits.size()) profile.metric_seconds += seconds;
       }
       Step contractions(progress, name + " transformation and contraction", memory, plan.disk_bytes);
       // Start expensive TNO spaces early. Results and energies are still
@@ -477,8 +493,10 @@ struct Pass {
                      plan.reuse, coupled ? &state[z] : nullptr);
       });
       contractions.finish();
-      if (factor_budget && array_bytes<double>(factors.front().size()) <= factor_budget)
-        whitening = std::move(factors.front());
+      if (factor_budget)
+        for (size_t i = 0; i < factors.size(); ++i)
+          if (MetricCache::entry_bytes(*fits[i], factors[i].size()) <= factor_budget - metrics.bytes())
+            metrics.save(*fits[i], std::move(factors[i]));
       batch.finish();
       status.advance(tasks.size());
     }
@@ -490,7 +508,7 @@ struct Pass {
     source.reset();
     if (coupled) {
       for (const auto& p : triples) result.iteration_t0_energy += p.energy;
-      const double built = omp_get_wtime();
+      const double built = steady_seconds();
       timing.setup_seconds = built - start;
       if (progress) progress(result.space);
       // Transformation panels are gone. Reuse their allowance without
@@ -499,9 +517,9 @@ struct Pass {
       const auto iteration_memory = checked_sum(reference, plan.bytes);
       Step solver(progress, "Local (T) amplitude solver", iteration_memory, plan.disk_bytes);
       iterate_triples(triples, state, store, plan.workers, o, result, progress,
-                      iteration_memory, plan.disk_bytes, spare);
+                      iteration_memory, plan.disk_bytes, spare, order);
       solver.finish();
-      timing.iteration_seconds = omp_get_wtime() - built;
+      timing.iteration_seconds = steady_seconds() - built;
     }
     store.report(timing);
     for (size_t z = first; z < limit; ++z) {
@@ -524,7 +542,9 @@ DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& ref,
   prep.need_doi = o.t_cut_do || (o.t_cut_triples_weak && o.t_cut_do_pre);
   result.ccsd = detail::local_ccsd(ao, ref, o.ccsd, progress, &prep);
   if (!result.ccsd.converged) return result;
-  const detail::ScopedThreads serial(1);
+  // Independent tasks use single-threaded BLAS inside parallel_dynamic.
+  // Leave caller-side PAO products and singleton solves the full team.
+  const detail::ScopedThreads threads(ao.threads());
   const detail::PairGraph graph(result.ccsd.mp2);
   size_t base = resident_bytes(result.ccsd, ref.coefficients.rows(), prep.bytes());
   const auto cache = prep.fit ? prep.fit->cache_bytes() : 0;
@@ -572,7 +592,7 @@ DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& ref,
   density_step.finish();
   Pass pass{ao, ref, o, progress, graph, prep, result, base, densities};
   if (o.t_cut_triples_weak) {
-    const auto start = omp_get_wtime();
+    const auto start = steady_seconds();
     auto& timing = result.timing;
     // Sample evenly across the ordered graph. If fewer than one in four
     // would be screened, refine everything, including the sampled triples.
@@ -601,12 +621,12 @@ DlpnoCcsdTResult run_dlpno_ccsd_t(const AoIntegrals& ao, const RhfResult& ref,
       };
       triples.erase(std::remove_if(triples.begin(), triples.end(), screened), triples.end());
     }
-    result.timing.pre_seconds = omp_get_wtime() - start;
+    result.timing.pre_seconds = steady_seconds() - start;
   }
-  const auto start = omp_get_wtime();
+  const auto start = steady_seconds();
   pass.run(triples, result.space.refined, Pass::Stage::refined);
   for (const auto& p : triples) result.refined_energy += p.energy;
-  result.timing.refined_seconds = omp_get_wtime() - start;
+  result.timing.refined_seconds = steady_seconds() - start;
   if (o.mode == DlpnoTriplesMode::iterative && !triples.empty()) {
     detail::classify_triples(triples, result.space);
     pass.run(triples, result.space.iterative, Pass::Stage::coupled);

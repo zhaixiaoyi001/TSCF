@@ -1,10 +1,10 @@
 // Four-center and RI transformations into a single triple's TNOs, followed
 // by the simultaneous occupied/virtual permutations for the T0 numerators.
 #include "triples.hpp"
+#include "common/step.hpp"
 
 #include <algorithm>
 #include <cmath>
-#include <omp.h>
 
 namespace tscf::detail {
 namespace {
@@ -199,7 +199,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
                   TriplesProfile& profile, RiPanels& scratch, Index tile, TripleStore& store,
                   bool reuse, TripleState* state) {
   const Index r = p.energies.size(), n = p.neighbors.size(), a = occupied.rows();
-  const double start = omp_get_wtime();
+  const double start = steady_seconds();
   Matrix x, y;
   if (source) {
     x.resize(a, 3 + r);
@@ -211,7 +211,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
   } else if (tile < r) {
     throw std::logic_error("RI triples require a complete integral block");
   }
-  double transforms = omp_get_wtime() - start;
+  double transforms = steady_seconds() - start;
   Matrix w = Matrix::Zero(r, r * r), v = w;
   std::array<Vector, 3> singles;
   std::array<Matrix, 3> panels;
@@ -221,10 +221,10 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
   }
   for (Index first = 0; first < r; first += tile) {
     const auto width = std::min(tile, r - first);
-    const double begin = omp_get_wtime();
+    const double begin = steady_seconds();
     const Matrix g = source ? transform(x.leftCols(3), y.middleCols(n + first, width), x, y, *source)
                             : project_ri(p, cache, whitening, scratch);
-    transforms += omp_get_wtime() - begin;
+    transforms += steady_seconds() - begin;
     for (int k = 0; k < 3; ++k) {
       const auto l = p.key[k];
       auto& tmk = panels[reuse ? k : 0];
@@ -263,7 +263,7 @@ void build_triple(Triple& p, const PairGraph& graph, const DlpnoCcsdResult& cc,
     store.put(state->v, std::move(v));
     store.put(state->amplitudes[0], std::move(t));
   } else p.energy = contract_energy(p.key, v, amplitude);
-  profile.contraction_worker_seconds += omp_get_wtime() - start - transforms;
+  profile.contraction_worker_seconds += steady_seconds() - start - transforms;
 }
 
 }  // namespace tscf::detail

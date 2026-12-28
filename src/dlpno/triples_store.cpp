@@ -16,9 +16,9 @@ TripleStore::TripleStore(const DlpnoCcsdOptions& o, size_t bytes, bool spill_t)
   }
 }
 
-void TripleStore::reserve(TripleBlock& block, size_t bytes, bool amplitude) {
+void TripleStore::reserve(TripleBlock& block, size_t bytes, bool amplitude, bool resident) {
   block.amplitude = amplitude;
-  if (!volumes_ || (amplitude && !dynamic_)) return;
+  if (resident || !volumes_ || (amplitude && !dynamic_)) return;
   while (bytes) {
     const auto count = std::min(bytes, chunk_);
     block.locations.push_back((amplitude ? generations_ : layout_).append(count));
@@ -40,14 +40,11 @@ void TripleStore::put(TripleBlock& block, Matrix data) {
 }
 
 const Matrix& TripleStore::get(const TripleBlock& block, Matrix& buffer, Index rows, Index cols) {
-  if (block.locations.empty()) return block.data;
-  if (block.amplitude) {
-    if (block.data.size()) {
-      ++hits_;
-      return block.data;
-    }
-    ++misses_;
+  if (block.locations.empty()) {
+    if (block.amplitude && dynamic_) ++hits_;
+    return block.data;
   }
+  if (block.amplitude) ++misses_;
   buffer.resize(rows, cols);
   double* ptr = buffer.data();
   auto& stream = block.amplitude ? dynamic_ : volumes_;
@@ -122,7 +119,7 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
     plan.spill_t = tier == 2;
     size_t fixed = checked_sum(base, persistent - plan.disk_bytes);
     if (coupled) fixed = checked_sum(fixed, checked_product(768, triples.size()));
-    if (plan.spill_t)
+    if (coupled)
       for (const auto& p : triples)
         fixed = checked_sum(fixed, array_bytes<TripleNeighbor>(checked_product(3, p.neighbors.size())));
     if (tier) fixed = checked_sum(fixed, checked_product(128, plan.disk_bytes / sizeof(double) / chunk));
@@ -171,8 +168,10 @@ TriplesPlan plan_triples(const AoIntegrals& ao, const DlpnoCcsdOptions& o,
           plan.eri_bytes = eri_cache_bytes(a, o.mp2.memory_bytes - plan.bytes);
           plan.bytes += plan.eri_bytes;
         }
-        if (plan.spill_t) {
-          plan.hot_bytes = std::min(persistent / 4, o.mp2.memory_bytes - plan.bytes);
+        if (tier) {
+          // Tier 2 caches both Jacobi generations. Tier 1 already has
+          // resident amplitudes and can keep some immutable W/V pairs.
+          plan.hot_bytes = std::min(persistent / 2, o.mp2.memory_bytes - plan.bytes);
           plan.bytes += plan.hot_bytes;
         }
         if (aux) {

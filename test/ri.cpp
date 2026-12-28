@@ -98,6 +98,59 @@ void metric_failures() {
   rejects([&] { whiten_metric(v, 1e-12, info); });
 }
 
+// Separates shell generation, volume transfers and row-panel concurrency.
+// Exercise large logical offsets without allocating a multi-GiB file.
+void packed_panels() {
+  using namespace tscf::detail;
+  PackedRows layout;
+  layout.row = array_bytes<double>(triangular_size(1953));
+  layout.volume = scratch_volume_bytes;
+  const auto boundary = layout.volume / layout.row;
+  const auto first = boundary - 1;
+  size_t transferred = 0, pieces = 0;
+  layout.fragments({first, 6, {}, {}}, [&](ScratchBlock part, size_t offset) {
+    check(part.size <= scratch_io_block_bytes && part.offset + part.size <= layout.volume &&
+          offset * sizeof(double) == transferred &&
+          part.volume * layout.volume + part.offset == first * layout.row + transferred,
+          "32 MiB transfer and 4 GiB volume boundaries");
+    transferred += part.size;
+    ++pieces;
+  });
+  check(pieces >= 3 && transferred == 6 * layout.row, "complete split range");
+
+  ScratchDirectory root(std::filesystem::temp_directory_path(), 0);
+  PackedRows rows;
+  rows.offsets = {0, 12, 16};
+  rows.partition(2);
+  rows.root = root.path();
+  rows.row = sizeof(double);
+  rows.volume = 3 * rows.row;
+  rows.stats.logical = 16 * rows.row;
+  rows.open();
+  const std::vector<Index> shells{0, 1, 12, 15, 16};
+  size_t generated = 0;
+  for (size_t begin = 0; begin < 16;) {
+    const auto end = PackedRows::panel_end(shells, begin, 12);
+    check(end == (begin ? 16 : 12), "11-row shell generated in one panel");
+    const Eigen::VectorXd data = Eigen::VectorXd::LinSpaced(end - begin, begin, end - 1);
+    rows.write({begin, end - begin, {}, {}}, data.data());
+    begin = end;
+    ++generated;
+  }
+  check(generated == 2 && rows.stats.block_rows == 2, "generation independent of read blocks");
+  rows.capacity = 8 * rows.row;
+  const std::vector<Index> selected{0, 1, 3, 4, 5, 7, 8, 11, 12, 13, 14, 15};
+  for (int pass = 0; pass < 2; ++pass) {
+    size_t visits = 0;
+    rows.panels(selected, [&](size_t start, const auto& data) {
+      check(data.size() == 6 && start == 6 * visits++, "multiple blocks per contraction");
+      for (size_t i = 0; i < data.size(); ++i)
+        check(*data[i] == selected[start + i], "pinned partial blocks survive eviction");
+    });
+    check(visits == 2 && rows.used == rows.capacity, "bounded read cache");
+  }
+}
+
 // PySCF parse_gaussian.load of the project files, conventional RHF,
 // int2c2e, aux_e2, direct solve and occupied-major spin-adapted contraction.
 struct Reference {
@@ -178,13 +231,6 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
     for (size_t k = 0; k < expected.size(); ++k)
       check(std::abs(expected[k] - actual[k]) < 1e-12, "streamed RI OVOV");
   }
-  detail::PackedRows rows;
-  rows.offsets = {0, 8, 15};
-  rows.partition(4, {0, 3, 6, 8, 14, 15});
-  check(rows.blocks.size() == 5 && rows.blocks[0].count == 3 && rows.blocks[1].count == 3 &&
-        rows.blocks[2].count == 2 && rows.blocks[3].count == 4 && rows.blocks[4].count == 3,
-        "whole fitting shells except oversized shells");
-
   Mp2Options exact_options;
   exact_options.compute_density = true;
   const auto full = run_mp2(ao, hf, exact_options);
@@ -473,6 +519,7 @@ int main() {
   const double x = 1.429936713982118, y = 1.1071752995432071;
   Molecule mol{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
   metric_failures();
+  packed_panels();
   near_dependent_metrics();
   grid(AoIntegrals({{{8, 0, 0, 0}}}, {"6-31g*"}));
   reference(mol, {"cc-pvdz", 84, 30, 142.05585774433717, 0.8359057008004771,

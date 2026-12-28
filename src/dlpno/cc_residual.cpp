@@ -120,7 +120,7 @@ struct Sweep {
     // rows and borrow both RI legs directly from the same whitened row.
     Matrix bra, sx(r, r), xs(n, n), correction(r, r), lvv, rvv;
     Matrix expanded;
-    const bool compact = store.ri() && p.weak;
+    const bool compact = store.compact(p);
     if (!store.ri()) {
       bra.resize(m, m);
       expanded.resize(m, m);

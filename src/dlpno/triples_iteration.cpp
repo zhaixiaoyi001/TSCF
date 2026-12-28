@@ -153,7 +153,7 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
   const auto subtract = [&](const TripleNeighbor& edge) {
     subtract_neighbor(residual, z, edge, triples, state, store, current, overlaps);
   };
-  if (store.disk_amplitudes()) {
+  if (state[z].indexed) {
     for (const auto& edge : state[z].accesses) subtract(edge);
   } else {
     substitutions(p, fock, cutoff, triples, subtract);
@@ -161,56 +161,66 @@ Matrix triple_residual(size_t z, const Matrix& fock, const std::vector<Triple>& 
   return residual;
 }
 
+std::vector<size_t> prepare_triple_storage(const std::vector<Triple>& triples,
+    std::vector<TripleState>& state, const Matrix& fock, double cutoff, TripleStore& store,
+    const TriplesPlan& plan, DlpnoTriplesTiming& timing) {
+  const auto count = triples.size();
+  std::vector<size_t> order(count), uses(count);
+  std::iota(order.begin(), order.end(), 0);
+  for (auto z : order) {
+    auto& s = state[z];
+    s.accesses.reserve(checked_product(3, triples[z].neighbors.size()));
+    substitutions(triples[z], fock, cutoff, triples, [&](TripleNeighbor edge) {
+      ++uses[edge.index];
+      s.accesses.push_back(edge);
+    });
+    s.indexed = true;
+  }
+  // A static working set needs neither writeback nor a serial preload.
+  // W/V have equal reuse. Only rank T3 by incoming substitution count.
+  if (plan.spill_t)
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return uses[a] > uses[b]; });
+  size_t spare = plan.hot_bytes;
+  for (auto z : order) {
+    auto& s = state[z];
+    const size_t r = triples[z].energies.size();
+    const auto bytes = matrix_bytes(r, checked_product(r, r));
+    const bool hot = bytes <= spare / 2;
+    if (hot) spare -= 2 * bytes;
+    const bool keep_t = !plan.spill_t || hot;
+    const bool keep_wv = !plan.disk_bytes || (!plan.spill_t && hot);
+    if (keep_t) timing.amplitudes.resident += 2 * bytes;
+    if (keep_wv) timing.numerators.resident += 2 * bytes;
+    store.reserve(s.w, bytes, false, keep_wv);
+    store.reserve(s.v, bytes, false, keep_wv);
+    for (auto& block : s.amplitudes) store.reserve(block, bytes, true, keep_t);
+  }
+  if (!plan.spill_t) return {};
+  // Group targets by their most reused neighbor. The sorted triples
+  // remain the lookup table and the reduction order.
+  std::vector<size_t> cluster(count, count);
+  for (auto z : order)
+    for (const auto& edge : state[z].accesses)
+      if (cluster[z] == count || uses[edge.index] > uses[cluster[z]]) cluster[z] = edge.index;
+  std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return cluster[a] < cluster[b]; });
+  return order;
+}
+
 void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState>& state,
                      TripleStore& store, int workers, const DlpnoCcsdTOptions& o,
                      DlpnoCcsdTResult& result, const ProgressCallback& progress,
-                     size_t memory, size_t disk, size_t overlap_budget) {
+                     size_t memory, size_t disk, size_t overlap_budget, const std::vector<size_t>& order) {
   const auto& fock = result.ccsd.mp2.occupied_fock;
   const size_t count = triples.size();
   std::vector<double> energies(count), rms(count);
-  std::vector<char> frozen(count);
-  // Only reorder work indices. The sorted triples remain the lookup table
-  // and the reduction order. Group targets by their most reused neighbor.
-  std::vector<size_t> order, hot;
-  if (store.disk_amplitudes()) {
-    std::vector<size_t> uses(count), cluster(count);
-    order.resize(count);
-    std::iota(order.begin(), order.end(), 0);
-    for (auto z : order) {
-      auto& edges = state[z].accesses;
-      edges.reserve(checked_product(3, triples[z].neighbors.size()));
-      substitutions(triples[z], fock, o.f_cut_t, triples, [&](TripleNeighbor edge) {
-        ++uses[edge.index];
-        edges.push_back(edge);
-      });
-    }
-    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) { return uses[a] > uses[b]; });
-    auto& resident = result.timing.amplitudes.resident;
-    size_t remaining = resident;
-    for (auto z : order) {
-      const size_t r = triples[z].energies.size();
-      const auto bytes = matrix_bytes(r, checked_product(r, r));
-      if (uses[z] && bytes <= remaining) {
-        hot.push_back(z);
-        remaining -= bytes;
-      }
-      cluster[z] = count;
-      for (const auto& edge : state[z].accesses) {
-        const auto q = edge.index;
-        if (cluster[z] == count || uses[q] > uses[cluster[z]]) cluster[z] = q;
-      }
-    }
-    resident -= remaining;
-    std::stable_sort(order.begin(), order.end(),
-                     [&](auto a, auto b) { return cluster[a] < cluster[b]; });
-  }
+  std::vector<char> frozen(count), unchanged(count);
   LocalOverlaps overlaps(overlap_budget);
   if (overlap_budget && o.max_iterations > 1) {
     for (size_t z = 0; z < count; ++z) {
       const auto cache = [&](const TripleNeighbor& edge) {
         overlaps.add(z, edge.index, triples[z].coefficients, triples[edge.index].coefficients);
       };
-      if (store.disk_amplitudes()) {
+      if (state[z].indexed) {
         for (const auto& edge : state[z].accesses) cache(edge);
       } else {
         substitutions(triples[z], fock, o.f_cut_t, triples, cache);
@@ -226,16 +236,9 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
   while (result.iterations < o.max_iterations) {
     detail::Step iteration(progress, "Local (T) iteration " +
                            std::to_string(result.iterations + 1), memory, disk);
-    // Pin only the immutable current generation. Older Chebyshev reads
-    // always see the other disk slot. Both sweeps share this snapshot.
-    for (auto z : hot) {
-      auto& block = state[z].amplitudes[current];
-      const Index r = triples[z].energies.size();
-      store.get(block, block.data, r, r * r);
-    }
     const double previous_rms = result.residual;
     const bool last = ++result.iterations == o.max_iterations;
-    // Skipped blocks are copied forward. Before accepting convergence or
+    // Skipped blocks keep their current slot. Before accepting convergence or
     // returning diagnostics, re-evaluate every skipped equation against the
     // very same old amplitudes. Resume unrestricted sweeps if necessary.
     const auto sweep = [&](bool skipped) {
@@ -246,6 +249,9 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
         const Index r = e.size();
         auto& s = state[z];
         if (skipped && !frozen[z]) return;
+        // The first frozen sweep still needs the energy at the last update.
+        // Later sweeps see the same amplitudes until the validation sweep.
+        if (!skipped && frozen[z] && unchanged[z]) return;
         Matrix buffer;
         const auto& t = store.get(s.amplitudes[current], buffer, r, r * r);
         if (!skipped) {
@@ -254,7 +260,7 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
         }
         if (!skipped && frozen[z]) {
           rms[z] = 0;
-          if (!last) store.put(s.amplitudes[1 - current], t);
+          unchanged[z] = true;
           return;
         }
         Matrix update = triple_residual(z, fock, triples, state, store, current, t, o.f_cut_t, overlaps);
@@ -304,10 +310,14 @@ void iterate_triples(const std::vector<Triple>& triples, std::vector<TripleState
                result.residual > previous_rms) {
       acceleration.start(fock, triples.front().energies[0]);
     }
-    if (allow_freeze)
-      for (size_t z = 0; z < count; ++z) frozen[z] = rms[z] < o.t_cut_iter;
+    if (allow_freeze) {
+      for (size_t z = 0; z < count; ++z) {
+        // Retarget the generation index only after all neighbor reads join.
+        if (frozen[z]) std::swap(state[z].amplitudes[0], state[z].amplitudes[1]);
+        frozen[z] = rms[z] < o.t_cut_iter;
+      }
+    }
     previous = result.iteration_energy;
-    for (auto z : hot) state[z].amplitudes[current].data.resize(0, 0);
     current = 1 - current;
     report_iteration();
   }

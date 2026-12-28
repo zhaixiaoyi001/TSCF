@@ -660,9 +660,9 @@ struct TriplesReport : FormatProgress {
     row(e, "E(T) iterative", "max RMS", e.residual);
   }
 
-  // Identify disk-backed data without repeating cache and worker counters.
+  // Include cumulative transfers so disk-backed runs expose actual reuse.
   void scratch(const char* name, const DlpnoStorageStats& s) const {
-    if (s.disk) output << name << " = disk" << (s.automatic ? " (automatic)" : "") << '\n';
+    if (s.disk) storage(name, s);
   }
 
   // Reports preparation subphases and identifies disk-backed AO data.
@@ -675,7 +675,9 @@ struct TriplesReport : FormatProgress {
   void operator()(const DlpnoCcsdTiming& e) const {
     scratch("Packed AO through CCSD", e.ao);
     scratch("Local CC factors", e.factors);
+    if (e.projection_bytes) output << "Local CC shared projection bytes " << e.projection_bytes << '\n';
     if (e.integral_seconds) write_timing(output, "Local CC integral transformation", e.integral_seconds);
+    if (e.iteration_seconds) write_timing(output, "Local CC iterations", e.iteration_seconds);
   }
 
   // Report actual disk use and the screening decision once for all passes.

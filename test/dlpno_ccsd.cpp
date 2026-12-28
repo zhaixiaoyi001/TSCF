@@ -573,6 +573,8 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
     using Record = std::tuple<Diagnostic::Stage, size_t, size_t, size_t, size_t>;
     std::vector<Record> serial;
     double energy = 0;
+    size_t integral_bytes = 0;
+    int iterations = 0;
     for (int team : {1, 2, 4}) {
       AoIntegrals parallel(mol, {basis}, team);
       size_t cached_pairs = 0;
@@ -593,6 +595,8 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
       if (team == 1) serial = records;
       check(!records.empty() && records == serial, "ordered diagnostics and identical pair ranks");
       if (team == 1) energy = *r.corrected_energy;
+      integral_bytes = r.timing.integral_bytes;
+      iterations = r.iterations;
       near(*r.corrected_energy, energy, 1e-10, "thread invariance");
       if (distant) {
         check(r.mp2.domains.distant == 16 && r.mp2.domains.dipole_energy < 0, "dimer screen");
@@ -619,9 +623,38 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
           disk.timing.bytes_read == disk.iterations * disk.timing.bytes_written &&
           fs::is_empty(root), "volume lifecycle");
     near(*disk.corrected_energy, energy, 1e-10, "disk equivalence");
-    if (ri && distant)
-      check(disk.timing.metric_hits == 2 && !disk.timing.projection_bytes,
-            "disk reuses metrics without expanding AO rows");
+    check(disk.iterations == iterations && disk.timing.factors.resident == 0 &&
+          disk.timing.integral_bytes == disk.timing.bytes_written, "forced disk convergence and traffic");
+    if (ri) check(disk.timing.integral_bytes < integral_bytes, "compact strong RI dressing");
+    if (ri && distant) {
+      check(disk.timing.metric_hits == 2 && disk.timing.projection_bytes &&
+            disk.timing.ao.disk && !disk.timing.ao.resident,
+            "disk reuses dimer metrics and shared AO projections, then releases read buffers");
+      // Remove room for the expanded rows. Use the same MP2 frames to
+      // isolate the occupied-only cache from the preceding MP2 workspace.
+      auto limited = o;
+      limited.mp2.memory_bytes = disk.timing.workspace_bytes - disk.timing.projection_bytes / 2;
+      limited.mp2.storage = DlpnoStorageMode::disk;
+      limited.mp2.scratch_directory = root;
+      DlpnoTiming ao_timing;
+      CorrelationIntegrals fit(ao, o.mp2.integrals);
+      fit.cache_ao(4, limited.mp2.memory_bytes, ao_timing, limited.mp2, false);
+      while (fit.shrink_ao()) {}
+      DlpnoCcsdResult rebuilt;
+      rebuilt.mp2 = disk.mp2;
+      PairGraph graph(rebuilt.mp2, o.mp2.weak_pairs);
+      graph.pair_singles_fock = o.pair_singles_fock;
+      graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
+      LocalStore store(ao, ref, limited, graph, rebuilt, {}, 0, &fit);
+      check(rebuilt.timing.projection_bytes > 0 &&
+            rebuilt.timing.projection_bytes < disk.timing.projection_bytes &&
+            rebuilt.timing.workspace_bytes <= limited.mp2.memory_bytes, "occupied-only CC cache");
+      const auto residual = cc_residual(graph, store, disk, 4);
+      double norm = 0;
+      for (const auto& p : graph.pairs)
+        if (!p.weak) norm += (p.i == p.j ? 1 : 2) * residual.doubles[p.id].squaredNorm();
+      near(std::sqrt(norm), disk.r2_norm, 1e-11, "occupied-only CC residual");
+    }
     if (!distant) {
       // Exercise the separately configurable coupled equations with shared
       // diagonal spaces, which are outside the four production presets.

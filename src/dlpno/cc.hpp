@@ -60,12 +60,14 @@ inline Eigen::Index upper_start(Eigen::Index i, Eigen::Index m) {
   return i * m - i * (i - 1) / 2;
 }
 
-// Four-center rows pack the upper triangle in row order. RI rows are dense.
+// Four-center rows pack the upper triangle in row order. Compact RI rows
+// keep the two occupied endpoints, the OV rectangle and the VV triangle.
 // Cross contains adjacent J,K column blocks for both occupied orientations.
 struct LocalBlock {
   Matrix factors, cross, singles_linear;
   std::vector<ScratchBlock> locations;
   Index rows = 0, cols = 0;
+  bool compact = false;
 };
 
 class LocalStore {
@@ -82,7 +84,7 @@ class LocalStore {
   template<class Visit>
   void rows(const Pair& p, std::vector<double>& buffer, Visit visit) const {
     const auto& b = blocks_[p.id];
-    if (!volumes_) return visit(0, b.rows, b.factors.data());
+    if (b.factors.size()) return visit(0, b.rows, b.factors.data());
     size_t location = 0, offset = 0;
     for (Index first = 0; first < b.rows; first += block_rows_) {
       const auto count = std::min(block_rows_, b.rows - first);
@@ -101,12 +103,17 @@ class LocalStore {
   void bra(const Pair& p, Index row, Matrix& left) const;
   // True for a symmetric (whitened) factorization.
   bool ri() const { return !source_; }
+  // True when dressing must expand the reduced RI layout for this pair.
+  bool compact(const Pair& p) const { return blocks_[p.id].compact; }
   // Maps a residual task to its pair, starting with expensive contractions.
   size_t scheduled_pair(size_t task) const { return schedule_[task]; }
   // Returns the number of scheduled, active frames.
   size_t tasks() const { return schedule_.size(); }
   // Returns the amplitude phase footprint before releasing any AO cache.
   size_t iteration_bytes() const { return iteration_bytes_; }
+  // Uses freed transformation workspace to load complete spilled pairs once.
+  // Call before the first iteration, after releasing any unused AO payload.
+  size_t cache_factors(size_t spare, DlpnoCcsdTiming& timing);
   // Copies final cumulative scratch counters after all workers join.
   void report(DlpnoCcsdTiming& timing) const;
 

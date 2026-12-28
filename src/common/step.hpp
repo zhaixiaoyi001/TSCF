@@ -4,10 +4,15 @@
 
 #include "tscf/progress.hpp"
 #include <chrono>
-#include <omp.h>
 #include <utility>
 
 namespace tscf::detail {
+
+// Seconds from a monotonic origin for nested stage and worker timings.
+// Some OpenMP runtimes base omp_get_wtime on the adjustable system clock.
+inline double steady_seconds() {
+  return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // Reports the planned footprint before work and times the entire interval,
 // including nested tasks. Call finish once on normal completion.

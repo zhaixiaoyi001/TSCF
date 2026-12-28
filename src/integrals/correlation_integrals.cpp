@@ -31,6 +31,7 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
                                     const ProgressCallback& progress, size_t retained) {
   using namespace detail;
   if (!fit_) return;
+  validate_threads(workers);
   if (options.volume_bytes < sizeof(double)) throw std::invalid_argument("Invalid AO volume limit");
   const auto q = select(), pairs = triangular_size(ao_.overlap().rows());
   const auto metric_bytes = matrix_bytes(q, q);
@@ -60,33 +61,51 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
   for (Index atom = 0; atom < Index(ao_.molecule().atoms.size()); ++atom)
     rows.offsets.push_back(checked_sum(rows.offsets.back(), select({atom})));
   select();
-  rows.partition(limit, fit_->shell_offsets());
-  if (rows.index.size() != q) throw std::logic_error("Incomplete auxiliary atom map");
   const bool disk = options.storage == DlpnoStorageMode::disk || rows.stats.logical > available - fixed;
   // A projected atom may need roughly twice the packed AO storage.
   const bool segmented = triples && rows.stats.logical > (available - fixed) / 4;
+  const auto& shells = fit_->shell_offsets();
+  size_t widest = 1;
+  for (size_t i = 1; i < shells.size(); ++i)
+    widest = std::max(widest, size_t(shells[i] - shells[i - 1]));
+  // File blocks are a read-cache policy. Generate across atoms so that
+  // Libint sees multiple complete shells per worker even for very wide rows.
+  // Segmented RAM can hold a whole atom without any additional staging.
+  rows.partition(segmented && !disk ? q : limit);
+  if (rows.index.size() != q) throw std::logic_error("Incomplete auxiliary atom map");
+  const auto average = 1 + (q - 1) / fit_->shell_count();
+  const auto panel = std::min((available - fixed) / rows.row,
+      std::max({limit, widest, checked_product(average, 2 * size_t(workers))}));
   const auto memory = checked_sum(retained, fixed);
   const auto scratch = disk ? rows.stats.logical : 0;
   Step metric_step(progress, "RI Coulomb metric", memory);
   fit_->full_metric = metric(workers);
   timing.cache_metric_seconds = metric_step.finish();
-  const auto block_bytes = checked_product(rows.row, rows.stats.block_rows);
+  const auto block_bytes = checked_product(rows.row, std::min(panel, q));
   const auto peak = checked_sum(memory, disk ? block_bytes : rows.stats.logical);
   Step cache(progress, "RI AO three-center cache", peak, scratch);
   size_t batch = 0;
-  if (!disk && !segmented) {
+  if (disk) {
+    rows.open();
+    for (size_t first = 0; first < q;) {
+      const auto end = PackedRows::panel_end(shells, first, panel);
+      Step block_step(progress, "RI cache rows " + std::to_string(first + 1) +
+                      " to " + std::to_string(end), peak, scratch);
+      const auto data = fit_->packed_range(0, pairs, workers, first, end - first);
+      rows.write({first, end - first, {}, {}}, data.data());
+      block_step.finish();
+      first = end;
+    }
+  } else if (!segmented) {
     fit_->packed_ao = fit_->packed(0, pairs, workers);
   } else {
-    if (disk) rows.open();
     for (auto& block : rows.blocks) {
       Step block_step(progress, "RI cache batch " + std::to_string(++batch) +
                       " / " + std::to_string(rows.blocks.size()), peak, scratch);
-      auto data = fit_->packed_range(0, pairs, workers, block.first, block.count);
-      if (disk) rows.write(block, data.data());
-      else block.data = std::move(data);
+      block.data = fit_->packed_range(0, pairs, workers, block.first, block.count);
       block_step.finish();
     }
-    if (!disk) rows.used = rows.stats.logical;
+    rows.used = rows.stats.logical;
   }
   timing.cache_three_center_seconds = cache.finish();
   timing.cache_bytes = cache_bytes();

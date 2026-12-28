@@ -112,7 +112,7 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
         }
         // The diagonal virtual and occupied contributions combine to -D*T.
         Matrix residual = p.integrals - p.denominators.cwiseProduct(t);
-        const double begin = progress ? omp_get_wtime() : 0;
+        const double begin = progress ? steady_seconds() : 0;
         couplings(p, pairs.size(), fock, slots, [&](size_t slot, bool reverse, double weight) {
           const auto& q = pairs[slot];
           Matrix tmp;
@@ -121,7 +121,7 @@ void iterate_pairs(std::vector<PnoPair>& pairs, const Matrix& fock, int threads,
           if (reverse) projected.transposeInPlace();
           residual -= weight * projected;
         });
-        if (progress) elapsed += omp_get_wtime() - begin;
+        if (progress) elapsed += steady_seconds() - begin;
         Eigen::Map<Matrix> update(step.data() + p.offset, t.rows(), t.cols());
         update = residual.cwiseQuotient(p.denominators);
         Eigen::Map<Matrix>(trial.data() + p.offset, t.rows(), t.cols()) = t + relaxation * update;

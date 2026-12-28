@@ -1,5 +1,5 @@
 // Atom-aligned local RI cache. The caller owns domain selection and serializes
-// block visits. Parallel contractions only borrow an already pinned block.
+// block visits. Parallel contractions borrow a panel of pinned blocks.
 #pragma once
 
 #include <algorithm>
@@ -25,10 +25,17 @@ struct PackedRows {
   size_t volume = 0, row = 0, capacity = 0, used = 0, released = 0, metadata = 0;
   DlpnoStorageStats stats;
 
+  // Returns the end of a generation panel, preferring complete shells.
+  // Only a budget smaller than one shell can force a split.
+  static size_t panel_end(const std::vector<Eigen::Index>& shells, size_t begin, size_t limit) {
+    const auto end = begin + std::min(limit, size_t(shells.back()) - begin);
+    const auto next = std::upper_bound(shells.begin(), shells.end(), Eigen::Index(end));
+    return size_t(next[-1]) > begin ? size_t(next[-1]) : end;
+  }
+
   // Repartition a linear file without rewriting it. Only the index and
   // evictable read buffers change when a later stage needs smaller blocks.
-  // During generation, prefer complete shells. File reads need no alignment.
-  void partition(size_t limit, const std::vector<Eigen::Index>& shells = {}) {
+  void partition(size_t limit) {
     blocks.clear();
     lru.clear();
     atoms.clear();
@@ -38,14 +45,7 @@ struct PackedRows {
     for (size_t i = 1; i < offsets.size(); ++i) {
       atoms.push_back(blocks.size());
       while (index.size() < offsets[i]) {
-        auto count = std::min(limit, offsets[i] - index.size());
-        if (!shells.empty()) {
-          const auto end = std::upper_bound(shells.begin(), shells.end(),
-                                            Eigen::Index(index.size() + count));
-          // A shell wider than the hard limit must still be split.
-          if (end != shells.begin() && size_t(end[-1]) > index.size())
-            count = size_t(end[-1]) - index.size();
-        }
+        const auto count = std::min(limit, offsets[i] - index.size());
         stats.block_rows = std::max(stats.block_rows, count);
         blocks.push_back({index.size(), count, {}, {}});
         index.insert(index.end(), count, blocks.size() - 1);
@@ -68,7 +68,7 @@ struct PackedRows {
     size_t pos = checked_product(block.first, row), offset = 0;
     const auto bytes = checked_product(block.count, row);
     while (offset < bytes) {
-      const auto n = std::min(volume - pos % volume, bytes - offset);
+      const auto n = std::min({volume - pos % volume, bytes - offset, scratch_io_block_bytes});
       transfer(ScratchBlock{pos / volume, pos % volume, n}, offset / sizeof(double));
       pos += n;
       offset += n;
@@ -111,6 +111,33 @@ struct PackedRows {
     lru.push_front(id);
     block.position = lru.begin();
     return block;
+  }
+
+  // Visits selected rows in order, borrowing the underlying storage until
+  // consume returns. Each load moves its block to the front of the LRU.
+  // Charging entire blocks ensures that no subsequent load within a panel
+  // can evict a borrowed row, even for a partially selected block.
+  template<class Consumer>
+  void panels(const std::vector<Eigen::Index>& selected, Consumer consume) {
+    std::vector<const double*> data;
+    data.reserve(selected.size());
+    size_t pinned = 0;
+    for (size_t first = 0; first < selected.size();) {
+      const auto id = index.at(selected[first]);
+      const auto bytes = checked_product(blocks[id].count, row);
+      if (volumes && bytes > capacity - pinned) {
+        consume(first - data.size(), data);
+        data.clear();
+        pinned = 0;
+      }
+      const auto& block = load(id);
+      pinned += bytes;
+      do {
+        data.push_back(block.data.row(selected[first] - block.first).data());
+        ++first;
+      } while (first < selected.size() && index.at(selected[first]) == id);
+    }
+    if (!data.empty()) consume(selected.size() - data.size(), data);
   }
 
   // Releases completed atoms in ascending order, including unneeded atoms.

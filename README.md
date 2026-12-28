@@ -437,9 +437,9 @@ CCSD(T), including RI variants. It leaves the SCF RI-J and RI-JK policy unchange
 
 | Setting | Local correlation storage |
 | --- | --- |
-| `Auto` (default) | Reserve the requested team, spill eligible data to scratch and shrink batches, tiles or caches as needed. |
+| `Auto` (default) | Reserve the requested team and try compact RI factors before spilling to scratch. Keep individual CC pairs in memory when space permits. |
 | `Memory` | Keep all data in memory. Fail the stage if its smallest workspace exceeds the remaining budget. |
-| `Disk` | Back packed RI rows, local CC factors and coupled triples state with scratch files. Four-center standalone local MP2 needs no scratch. |
+| `Disk` | Use scratch files for packed RI rows, local CC factors and coupled triples state. Frequently used T3 amplitudes can stay in memory. Four-center standalone local MP2 needs no scratch. |
 
 <details>
 <summary>DLPNO presets, localization and pair selection</summary>
@@ -620,10 +620,14 @@ Cumulative I/O can exceed the peak space used.
 - **RI-J and RI-JK** need 8 × N(N + 1)/2 bytes per auxiliary function or retained metric direction, respectively, for N atomic orbitals. The cache can spill to disk and is released before correlation.
 - **MP2 and RI-MP2** batch the integral transformation to fit the available memory.
 - **CCSD and CCSD(T)** can store half-transformed and four-virtual integrals on disk. Amplitudes, DIIS history and integral blocks with occupied indices must fit in memory.
-- **RI-DLPNO** keeps the Coulomb metric in memory (8 × Q² bytes for Q auxiliary functions). Packed three-center rows can use scratch storage.
-- **RI-DLPNO-CCSD preparation** reserves workspace for the requested team and the shared occupied–PAO projection when screening pairs. Spare memory holds more domains per batch, local metric factors for matching domains in subsequent passes, and expanded AO rows with occupied projections during CC integral transformation. `debug` reports reuse counts and cache sizes.
-- **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace.
-- **Local triples** require the RI orbital cache in memory for fitted jobs. Additional memory can hold more fitting domains per batch, allowing workers to process other triples while the largest contractions finish. Iterative (T) can store intermediates and amplitudes on disk.
+- **RI-DLPNO** keeps the Coulomb metric in memory (8 × Q² bytes for Q auxiliary functions). The disk cache generates complete auxiliary shells when space permits and groups multiple read blocks for parallel contraction.
+- **RI-DLPNO-CCSD preparation** reserves workspace for the requested team and the shared occupied–PAO projection when screening pairs. With either AO storage mode, spare memory can hold occupied projections and expanded AO rows for the fitting atoms used by CC pairs.
+- **Local CCSD** needs memory for amplitudes, DIIS history, pair data and at least one pair’s complete factors and transformation workspace. After mixed integrals are built, compact RI factors keep the two required occupied columns, the occupied–virtual rectangle and one triangle of the virtual block. Auto can reuse freed transformation workspace to cache additional pairs during iteration.
+- **Local triples** require the RI orbital cache in memory for fitted jobs. Iterative (T) can reuse fitting metrics from the refined (T0) pass. The disk solver caches both generations of frequently used amplitudes together and skips writes for frozen triples.
+
+The local storage statistics report cumulative logical bytes read and written.
+These include requests served by the operating system’s page cache. Use
+`debug` for individual batch timings, workspace estimates and cache sizes.
 
 See [local correlation](#local-correlation) for `Storage` options.
 Storage choices preserve precision and truncation thresholds.

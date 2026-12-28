@@ -106,7 +106,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   setup.finish();
   if (!triples_doi && !opts.t_cut_do && !(opts.t_cut_do_ij && opts.t_cut_pre)) return data;
 
-  const auto start = omp_get_wtime();
+  const auto start = steady_seconds();
   const auto options = opts.grid.value_or(grid_options(opts.fine_grid));
   // Allow for packed coefficients, shell and AO indices, accumulated products
   // and the largest Cartesian/pure polynomial scratch in each worker.
@@ -126,13 +126,13 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   coefficients.rightCols(p).noalias() = ref.coefficients.rightCols(o.paos.rows()) * o.paos;
   std::vector<Matrix> partial(workers, Matrix::Zero(n, n + p));
   const auto stats = traverse_grid(ao.molecule(), plan, [&](int id, const GridBlock& b) {
-    const double tick = omp_get_wtime();
+    const double tick = steady_seconds();
     size_t active;
     Matrix square = evaluator.orbitals(b.points, coefficients, &active);
     active_values[id] += active * b.points.rows();
     square.array() *= square.array();
     partial[id].noalias() += square.leftCols(n).transpose() * b.weights.asDiagonal() * square;
-    contraction[id] += omp_get_wtime() - tick;
+    contraction[id] += steady_seconds() - tick;
   });
   timing.grid_points = stats.points;
   timing.grid_blocks = stats.blocks;
@@ -147,7 +147,7 @@ Locality measure_locality(const AoIntegrals& ao, const RhfResult& ref, const Dlp
   data.pao_doi = sums.rightCols(p).cwiseMax(0).cwiseSqrt();
   data.occupied_doi = sums.leftCols(n).cwiseMax(0).cwiseSqrt();
   grid.finish();
-  timing.grid_seconds = omp_get_wtime() - start;
+  timing.grid_seconds = steady_seconds() - start;
   return data;
 }
 
@@ -239,9 +239,9 @@ std::vector<Matrix> factor_domains(CorrelationIntegrals& provider,
   }
   parallel_dynamic(missing.size(), workers, [&](size_t task, int) {
     const auto i = missing[task];
-    const double start = omp_get_wtime();
+    const double start = steady_seconds();
     factors[i] = whiten_metric(factors[i], cutoff, info[i]);
-    info[i].seconds = omp_get_wtime() - start;
+    info[i].seconds = steady_seconds() - start;
   });
   if (progress)
     for (auto i : missing) progress(info[i]);
