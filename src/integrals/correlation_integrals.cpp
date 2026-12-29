@@ -32,6 +32,7 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
   using namespace detail;
   if (!fit_) return;
   validate_threads(workers);
+  fit_->detailed_profile = options.detailed_profile;
   if (options.volume_bytes < sizeof(double)) throw std::invalid_argument("Invalid AO volume limit");
   const auto q = select(), pairs = triangular_size(ao_.overlap().rows());
   const auto metric_bytes = matrix_bytes(q, q);
@@ -92,17 +93,20 @@ void CorrelationIntegrals::cache_ao(int workers, size_t available, DlpnoTiming& 
       Step block_step(progress, "RI cache rows " + std::to_string(first + 1) +
                       " to " + std::to_string(end), peak, scratch);
       const auto data = fit_->packed_range(0, pairs, workers, first, end - first);
+      rows.generated_panel(first, end, shells);
       rows.write({first, end - first, {}, {}}, data.data());
       block_step.finish();
       first = end;
     }
   } else if (!segmented) {
     fit_->packed_ao = fit_->packed(0, pairs, workers);
+    rows.generated_panel(0, q, shells);
   } else {
     for (auto& block : rows.blocks) {
       Step block_step(progress, "RI cache batch " + std::to_string(++batch) +
                       " / " + std::to_string(rows.blocks.size()), peak, scratch);
       block.data = fit_->packed_range(0, pairs, workers, block.first, block.count);
+      rows.generated_panel(block.first, block.first + block.count, shells);
       block_step.finish();
     }
     rows.used = rows.stats.logical;
@@ -151,6 +155,23 @@ size_t CorrelationIntegrals::grow_ao(size_t surplus) {
   if (target > rows.stats.block_rows && rows.blocks.size() > rows.atoms.size() - 1)
     rows.partition(target);
   return extra;
+}
+
+size_t CorrelationIntegrals::migrated_ao_cache_bytes() const {
+  if (!fit_) return 0;
+  if (!fit_->packed_rows || !fit_->packed_rows->stats.automatic || fit_->packed_rows->volumes)
+    return cache_bytes();
+  const auto& rows = *fit_->packed_rows;
+  return detail::checked_sum(detail::array_bytes<double>(fit_->full_metric.size()),
+      detail::checked_sum(rows.metadata, detail::checked_product(rows.row, rows.stats.block_rows)));
+}
+
+size_t CorrelationIntegrals::minimum_ao_cache_bytes() const {
+  if (!fit_ || !fit_->packed_rows) return cache_bytes();
+  const auto& rows = *fit_->packed_rows;
+  if (!rows.volumes && !rows.stats.automatic) return cache_bytes();
+  return detail::checked_sum(detail::array_bytes<double>(fit_->full_metric.size()),
+                             detail::checked_sum(rows.metadata, rows.row));
 }
 
 DlpnoStorageStats CorrelationIntegrals::ao_stats() const {

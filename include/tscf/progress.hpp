@@ -5,6 +5,7 @@
 #include <functional>
 #include <optional>
 #include <variant>
+#include <vector>
 #include <string>
 #include <string_view>
 
@@ -238,7 +239,12 @@ struct DlpnoIteration {
 struct DlpnoStorageStats {
   std::size_t logical = 0, resident = 0, read = 0, written = 0;
   std::size_t hits = 0, misses = 0, block_rows = 0;
-  double seconds = 0;
+  std::size_t generated_panels = 0, consumed_panels = 0, split_shell_panels = 0;
+  std::size_t min_panel_rows = 0, max_panel_rows = 0;
+  std::size_t expanded_rows = 0, projected_rows = 0;
+  // Read time is measured on the calling thread; contraction times sum workers.
+  double seconds = 0, read_seconds = 0;
+  double expansion_worker_seconds = 0, contraction_worker_seconds = 0;
   bool disk = false, automatic = false;
 };
 
@@ -268,9 +274,29 @@ struct DlpnoCcsdIteration {
   double energy, energy_change, r1_norm, r2_norm, elapsed_seconds;
 };
 
+// Non-overlapping caller intervals and summed worker times for CC preparation.
+struct DlpnoCcProfile {
+  double shared_projection_seconds = 0, metric_seconds = 0, raw_transform_seconds = 0;
+  double whitening_seconds = 0, frame_transform_seconds = 0, mixed_seconds = 0;
+  double packing_seconds = 0, factor_write_seconds = 0;
+  double compact_unpack_worker_seconds = 0, compact_read_worker_seconds = 0;
+  std::size_t borrowed_panels = 0, borrowed_bytes = 0;
+};
+
+// One storage preflight or cache decision. Workspaces include retained data
+// supplied to LocalStore, while ao_cache and metric_cache are already reserved.
+struct DlpnoCcsdPlan {
+  std::size_t budget = 0, workspace = 0, base = 0, iteration = 0;
+  std::size_t ao_cache = 0, metric_cache = 0, projection = 0, factors = 0;
+  bool disk = false, compact = false, accepted = false;
+  std::string reason;
+};
+
 // Includes the CC integral store and the actual team and transform tile.
 struct DlpnoCcsdTiming {
   DlpnoStorageStats ao, factors;
+  DlpnoCcProfile profile;
+  std::vector<DlpnoCcsdPlan> plans;
   double mp2_seconds = 0, integral_seconds = 0, iteration_seconds = 0, io_seconds = 0;
   std::size_t workspace_bytes = 0, integral_bytes = 0, volumes = 0;
   std::size_t bytes_read = 0, bytes_written = 0, tile = 0;

@@ -8,6 +8,7 @@
 #include "integrals/quadrature.hpp"
 
 #include <libint2/basis.h>
+#include <algorithm>
 #include <cmath>
 #include <numeric>
 
@@ -211,6 +212,29 @@ Matrix MetricCache::take(const Indices& atoms) {
 
 void MetricCache::trim(size_t limit) {
   while (bytes_ > limit) take(entries_.begin()->first);
+}
+
+void MetricCache::trim(size_t limit, const Weights& weights) {
+  if (bytes_ <= limit) return;
+  std::vector<std::map<Indices, Matrix>::iterator> order;
+  order.reserve(entries_.size());
+  for (auto it = entries_.begin(); it != entries_.end(); ++it) order.push_back(it);
+  const auto weight_of = [&](const Indices& atoms) {
+    const auto it = weights.find(atoms);
+    return it == weights.end() ? size_t{0} : it->second;
+  };
+  std::sort(order.begin(), order.end(), [&](auto a, auto b) {
+    const auto wa = weight_of(a->first), wb = weight_of(b->first);
+    if (wa != wb) return wa < wb;
+    const auto ba = entry_bytes(a->first, a->second.size());
+    const auto bb = entry_bytes(b->first, b->second.size());
+    if (ba != bb) return ba > bb;
+    return a->first < b->first;
+  });
+  for (const auto it : order) {
+    if (bytes_ <= limit) break;
+    take(it->first);
+  }
 }
 
 std::vector<Matrix> factor_domains(CorrelationIntegrals& provider,

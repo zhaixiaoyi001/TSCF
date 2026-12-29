@@ -41,6 +41,7 @@ class RiIntegrals {
 
   // The local correlation driver owns cache construction and release.
   Matrix full_metric, packed_ao;
+  bool detailed_profile = false;
   std::unique_ptr<PackedRows> packed_rows;
   // Generates only selected local auxiliary rows, even within a shell.
   Matrix packed_range(std::size_t first, std::size_t width, int workers,

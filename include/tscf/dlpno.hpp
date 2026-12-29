@@ -14,6 +14,8 @@ namespace tscf {
 
 // Shared by all local correlation stages. SCF chooses its own backend.
 enum class DlpnoStorageMode { automatic, memory, disk };
+// Resident or spilled local CC factors; weak pairs are always compact in RI.
+enum class DlpnoCcFactorLayout { automatic, dense, compact };
 
 enum class LocOptimizer { automatic, jacobi, trust_region };
 
@@ -113,6 +115,8 @@ struct DlpnoMp2Options {
   bool screen_ordered_pairs = false;  // Compare unweighted ordered-pair energies to cutoffs.
   bool classify_coarse_pairs = false;  // Classify strong pairs with the coarse MP2 energy.
   bool report_pairs = false;  // Emit synchronous per-pair diagnostics.
+  // Collect per-row worker timings; the CLI enables this with debug.
+  bool detailed_profile = false;
   bool semicanonical_singles = false;  // Build an independent T1 basis from diagonal MP2.
   // Overrides 0.03 * TCutPNO for the independent singles space, before semicore scaling.
   std::optional<double> t_cut_pno_singles;
@@ -226,6 +230,7 @@ struct DlpnoCcsdOptions {
   double energy_convergence = 1e-9, r1_convergence = 1e-7, r2_convergence = 1e-7;
   double denominator_threshold = 1e-12;
   std::filesystem::path scratch_directory = "tmp";
+  DlpnoCcFactorLayout factor_layout = DlpnoCcFactorLayout::automatic;
   bool force_disk = false;  // Legacy alias, incompatible with mp2.storage == memory.
   // Resolves the legacy flag before starting any calculation.
   DlpnoStorageMode storage_mode() const;

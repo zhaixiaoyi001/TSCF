@@ -6,6 +6,7 @@
 #include "tscf/correlation_integrals.hpp"
 #include "common/array_size.hpp"
 #include "common/scratch.hpp"
+#include "common/step.hpp"
 #include "integrals/ao2mo.hpp"
 
 #include <map>
@@ -73,16 +74,18 @@ struct LocalBlock {
 class LocalStore {
  public:
   // Plans storage, initializes graph overlaps, and builds static blocks.
+  // Tests may disable projection batching or cap tiles to exercise fallback paths.
   // The graph, reference and AO data must remain alive until iteration ends.
   // Include any orbital data held for a later triples calculation in the peak.
   LocalStore(const AoIntegrals& ao, const RhfResult& ref, const DlpnoCcsdOptions& options,
              PairGraph& graph, DlpnoCcsdResult& result, const ProgressCallback& progress,
              size_t retained_bytes = 0, CorrelationIntegrals* shared = nullptr,
-             MetricCache* metrics = nullptr);
+             MetricCache* metrics = nullptr, bool batch_projection = true, Index tile_limit = 0);
   // Visits consecutive rows in global order. The caller reuses buffer
   // across all pairs on one worker. Pointers expire after the callback.
   template<class Visit>
-  void rows(const Pair& p, std::vector<double>& buffer, Visit visit) const {
+  void rows(const Pair& p, std::vector<double>& buffer, Visit visit,
+            double* read_seconds = nullptr) const {
     const auto& b = blocks_[p.id];
     if (b.factors.size()) return visit(0, b.rows, b.factors.data());
     size_t location = 0, offset = 0;
@@ -91,7 +94,9 @@ class LocalStore {
       const size_t elements = checked_product(count, b.cols);
       if (buffer.capacity() < elements) std::vector<double>().swap(buffer);
       buffer.resize(elements);
+      const auto start = read_seconds ? steady_seconds() : 0.0;
       read(b, location, offset, buffer);
+      if (read_seconds) *read_seconds += steady_seconds() - start;
       visit(first, count, buffer.data());
     }
   }
@@ -139,6 +144,7 @@ struct LocalResidual {
 // Evaluates the unpreconditioned projected equations at the supplied state.
 // All input pairs and singles must be in graph order and diagonal order.
 LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
-                          const DlpnoCcsdResult& state, int workers);
+                          const DlpnoCcsdResult& state, int workers,
+                          DlpnoCcProfile* profile = nullptr);
 
 }  // namespace tscf::detail

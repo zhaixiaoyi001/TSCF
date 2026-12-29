@@ -30,6 +30,12 @@ class CorrelationIntegrals {
   bool shrink_ao(const ProgressCallback& progress = {}, std::size_t live_bytes = 0);
   // Assigns surplus workspace to the packed row cache, returning bytes added.
   std::size_t grow_ao(std::size_t surplus);
+  // Returns the exact footprint after one automatic RAM-to-disk migration.
+  // This is a read-only estimate; other states return the current footprint.
+  std::size_t migrated_ao_cache_bytes() const;
+  // Returns the footprint after all legal shrink_ao steps, without I/O.
+  // Disk-backed rows need at least one row in their read cache.
+  std::size_t minimum_ao_cache_bytes() const;
   // Reports cumulative packed-row traffic and current residency.
   DlpnoStorageStats ao_stats() const;
   // Discards a completed atom during the final projection.

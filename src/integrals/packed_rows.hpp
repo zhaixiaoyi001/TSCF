@@ -5,6 +5,7 @@
 #include <algorithm>
 #include "common/array_size.hpp"
 #include "common/scratch.hpp"
+#include "common/step.hpp"
 #include "tscf/dlpno.hpp"
 
 namespace tscf::detail {
@@ -31,6 +32,20 @@ struct PackedRows {
     const auto end = begin + std::min(limit, size_t(shells.back()) - begin);
     const auto next = std::upper_bound(shells.begin(), shells.end(), Eigen::Index(end));
     return size_t(next[-1]) > begin ? size_t(next[-1]) : end;
+  }
+
+  // Include generated and consumed panels in the same row-count range.
+  void record_panel(size_t rows) {
+    if (!stats.min_panel_rows || rows < stats.min_panel_rows) stats.min_panel_rows = rows;
+    stats.max_panel_rows = std::max(stats.max_panel_rows, rows);
+  }
+
+  // Count a split when the next panel must resume an unfinished shell.
+  void generated_panel(size_t first, size_t end, const std::vector<Eigen::Index>& shells) {
+    ++stats.generated_panels;
+    record_panel(end - first);
+    if (!std::binary_search(shells.begin(), shells.end(), Eigen::Index(end)))
+      ++stats.split_shell_panels;
   }
 
   // Repartition a linear file without rewriting it. Only the index and
@@ -103,9 +118,11 @@ struct PackedRows {
       const auto bytes = checked_product(block.count, row);
       while (capacity - used < bytes) evict(lru.back());
       block.data.resize(block.count, row / sizeof(double));
+      const auto start = steady_seconds();
       fragments(block, [&](ScratchBlock part, size_t offset) {
         volumes->read(part, block.data.data() + offset);
       });
+      stats.read_seconds += steady_seconds() - start;
       used += bytes;
     }
     lru.push_front(id);

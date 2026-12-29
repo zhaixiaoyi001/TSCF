@@ -480,7 +480,8 @@ struct Preparation {
   size_t cached_batch(Groups::const_iterator first, Groups::const_iterator end,
                       const std::vector<Candidate>& candidates, const DlpnoMp2Options& controls,
                       const DlpnoMp2Options& semicore_controls, std::vector<PnoPair>& pairs,
-                      bool coarse, size_t& retained, size_t batch_id) {
+                      bool coarse, size_t& retained, size_t batch_id,
+                      MetricCache::Weights& future_refs) {
     struct Task {
       const Groups::value_type& group;
       size_t metric, span;
@@ -510,7 +511,13 @@ struct Preparation {
       if (next > options.memory_bytes)
         insufficient_memory("PNO-MP2", workers, options.memory_bytes, next,
                             provider.ao_stats().disk ? "disk" : "memory", "parallel RI domains");
-      if (metrics) metrics->trim(options.memory_bytes - next);
+      if (metrics && metrics->bytes() > options.memory_bytes - next) {
+        // Build counts only on the first eviction in this pass. Rescanning
+        // all remaining groups per batch is quadratic under tight budgets.
+        if (future_refs.empty())
+          for (auto future = first; future != end; ++future) ++future_refs[future->first.first];
+        metrics->trim(options.memory_bytes - next, future_refs);
+      }
       live += bytes;
       scratch = std::max(scratch, temporary);
       bound = next;
@@ -567,6 +574,7 @@ struct Preparation {
     });
     for (const auto& task : tasks) {
       const auto& [key, slots] = task.group;
+      if (!future_refs.empty()) --future_refs.at(key.first);
       for (auto slot : slots)
         finish_pair(pairs[slot], key.second.size(), key.first.size(), coarse, retained);
     }
@@ -645,11 +653,12 @@ struct Preparation {
         stats.max_fit_atoms = std::max(stats.max_fit_atoms, key.first.size());
         stats.max_paos = std::max(stats.max_paos, key.second.size());
       }
+    MetricCache::Weights future_refs;
     size_t batch_id = 0;
     for (auto it = groups.begin(); it != groups.end();) {
       if (projection_bytes) {
         const auto count = cached_batch(it, groups.end(), candidates, controls, semicore_controls,
-                                        pairs, coarse, retained, batch_id + 1);
+                                        pairs, coarse, retained, batch_id + 1, future_refs);
         ++batch_id;
         domain += count;
         std::advance(it, count);

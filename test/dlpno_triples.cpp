@@ -521,11 +521,22 @@ void storage(const Molecule& water, const RhfResult& hf) {
   limited.ccsd.mp2.memory_bytes = 4900000;
   const auto reduced = run_dlpno_ccsd_t(ao, hf, limited);
   const auto& cc = reduced.ccsd.timing;
-  check(reduced.converged && cc.workers == 4 && cc.ao.disk && !cc.volumes &&
+  check(reduced.converged && cc.workers == 4 && !cc.ao.disk && !cc.volumes &&
         cc.factors.resident == cc.factors.logical && !cc.bytes_read && !cc.bytes_written &&
         cc.workspace_bytes <= limited.ccsd.mp2.memory_bytes && fs::is_empty(root.path()),
-        "compact resident CC factors with automatic AO spill");
+        "compact resident CC factors within automatic budget");
+  // A tighter budget should migrate the packed AO rows exactly once
+  // while preserving the same compact CC factors in memory.
   limited.ccsd.mp2.memory_bytes = 4700000;
+  const auto migrated = run_dlpno_ccsd_t(ao, hf, limited);
+  const auto& moved = migrated.ccsd.timing;
+  check(migrated.converged && moved.ao.disk && moved.ao.written == moved.ao.logical &&
+        !moved.volumes && !moved.bytes_read && !moved.bytes_written &&
+        moved.factors.resident == cc.factors.logical && moved.workspace_bytes <= limited.ccsd.mp2.memory_bytes &&
+        migrated.ccsd.iterations == reduced.ccsd.iterations && migrated.iterations == reduced.iterations &&
+        fs::is_empty(root.path()), "AO migration keeps compact CC factors resident");
+  near(*migrated.corrected_energy, *reduced.corrected_energy, 1e-10, "AO migration energy");
+  limited.ccsd.mp2.memory_bytes = 4500000;
   const auto mixed_cc = run_dlpno_ccsd_t(ao, hf, limited);
   const auto& spilled = mixed_cc.ccsd.timing;
   const auto& factors = spilled.factors;

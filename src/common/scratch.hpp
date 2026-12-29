@@ -57,7 +57,8 @@ class ScratchDirectory {
   std::filesystem::path path_;
 };
 
-// Cumulative successful bytes transferred and wall time spent on I/O.
+// Cumulative successful bytes transferred. Seconds sum concurrent call times,
+// including descriptor-lock waits, and are not a stage wall time.
 struct ScratchIo {
   std::size_t bytes_read = 0;
   std::size_t bytes_written = 0;

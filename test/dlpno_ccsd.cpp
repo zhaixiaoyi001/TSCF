@@ -1,6 +1,7 @@
 // Full-domain, screened and storage regressions for the local CC equations.
 // The small determinant-space oracle uses no CC intermediates.
 #include "dlpno/cc.hpp"
+#include "dlpno/domains.hpp"
 #include "dlpno/orbitals.hpp"
 #include "cc/ccsd_integrals.hpp"
 #include "tscf/correlation_integrals.hpp"
@@ -324,18 +325,18 @@ void one_step(bool ri, bool separate_singles = false, bool mixed = false,
     // The tiled path whitens before rotation and gives an independent check
     // of both mixed J/K orientations in the compact transformation.
     auto limited = o;
+    limited.mp2.storage = DlpnoStorageMode::memory;
+    limited.mp2.memory_bytes = state.timing.workspace_bytes;
+    limited.factor_layout = DlpnoCcFactorLayout::compact;
     DlpnoCcsdResult tiled;
     tiled.mp2 = state.mp2;
-    auto budget = state.timing.workspace_bytes;
-    do {
-      limited.mp2.memory_bytes = budget - 1;
-      PairGraph other(tiled.mp2);
-      LocalStore small(ao, hf, limited, other, tiled, {});
-      budget = tiled.timing.workspace_bytes;
-      check(budget <= limited.mp2.memory_bytes, "bounded RI transformation");
-      for (const auto& p : graph.pairs)
-        near((small.cross(p) - store.cross(p)).norm(), 0, 1e-11, "tiled mixed J/K");
-    } while (tiled.timing.tile == state.timing.tile);
+    PairGraph other(tiled.mp2);
+    LocalStore small(ao, hf, limited, other, tiled, {}, 0, nullptr, nullptr, false,
+                     Index(state.timing.tile - 1));
+    check(tiled.timing.tile < state.timing.tile &&
+          tiled.timing.workspace_bytes <= limited.mp2.memory_bytes, "bounded RI transformation");
+    for (const auto& p : graph.pairs)
+      near((small.cross(p) - store.cross(p)).norm(), 0, 1e-11, "tiled mixed J/K");
   }
   const auto values = provider.ovov(x, x, 0, 4, 1);
   const Matrix eri = Eigen::Map<const Matrix>(values.data(), 16, 16);
@@ -591,6 +592,11 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
           cached_pairs = timing->cached_pair_blocks;
       });
       check(r.converged && !r.timing.volumes && !r.mp2.iterations, "RAM convergence");
+      check(!r.timing.plans.empty() && r.timing.plans.back().accepted &&
+            r.timing.plans.back().workspace <= o.mp2.memory_bytes, "CC storage plan diagnostics");
+      if (ri && !distant)
+        check(r.timing.profile.borrowed_panels > 0 && r.timing.profile.borrowed_bytes > 0,
+              "strided shared projection panels");
       check(ri == (cached_pairs > 0), "shared RI projections in the coarse and fine passes");
       if (team == 1) serial = records;
       check(!records.empty() && records == serial, "ordered diagnostics and identical pair ranks");
@@ -600,9 +606,117 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
       near(*r.corrected_energy, energy, 1e-10, "thread invariance");
       if (distant) {
         check(r.mp2.domains.distant == 16 && r.mp2.domains.dipole_energy < 0, "dimer screen");
-        if (ri)
+        if (ri) {
           check(r.timing.metric_hits == 2 && r.timing.projection_bytes > 0,
                 "CC reuses both dimer metrics and occupied projections");
+          DlpnoCcsdOptions expanded_opt = o;
+          expanded_opt.force_disk = false;
+          expanded_opt.mp2.storage = DlpnoStorageMode::memory;
+          expanded_opt.factor_layout = DlpnoCcFactorLayout::compact;
+          DlpnoCcsdResult expanded_state;
+          expanded_state.mp2 = r.mp2;
+          expanded_state.doubles = r.doubles;
+          expanded_state.singles = r.singles;
+          for (size_t i = 0; i < expanded_state.singles.size(); ++i)
+            expanded_state.singles[i] = r.singles[i] + 0.02 * Vector::Ones(r.singles[i].size());
+          for (size_t i = 0; i < expanded_state.doubles.size(); ++i)
+            if (r.doubles[i].size())
+              expanded_state.doubles[i] = r.doubles[i] +
+                  0.03 * Matrix::Ones(r.doubles[i].rows(), r.doubles[i].cols());
+          PairGraph expanded_graph(expanded_state.mp2, o.mp2.weak_pairs);
+          expanded_graph.pair_singles_fock = o.pair_singles_fock;
+          expanded_graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
+          const auto make_fit = [&] {
+            auto fit = std::make_unique<CorrelationIntegrals>(parallel, o.mp2.integrals);
+            DlpnoTiming ao_timing;
+            auto fit_mp2 = o.mp2;
+            fit_mp2.storage = DlpnoStorageMode::memory;
+            fit->cache_ao(team, o.mp2.memory_bytes, ao_timing, fit_mp2, false);
+            return fit;
+          };
+          auto expanded_fit = make_fit();
+          LocalStore expanded_store(parallel, ref, expanded_opt, expanded_graph, expanded_state,
+                                    {}, 0, expanded_fit.get());
+          size_t expanded_projection = 0;
+          for (const auto& p : expanded_state.timing.plans)
+            if (!p.disk && p.reason.find("expanded projection") != std::string::npos)
+              expanded_projection = p.projection;
+          check(expanded_projection > 0 &&
+                expanded_state.timing.projection_bytes == expanded_projection &&
+                expanded_store.tasks() > 0, "expanded CC cache selected");
+          check(expanded_state.timing.profile.borrowed_panels > 0 &&
+                expanded_state.timing.profile.borrowed_bytes > 0 &&
+                expanded_state.timing.workspace_bytes <= expanded_opt.mp2.memory_bytes,
+                "expanded shared batch borrowed panels within budget");
+          for (const auto& p : expanded_graph.pairs)
+            check(expanded_store.compact(p), "explicit compact CC factor layout");
+          auto dense_opt = expanded_opt;
+          dense_opt.factor_layout = DlpnoCcFactorLayout::dense;
+          DlpnoCcsdResult dense_state;
+          dense_state.mp2 = expanded_state.mp2;
+          PairGraph dense_graph(dense_state.mp2, o.mp2.weak_pairs);
+          dense_graph.pair_singles_fock = o.pair_singles_fock;
+          dense_graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
+          auto dense_fit = make_fit();
+          LocalStore dense_store(parallel, ref, dense_opt, dense_graph, dense_state,
+                                 {}, 0, dense_fit.get());
+          for (const auto& p : dense_graph.pairs)
+            check(dense_store.compact(p) == p.weak, "explicit dense CC factor layout");
+
+          auto factor_rows = [](const LocalStore& store, const Pair& p) {
+            const Index n = p.neighbors.size(), m = p.neighbors.size() + p.energies.size();
+            const Index rcols = store.compact(p) ? n * (2 + m - n) + (m - n) * (m - n + 1) / 2 : m * m;
+            std::vector<double> values, buffer;
+            store.rows(p, buffer, [&](size_t first, size_t count, const double* data) {
+              check(first == values.size() / size_t(rcols), "ordered factor blocks");
+              values.insert(values.end(), data, data + count * rcols);
+            });
+            return values;
+          };
+          auto plain_opt = expanded_opt;
+          plain_opt.mp2.storage = DlpnoStorageMode::automatic;
+          plain_opt.scratch_directory = root;
+          auto plain_fit = make_fit();
+          DlpnoCcsdResult plain_state;
+          plain_state.mp2 = r.mp2;
+          plain_state.doubles = expanded_state.doubles;
+          plain_state.singles = expanded_state.singles;
+          PairGraph plain_graph(plain_state.mp2, o.mp2.weak_pairs);
+          plain_graph.pair_singles_fock = o.pair_singles_fock;
+          plain_graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
+          LocalStore plain_store(parallel, ref, plain_opt, plain_graph, plain_state, {},
+                                 0, plain_fit.get(), nullptr, false);
+          check(plain_state.timing.workspace_bytes <= plain_opt.mp2.memory_bytes, "bounded plain CC store");
+          check(plain_state.timing.profile.borrowed_panels == 0 &&
+                plain_state.timing.profile.borrowed_bytes == 0,
+                "per-pair CC path does not borrow batch panels");
+          for (size_t id = 0; id < expanded_graph.frame_count(); ++id) {
+            const auto& p = expanded_graph.frame(id);
+            if (!expanded_graph.active(p) ||
+                (expanded_graph.diagonal_pair_dressing && id >= expanded_graph.pairs.size()))
+              continue;
+            check(expanded_store.compact(p) == plain_store.compact(p), "matching factor layout");
+            const auto ea = factor_rows(expanded_store, p), eb = factor_rows(plain_store, p);
+            check(ea.size() == eb.size() && !ea.empty(), "matching factor block sizes");
+            near((Eigen::Map<const Vector>(ea.data(), ea.size()) -
+                  Eigen::Map<const Vector>(eb.data(), eb.size())).norm(), 0, 1e-10,
+                 "expanded batch factor blocks");
+            near((expanded_store.cross(p) - plain_store.cross(p)).norm(), 0, 1e-11,
+                 "expanded batch cross blocks");
+            near((expanded_store.singles_linear(p) - plain_store.singles_linear(p)).norm(), 0, 1e-11,
+                 "expanded batch singles blocks");
+          }
+          const auto ra = cc_residual(expanded_graph, expanded_store, expanded_state, team);
+          const auto rb = cc_residual(plain_graph, plain_store, plain_state, team);
+          for (size_t i = 0; i < ra.singles.size(); ++i)
+            near((ra.singles[i] - rb.singles[i]).norm(), 0, 1e-10, "expanded batch R1");
+          for (size_t i = 0; i < ra.doubles.size(); ++i)
+            near((ra.doubles[i] - rb.doubles[i]).norm(), 0, 1e-10, "expanded batch R2");
+
+          const auto batch_cc = run_dlpno_ccsd(parallel, ref, expanded_opt);
+          check(batch_cc.converged, "expanded batch CC converges");
+          near(*batch_cc.corrected_energy, *r.corrected_energy, 1e-8, "expanded batch CC energy");
+        }
         for (const auto& p : r.mp2.cc_pairs)
           check(p.neighbors.size() == 8 && p.paos.size() == 7 &&
                 (!ri || p.fitting_atoms.size() == 3), "dimer locality");
@@ -618,6 +732,7 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
       }
     }
     o.force_disk = true;
+    o.mp2.detailed_profile = true;
     const auto disk = run_dlpno_ccsd(ao, ref, o);
     check(disk.converged && disk.timing.volumes > 1 && disk.timing.bytes_written > 0 &&
           disk.timing.bytes_read == disk.iterations * disk.timing.bytes_written &&
@@ -625,30 +740,50 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
     near(*disk.corrected_energy, energy, 1e-10, "disk equivalence");
     check(disk.iterations == iterations && disk.timing.factors.resident == 0 &&
           disk.timing.integral_bytes == disk.timing.bytes_written, "forced disk convergence and traffic");
-    if (ri) check(disk.timing.integral_bytes < integral_bytes, "compact strong RI dressing");
+    if (ri) {
+      check(disk.timing.integral_bytes < integral_bytes, "compact strong RI dressing");
+      if (!distant)
+        check(disk.timing.profile.borrowed_panels > 0 &&
+              disk.timing.profile.compact_unpack_worker_seconds > 0 &&
+              disk.timing.profile.compact_read_worker_seconds > 0,
+              "strided disk transform and compact iteration profile");
+    }
     if (ri && distant) {
       check(disk.timing.metric_hits == 2 && disk.timing.projection_bytes &&
             disk.timing.ao.disk && !disk.timing.ao.resident,
             "disk reuses dimer metrics and shared AO projections, then releases read buffers");
-      // Remove room for the expanded rows. Use the same MP2 frames to
-      // isolate the occupied-only cache from the preceding MP2 workspace.
+      // Reuse the MP2 frames and obtain the smallest occupied-only plan
+      // without allowing the failed preflight to migrate the AO cache.
       auto limited = o;
-      limited.mp2.memory_bytes = disk.timing.workspace_bytes - disk.timing.projection_bytes / 2;
-      limited.mp2.storage = DlpnoStorageMode::disk;
+      limited.force_disk = false;
+      limited.mp2.storage = DlpnoStorageMode::automatic;
       limited.mp2.scratch_directory = root;
+      limited.factor_layout = DlpnoCcFactorLayout::compact;
       DlpnoTiming ao_timing;
       CorrelationIntegrals fit(ao, o.mp2.integrals);
-      fit.cache_ao(4, limited.mp2.memory_bytes, ao_timing, limited.mp2, false);
-      while (fit.shrink_ao()) {}
+      fit.cache_ao(4, o.mp2.memory_bytes, ao_timing, limited.mp2, false);
+      const auto minimum = fit.minimum_ao_cache_bytes();
       DlpnoCcsdResult rebuilt;
       rebuilt.mp2 = disk.mp2;
       PairGraph graph(rebuilt.mp2, o.mp2.weak_pairs);
       graph.pair_singles_fock = o.pair_singles_fock;
       graph.diagonal_pair_dressing = o.diagonal_pair_dressing;
+      limited.mp2.memory_bytes = 1;
+      rejects([&] { LocalStore invalid(ao, ref, limited, graph, rebuilt, {}, 0, &fit); },
+              "CC workspace");
+      check(!fit.ao_stats().disk && !fit.ao_stats().written && fs::is_empty(root),
+            "infeasible plan leaves resident AO rows intact");
+      for (const auto& plan : rebuilt.timing.plans)
+        if (!plan.disk && plan.ao_cache == minimum && plan.projection &&
+            plan.projection < disk.timing.projection_bytes) limited.mp2.memory_bytes = plan.workspace;
+      check(limited.mp2.memory_bytes > 1, "minimum occupied-only candidate");
+      rebuilt.timing = {};
       LocalStore store(ao, ref, limited, graph, rebuilt, {}, 0, &fit);
       check(rebuilt.timing.projection_bytes > 0 &&
             rebuilt.timing.projection_bytes < disk.timing.projection_bytes &&
-            rebuilt.timing.workspace_bytes <= limited.mp2.memory_bytes, "occupied-only CC cache");
+            rebuilt.timing.workspace_bytes == limited.mp2.memory_bytes &&
+            rebuilt.timing.ao.disk && fit.cache_bytes() == minimum && !rebuilt.timing.factors.disk,
+            "occupied-only CC cache with one-row AO migration");
       const auto residual = cc_residual(graph, store, disk, 4);
       double norm = 0;
       for (const auto& p : graph.pairs)
@@ -682,11 +817,53 @@ void local(const Molecule& mol, const fs::path& root, bool distant) {
   }
 }
 
+// Hold orbitals and nonzero amplitudes fixed. With one worker and no DIIS
+// history the transform determines the minimum workspace for a full tile.
+void compact_tiles(const Molecule& water, const RhfResult& ref) {
+  AoIntegrals ao(water, {"cc-pvdz"}, 1);
+  DlpnoCcsdOptions o;
+  o.mp2.integrals = {true, {"cc-pvdz/C"}};
+  o.mp2.storage = DlpnoStorageMode::memory;
+  o.mixed_singles_integrals = true;
+  o.diis_history = 0;
+  o.factor_layout = DlpnoCcFactorLayout::dense;
+  DlpnoCcsdResult state;
+  state.mp2 = run_dlpno_mp2(ao, ref, o.mp2);
+  for (const auto& p : state.mp2.cc_pairs) {
+    state.doubles.push_back(p.amplitudes);
+    if (p.i == p.j) state.singles.push_back(Vector::Constant(p.energies.size(), 0.01));
+  }
+  PairGraph dense_graph(state.mp2);
+  LocalStore dense(ao, ref, o, dense_graph, state, {});
+  const auto expected = cc_residual(dense_graph, dense, state, 1);
+  o.factor_layout = DlpnoCcFactorLayout::compact;
+  const auto full_tile = state.timing.tile;
+  for (bool partial : {false, true}) {
+    PairGraph graph(state.mp2);
+    state.timing = {};
+    LocalStore compact(ao, ref, o, graph, state, {});
+    check((state.timing.tile < full_tile) == partial && !state.timing.volumes &&
+          state.timing.workspace_bytes <= o.mp2.memory_bytes, "budget-selected compact tile");
+    const auto residual = cc_residual(graph, compact, state, 1);
+    for (const auto& p : graph.pairs) {
+      near((compact.cross(p) - dense.cross(p)).norm(), 0, 1e-10, "compact mixed J/K");
+      near((residual.doubles[p.id] - expected.doubles[p.id]).norm(), 0, 1e-10, "compact R2");
+      if (p.i != p.j) continue;
+      check(compact.singles_linear(p).size() > 0, "mixed singles operator present");
+      near((compact.singles_linear(p) - dense.singles_linear(p)).norm(), 0, 1e-10,
+           "compact mixed singles");
+      near((residual.singles[p.i] - expected.singles[p.i]).norm(), 0, 1e-10, "compact R1");
+    }
+    o.mp2.memory_bytes = state.timing.workspace_bytes - 1;
+  }
+}
+
 // Exercises the limited-budget planner, including automatic spill, and injects
 // file errors from progress callbacks before the first write and second read.
 void storage(const Molecule& water, const fs::path& root) {
   AoIntegrals ao(water, {"cc-pvdz"}, 4);
   const auto ref = run_rhf(ao, {125, 1e-11});
+  compact_tiles(water, ref);
   DlpnoCcsdOptions o;
   o.scratch_directory = root;
   o.mp2.memory_bytes = 2000000;
@@ -834,10 +1011,125 @@ void boundaries(const Molecule& water) {
   near(*r.corrected_energy, run_ccsd(ch4, methane, dense).energy, 1e-8, "CH4 full correlation");
 }
 
+// Exercises weighted metric eviction order, tie-breaks and cache contracts.
+void metric_cache_weights() {
+  const auto matrix = [](Eigen::Index n, double base) {
+    Matrix m(n, n);
+    for (Eigen::Index r = 0; r < n; ++r)
+      for (Eigen::Index c = 0; c < n; ++c) m(r, c) = base + 10 * r + c;
+    return m;
+  };
+  const Indices k1{1}, k2{2}, k3{3}, k10{10};
+
+  // Unweighted trim keeps evicting lexicographic begin(), even for small entries.
+  {
+    MetricCache cache;
+    const Matrix f1 = matrix(2, 1), f2 = matrix(4, 2), f3 = matrix(3, 3);
+    cache.save(k3, f3);
+    cache.save(k2, f2);
+    cache.save(k1, f1);
+    const auto b1 = MetricCache::entry_bytes(k1, f1.size());
+    const auto b2 = MetricCache::entry_bytes(k2, f2.size());
+    const auto b3 = MetricCache::entry_bytes(k3, f3.size());
+    check(cache.bytes() == b1 + b2 + b3, "metric cache reservation sum");
+    cache.save(k1, matrix(5, 9));
+    check(cache.bytes() == b1 + b2 + b3, "duplicate save keeps reservation");
+    cache.trim(b1 + b2 + b3 - 1);
+    check(cache.bytes() == b2 + b3 && cache.take(k1).size() == 0,
+          "unweighted trim evicts lexicographic begin");
+    check(cache.take(k2) == f2, "take transfers unmodified factor");
+    const auto after_take = cache.bytes();
+    check(cache.take(k2).size() == 0 && cache.bytes() == after_take,
+          "take releases reservation once");
+    check(cache.take(k3) == f3 && cache.bytes() == 0, "take drains metric bytes");
+  }
+
+  // Weighted trim drops lower weights first; missing keys have zero weight and
+  // eviction stops as soon as the byte limit fits.
+  {
+    MetricCache cache;
+    const Indices a{10}, b{20}, c{30}, d{40}, e{50};
+    const Matrix fa = matrix(4, 10), fb = matrix(4, 20), fc = matrix(4, 30),
+                 fd = matrix(4, 40), fe = matrix(4, 50);
+    for (const auto& item : {std::make_pair(a, fa), {b, fb}, {c, fc}, {d, fd}, {e, fe}})
+      cache.save(item.first, item.second);
+    const auto total = cache.bytes();
+    const auto bd = MetricCache::entry_bytes(d, fd.size());
+    const auto bc = MetricCache::entry_bytes(c, fc.size());
+    const MetricCache::Weights weights{{a, 9}, {b, 2}, {c, 1}, {e, 2}};
+    cache.trim(total + 100, weights);
+    check(cache.bytes() == total, "weighted trim keeps fitting cache");
+    cache.trim(total - 1, weights);
+    check(cache.bytes() == total - bd, "weighted trim evicts only enough bytes");
+    check(cache.take(d).size() == 0, "unlisted domain has zero weight");
+    cache.save(d, fd);
+    cache.trim(total - bd - bc, weights);
+    check(cache.bytes() == total - bd - bc && cache.take(c).size() == 0 &&
+          cache.take(b) == fb && cache.take(e) == fe && cache.take(a) == fa &&
+          cache.bytes() == 0, "weight priority and surviving factor values");
+    cache.save(a, fa);
+    cache.trim(0, weights);
+    check(cache.bytes() == 0 && cache.take(a).size() == 0, "zero-limit weighted trim");
+  }
+
+  // Equal weight retains smaller entries even when the larger one sorts first.
+  {
+    MetricCache cache;
+    const Matrix large = matrix(4, 4), small = matrix(2, 8);
+    cache.save(k1, large);
+    cache.save(k3, small);
+    const auto bl = MetricCache::entry_bytes(k1, large.size());
+    const auto bs = MetricCache::entry_bytes(k3, small.size());
+    check(bl > bs, "test fixture size ordering");
+    const MetricCache::Weights weights{{k1, 5}, {k3, 5}};
+    cache.trim(bl + bs - 1, weights);
+    check(cache.bytes() == bs && cache.take(k1).size() == 0 && cache.take(k3) == small,
+          "equal weight retains smaller entry");
+  }
+
+  // Equal weight and byte size break ties deterministically in lexicographic order.
+  for (int reverse = 0; reverse < 2; ++reverse) {
+    MetricCache cache;
+    const Matrix f2 = matrix(3, 2), f10 = matrix(3, 10);
+    if (reverse) {
+      cache.save(k10, f10);
+      cache.save(k2, f2);
+    } else {
+      cache.save(k2, f2);
+      cache.save(k10, f10);
+    }
+    const auto bytes = MetricCache::entry_bytes(k2, f2.size());
+    const MetricCache::Weights weights{{k2, 7}, {k10, 7}};
+    cache.trim(2 * bytes - 1, weights);
+    check(cache.bytes() == bytes && cache.take(k2).size() == 0 && cache.take(k10) == f10,
+          "lexicographic tie-break independent of insertion order");
+  }
+
+  // retain() and take() compose with weighted eviction reservations.
+  {
+    MetricCache cache;
+    const Matrix f1 = matrix(2, 1), f2 = matrix(2, 2), f10 = matrix(2, 3);
+    cache.save(k1, f1);
+    cache.save(k2, f2);
+    cache.save(k10, f10);
+    cache.retain([&](const Indices& atoms) { return atoms != k2; });
+    const auto b1 = MetricCache::entry_bytes(k1, f1.size());
+    check(cache.bytes() == 2 * b1 && cache.take(k2).size() == 0,
+          "retain drops unneeded domains and bytes");
+    cache.trim(b1, MetricCache::Weights{{k1, 0}, {k10, 100}});
+    check(cache.bytes() == b1 && cache.take(k1).size() == 0 && cache.take(k10) == f10,
+          "weighted trim honors explicit zero and positive weights");
+    cache.save(k10, f10);
+    cache.trim(0, MetricCache::Weights{{k10, 100}});
+    check(cache.bytes() == 0 && cache.take(k10).size() == 0, "zero limit clears all weights");
+  }
+}
+
 }  // namespace
 
 // Runs numerical and storage checks in a job-private temporary root.
 int main() {
+  metric_cache_weights();
   const double x = 1.429936713982118, y = 1.1071752995432071;
   Molecule water{{{8, 0, 0, 0}, {1, x, y, 0}, {1, -x, y, 0}}};
   one_step(false);

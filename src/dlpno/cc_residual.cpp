@@ -89,7 +89,8 @@ struct Sweep {
   // Accumulates the occupied and virtual Fock dressing and local ladders.
   // For each factor row the transformed virtual bra is a - sum_k t_k^a k,
   // and the transformed occupied ket is i + sum_b t_i^b b.
-  void dress(const Pair& p, const LocalStore& store, std::vector<double>& buffer) {
+  void dress(const Pair& p, const LocalStore& store, std::vector<double>& buffer,
+             double* unpack_seconds, double* read_seconds) {
     auto& z = data[p.id];
     const Index r = p.energies.size(), n = p.neighbors.size(), m = n + r;
     const Index u = row(p, p.i), v = row(p, p.j);
@@ -131,6 +132,7 @@ struct Sweep {
     store.rows(p, buffer, [&](Index first, Index count, const double* data) {
       for (Index q = 0; q < count; ++q) {
         if (compact) {
+          const auto unpack_start = unpack_seconds ? steady_seconds() : 0.0;
           const Index columns = n * (2 + r) + triangular_size(r);
           const double* packed = data + q * columns;
           expanded.col(u).head(n) = Eigen::Map<const Vector>(packed, n);
@@ -143,6 +145,7 @@ struct Sweep {
             vv.col(i).head(i) = vv.row(i).head(i).transpose();
             packed += i + 1;
           }
+          if (unpack_seconds) *unpack_seconds += steady_seconds() - unpack_start;
         } else if (!store.ri()) {
           store.bra(p, first + q, bra);
           const auto* packed = data + q * upper_start(m, m);
@@ -200,7 +203,7 @@ struct Sweep {
           else d.a.noalias() += rv * (uik * lx.row(k).transpose());
         }
       }
-    });
+    }, compact ? read_seconds : nullptr);
     // Singles already subtract T1 * Fov * T1 through occupied(). Use the
     // partially dressed virtual block here to count this term exactly once.
     if (build_single) z.fai.noalias() += z.fvv * s.row(u).transpose();
@@ -329,7 +332,7 @@ struct Sweep {
 }  // namespace
 
 LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
-                          const DlpnoCcsdResult& state, int workers) {
+                          const DlpnoCcsdResult& state, int workers, DlpnoCcProfile* profile) {
   const size_t count = graph.pairs.size();
   const size_t tasks = store.tasks();
   Sweep sweep{graph, state, std::vector<Dressed>(graph.frame_count())};
@@ -337,11 +340,24 @@ LocalResidual cc_residual(const PairGraph& graph, const LocalStore& store,
   LocalResidual result;
   result.singles.resize(foo.rows());
   result.doubles.resize(count);
-  parallel_queue(tasks, workers, [&](int, auto next) {
+  std::vector<double> unpack(profile ? workers : 0), read(profile ? workers : 0);
+  parallel_queue(tasks, workers, [&](int worker, auto next) {
     std::vector<double> buffer;
+    // Keep per-row updates off cache lines shared by other workers.
+    double unpack_time = 0, read_time = 0;
     for (auto task = next(); task < tasks; task = next())
-      sweep.dress(graph.frame(store.scheduled_pair(task)), store, buffer);
+      sweep.dress(graph.frame(store.scheduled_pair(task)), store, buffer,
+                  profile ? &unpack_time : nullptr, profile ? &read_time : nullptr);
+    if (profile) {
+      unpack[worker] = unpack_time;
+      read[worker] = read_time;
+    }
   });
+  if (profile)
+    for (int worker = 0; worker < workers; ++worker) {
+      profile->compact_unpack_worker_seconds += unpack[worker];
+      profile->compact_read_worker_seconds += read[worker];
+    }
   // Each unordered pair owns both entries. Finish all of foo before R1/R2.
   parallel_dynamic(tasks, workers, [&](size_t task, int) {
     const auto id = store.scheduled_pair(task);

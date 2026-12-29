@@ -319,12 +319,20 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const detail::ScratchDirectory root(std::filesystem::temp_directory_path(), 0);
   DlpnoMp2Options storage;
   storage.storage = DlpnoStorageMode::disk;
+  storage.detailed_profile = true;
   storage.volume_bytes = 1024;
   storage.scratch_directory = root.path();
   ri.cache_ao(2, 10000000, cache, storage, false);
   ri.grow_ao(1000000);
   ri.select({0, 2});
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "disk shell order");
+  const auto panel_stats = ri.ao_stats();
+  check(panel_stats.generated_panels > 0 && panel_stats.consumed_panels > 0 &&
+        panel_stats.min_panel_rows > 0 &&
+        panel_stats.min_panel_rows <= panel_stats.max_panel_rows &&
+        panel_stats.expanded_rows >= 70 && panel_stats.projected_rows >= 70 &&
+        panel_stats.expansion_worker_seconds > 0 && panel_stats.contraction_worker_seconds > 0,
+        "AO panel and projection diagnostics");
   const auto first_read = ri.ao_stats().read;
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12) &&
         ri.ao_stats().hits && ri.ao_stats().read == first_read, "packed AO hits");
@@ -342,14 +350,19 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   const auto pinned = ri.pair_blocks(occ, virt, {{0, 3}, {0, 0}}, 1, 5, 100000);
   check(ri.ao_stats().hits - hits == 4 * visits && pinned[0].isApprox(direct, 1e-10) &&
         pinned[1].isApprox(diagonal, 1e-10), "generate each pinned pair tile once");
+  const auto disk_minimum = ri.minimum_ao_cache_bytes();
   while (ri.shrink_ao()) {}
-  check(ri.ao_stats().block_rows == 1 && ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
+  check(ri.ao_stats().block_rows == 1 && ri.cache_bytes() == disk_minimum &&
+        ri.three_center(occ, virt, 2).isApprox(b, 1e-12),
         "single-row eviction across volumes");
   ri.release_ao();
   check(std::filesystem::is_empty(root.path()), "AO directory cleanup");
   storage.storage = DlpnoStorageMode::automatic;
   ri.cache_ao(2, 10000000, cache, storage, false);
-  check(!ri.ao_stats().disk && ri.shrink_ao() && ri.ao_stats().disk, "late AO migration");
+  const auto migrated = ri.migrated_ao_cache_bytes();
+  check(ri.minimum_ao_cache_bytes() == disk_minimum && !ri.ao_stats().disk &&
+        migrated < ri.cache_bytes() && ri.shrink_ao() &&
+        ri.ao_stats().disk && ri.cache_bytes() == migrated, "late AO migration and exact plan");
   ri.select({0, 2});
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "migrated AO rows");
   ri.release_ao();
@@ -357,7 +370,8 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   storage.storage = DlpnoStorageMode::memory;
   ri.cache_ao(2, 500000, cache, storage, true);
   const auto oxygen = ri.atom_bytes(0);
-  check(oxygen == 56 * 300 * sizeof(double) && !ri.shrink_ao(), "releasable RAM blocks");
+  check(oxygen == 56 * 300 * sizeof(double) && ri.minimum_ao_cache_bytes() == ri.cache_bytes() &&
+        !ri.shrink_ao(), "releasable RAM blocks");
   ri.select({0, 2});
   check(ri.three_center(occ, virt, 2).isApprox(b, 1e-12), "segmented shell order");
   ri.release_atom(0);
@@ -365,6 +379,16 @@ void reference(const Molecule& mol, const Reference& ref, bool mixed = false) {
   ri.release_ao();
   check(detail::matrix_bytes(6000, detail::triangular_size(2000)) == 96048000000ULL,
         "large packed AO sizing");
+  detail::PackedRows panel_rows;
+  const std::vector<Index> shell_ends{0, 3, 7};
+  check(detail::PackedRows::panel_end(shell_ends, 0, 3) == 3 &&
+        detail::PackedRows::panel_end(shell_ends, 3, 2) == 5, "complete and split shell panels");
+  panel_rows.generated_panel(0, 3, shell_ends);
+  panel_rows.generated_panel(3, 5, shell_ends);
+  panel_rows.record_panel(7);
+  check(panel_rows.stats.generated_panels == 2 && panel_rows.stats.split_shell_panels == 1 &&
+        panel_rows.stats.min_panel_rows == 2 && panel_rows.stats.max_panel_rows == 7,
+        "combined generation and consumption panel diagnostics");
   rejects([&] { detail::matrix_bytes(SIZE_MAX, 2); });
 
   auto limited = local;

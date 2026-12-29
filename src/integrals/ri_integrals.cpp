@@ -184,26 +184,49 @@ Matrix RiIntegrals::three_center(const Matrix& occ, const Matrix& virt, int work
     // Restore one symmetric AO slice per worker. The same packed rows serve
     // all fitting domains, including noncontiguous auxiliary shell lists.
     const auto contract = [&](size_t first, const std::vector<const double*>& panel) {
-      parallel_ranges(panel.size(), workers, [&](auto begin, auto end, int) {
+      auto& stats = packed_rows->stats;
+      ++stats.consumed_panels;
+      packed_rows->record_panel(panel.size());
+      stats.expanded_rows += panel.size();
+      if (!expand) stats.projected_rows += panel.size();
+      std::vector<double> expansion(detailed_profile ? workers : 0);
+      std::vector<double> contraction(detailed_profile ? workers : 0);
+      parallel_ranges(panel.size(), workers, [&](auto begin, auto end, int worker) {
+        double expansion_time = 0, contraction_time = 0;
         const Index n = occ.rows();
         Matrix slice, half;
         if (!expand) slice.resize(n, n);
         if (!keep_ao) half.resize(occ.cols(), n);
         for (auto q = begin; q < end; ++q) {
           Eigen::Map<Matrix> out(b.row(first + q).data(), occ.cols(), virt.cols());
+          auto start = detailed_profile ? steady_seconds() : 0.0;
           if (expand) {
             unpack_ao(panel[q], out);
           } else {
             unpack_ao(panel[q], slice);
+          }
+          if (detailed_profile) expansion_time += steady_seconds() - start;
+          if (!expand) {
+            if (detailed_profile) start = steady_seconds();
             if (keep_ao) out.noalias() = occ.transpose() * slice;
             else {
               half.noalias() = occ.transpose() * slice;
               out.noalias() = half * virt;
             }
+            if (detailed_profile) contraction_time += steady_seconds() - start;
           }
           if (!out.allFinite()) throw std::runtime_error("Nonfinite cached three-center integrals");
         }
+        if (detailed_profile) {
+          expansion[worker] = expansion_time;
+          contraction[worker] = contraction_time;
+        }
       });
+      if (detailed_profile)
+        for (int worker = 0; worker < workers; ++worker) {
+          stats.expansion_worker_seconds += expansion[worker];
+          stats.contraction_worker_seconds += contraction[worker];
+        }
     };
     if (packed_ao.size()) {
       std::vector<const double*> panel;
